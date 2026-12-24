@@ -18,9 +18,9 @@ For eligibility and unavailable coverage, see DST-2. Consumer-specific environme
 belongs in that consumer.
 
 For the shared egress recommendation and adopted-barrier declarations, see DST-7:
-"A private resolver TCP/53 route usable by that identity is outside the independent-denial
-guarantee; it MUST NOT be described as universal denial or made safe merely by calling it DNS."
-A consumer owns its stronger hosting admission and any precisely declared resolver exception.
+"An infrastructure flow usable by that identity is outside the independent-denial guarantee; it
+MUST NOT be described as universal denial or made safe merely by naming its purpose."
+A consumer owns its stronger hosting admission and any precisely declared exception.
 
 ## Revision and consumers
 

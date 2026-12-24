@@ -44,3 +44,17 @@ of those limits. That is priced here so nobody mistakes it for a cryptographic b
 For the eligibility boundary and unavailable coverage, see DST-2 and DST-4; for the selected
 environment-exclusion mechanism, see ADR-0005. The port decision continues to apply to eligible
 destinations. An unavailable target is not evidence of its port surface.
+
+## December 24 coverage amendment
+
+A consumer hosting profile may declare a narrower tunnel coverage; for its terms, see DST-2.
+A relay that shares a cluster with other services is safer when its network barrier admits only
+the ports the relay is for, and a pass bought to administer a machine needs only SSH.
+
+The argument above still holds, which is why the coverage is declared and not silent. Through
+such a relay an outside-in scan learns nothing about the omitted ports, so they are reported as
+unavailable and never as closed. A consumer that needs to scan or reach them uses another relay.
+
+Separate reason strings for an uncovered port or family were rejected. `WIR-3` says "A revision
+that changes a frame, a reason string, a close code or the check order is a new prefix", and no
+client needs to tell the cases apart in the tunnel, because the coverage is public.

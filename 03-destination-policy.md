@@ -15,6 +15,15 @@ MUST be reported as unavailable coverage, never as closed ports or a successful 
 verification. Managing or scanning an excluded target requires an eligible external route;
 no equal-view claim is available until that route is demonstrated.
 
+Under `/v2/`, a consumer hosting profile MAY declare a narrower **tunnel coverage**: the ports its
+relay carries and, at most, one address family it does not. The declaration MUST be public. The
+relay MUST refuse a port or family outside it before any dial, evaluated with `WIR-6` check 5 and
+refused with the existing reason `address`, with no change to frame, reason string, close code,
+check order or pass record. The record is still read at the host. Omitted coverage MUST be
+reported as unavailable in the same way as a DST-4 exclusion, and supports no equal-view claim
+until an eligible external route for it is demonstrated. For why this is an exception and not the
+rule, see `ADR-0003`.
+
 **DST-3** Dials to a recorded destination MUST be **paced**: at least `relay.min_spacing`
 between dials to one destination, and at most `relay.window_cap` dials to one destination per
 `relay.window` (`bundle/timing.toml`, `OPR-7`). A dial the pace does not allow is refused with
@@ -75,12 +84,13 @@ at its egress firewall as defence in depth. For application destination checks, 
 A consumer MAY require this independent barrier for its own hosting profile.
 
 An adopted barrier MUST declare effective coverage in both families, host/node exceptions,
-routing/NAT and any permitted infrastructure flows by exact endpoint, protocol and port,
-including whether the tunnel connector's network identity can use each flow. A private resolver
-TCP/53 route usable by that identity is outside the independent-denial guarantee; it MUST NOT
-be described as universal denial or made safe merely by calling it DNS. No broad private-subnet
-or all-port exception qualifies as least-privilege infrastructure. Preserve arbitrary ports to
-eligible public destinations. Desired policy objects alone do not establish enforcement.
+routing/NAT and any permitted infrastructure flows by exact endpoint or declared public range,
+protocol and port, including whether the tunnel connector's network identity can use each flow.
+An infrastructure flow usable by that identity is outside the independent-denial guarantee; it
+MUST NOT be described as universal denial or made safe merely by naming its purpose. It never
+authorizes a tunnel destination. No broad private-subnet or all-port exception qualifies as
+least-privilege infrastructure. Preserve the tunnel coverage of DST-2 to eligible public
+destinations. Desired policy objects alone do not establish enforcement.
 
 **DST-8** The relay cannot verify that a recorded destination belongs to the holder, and is not
 asked to. What bounds the residual is economic, and is stated so that nobody mistakes it for a
