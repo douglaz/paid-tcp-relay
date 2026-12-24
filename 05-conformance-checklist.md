@@ -116,7 +116,10 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
 - [ ] **CNF-12** `DST-2` says "A recorded destination eligible under DST-4 is reachable on
       **any port**, never on one port alone (`ADR-0003`)." Attempt an undeclared destination on
       the SSH port and on another, both refused, and an eligible recorded destination on a
-      non-SSH port, which succeeds. (`DST-1`, `DST-2`)
+      non-SSH port, which succeeds. For a profile that declares a narrower tunnel coverage, instead
+      show success on a covered port, and refusal with `address` and no dial on an uncovered port
+      and, where one is omitted, for the omitted address family. Check that the omission is
+      reported as unavailable coverage. (`DST-1`, `DST-2`)
 - [ ] **CNF-13** Exercise DST-3 by driving a probe tool flat out at one recorded destination
       and measuring the rate the relay actually allows against
       `relay.min_spacing`, `relay.window` and `relay.window_cap`, including clock/window
@@ -134,16 +137,17 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       unrelated public positive controls. Check reporting against DST-2: "A DST-4 exclusion
       MUST be reported as unavailable coverage, never as closed ports or a successful outside-in
       verification." Refuse a public DNS name changing to a private address, mixed public and
-      private answers, and retries; observe numeric dialer targets and successful public SSH and
-      other-port controls. Application-policy demonstrations are unconditional. Separately demonstrate independent firewall enforcement
-      where adopted or required by a consumer; explicitly record omissions otherwise. In an
+      private answers, and retries; observe numeric dialer targets and successful public controls on
+      SSH and another port, or on the covered ports where a narrower tunnel coverage is declared.
+      Application-policy demonstrations are unconditional. Separately demonstrate independent
+      firewall enforcement where adopted or required by a consumer; explicitly record omissions otherwise. In an
       isolated enforcement setup, bypass the application guard and attempt forbidden, self and
-      adopted environment routes in both families, with public SSH and other-port controls.
+      adopted environment routes in both families, with public controls on the covered ports.
       Attempt declared infrastructure endpoints and neighboring addresses/ports to verify exact
-      coverage, recording whether the connector identity can use each exception. Check any
-      private resolver TCP/53 exception against DST-7: "A private resolver TCP/53 route usable
-      by that identity is outside the independent-denial guarantee; it MUST NOT be described as
-      universal denial or made safe merely by calling it DNS."
+      coverage, recording whether the connector identity can use each exception. Check each
+      exception against DST-7: "An infrastructure flow usable by that identity is outside the
+      independent-denial guarantee; it MUST NOT be described as universal denial or made safe
+      merely by naming its purpose."
       Deliberately opening a forbidden rule must be detected. Local namespace/firewall evidence
       covers that setup, not a future deployment's enforcement, host exceptions or routing/NAT.
       Effective deployment inventory and enforcement require their own bound evidence.
