@@ -183,6 +183,28 @@ class Gates(unittest.TestCase):
         self.edit("00-overview.md", lambda t: t + "\n**OVR-7** Cited by nothing.\n")
         self.assertRejects("check_coverage", "FAIL: newly uncovered: OVR-7")
 
+    def test_timing_gate_rejects_a_figure_no_document_cites_and_a_citation_with_no_figure(self):
+        self.assertPasses("check_timing")
+        self.replace("bundle/timing.toml", "\nwindow_cap = 200", "\nwindow_limit = 200")
+        self.assertRejects("check_timing", "FAIL relay.window_cap is cited but")
+        self.assertRejects("check_timing", "FAIL relay.window_limit is defined but no root document cites it")
+
+    def test_timing_gate_rejects_a_figure_that_is_not_positive(self):
+        for old, new in (("window_cap = 200", "window_cap = 0"), ('"15m"', '"0m"'), ('"30s"', '"soon"')):
+            with self.subTest(new):
+                self.replace("bundle/timing.toml", old, new)
+                self.assertRejects("check_timing", "is not a positive integer or duration")
+                self.replace("bundle/timing.toml", new, old)
+
+    def test_timing_gate_rejects_a_lean_copy_that_drifts(self):
+        for path, old, new in (("Pacing", "⟨1, 900, 200,", "⟨1, 900, 201,"),
+                               ("Session", "dialTimeout := 15", "dialTimeout := 16")):
+            with self.subTest(path):
+                path = f"formal/RelayFormal/{path}.lean"
+                self.replace(path, old, new)
+                self.assertRejects("check_timing", f"FAIL {path} copies")
+                self.replace(path, new, old)
+
     def test_obligation_gate_reads_past_a_dot_inside_a_name(self):
         self.edit("00-overview.md", lambda t: t + "\n**OVR-7** `OPR-1` MUST apply `relay.no_such_cap`.\n")
         self.assertRejects("check_obligations", "mentions none of: no_such_cap")
@@ -262,6 +284,14 @@ class Rules(unittest.TestCase):
         self.assertRule("DST-3", "different ports of one host MUST share one spacing and one window")
         self.assertRule("CNF-13", "across many ports of that host")
         self.assertRule("OPR-1", "paced per recorded host")
+
+    def test_undecided_pass_bounds_stand_as_placeholders_naming_f5(self):
+        self.assertRule("PAS-8", "neither is decided yet (`F5`)")
+        timing = read(os.path.join(ROOT, "bundle/timing.toml"))
+        finding = read(os.path.join(ROOT, "06-open-findings.md")).partition("**F5.")[2].partition("**F6.")[0]
+        for name in ("max_destinations", "pass_expiry"):
+            self.assertRegex(timing, rf"(?m)^# {name} .*undecided \(F5, PAS-8\)$")
+            self.assertIn(f"`{name}`", finding)
 
     def test_no_document_sells_a_quota_the_set_does_not_define(self):
         self.assertRule("PAS-8", "no rule here meters or caps the bytes")

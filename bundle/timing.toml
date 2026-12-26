@@ -10,6 +10,7 @@ min_spacing = "1s"         # per recorded host, all ports: minimum interval betw
 window = "15m"             # per recorded host, all ports: the pacing window (DST-3)
 window_cap = 200           # per recorded host, all ports: dials allowed per window (DST-3)
 # max_destinations         # per pass, recorded destinations allowed: undecided (F5, PAS-8)
+# pass_expiry              # per pass, default lifetime from purchase: undecided (F5, PAS-8)
 
 auth_timeout = "30s"      # placeholder; challenge to complete AUTH, /v2/ only (WIR-13)
 dial_timeout = "15s"      # placeholder; accepted AUTH through OK, /v2/ only (WIR-13)

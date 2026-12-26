@@ -41,10 +41,12 @@ receives only an admitted address, a replayed AUTH is refused. The module moves 
 set grows a formal layer; until then tau-web's index is the proof of record and this set's
 prose is authoritative. tau-web's `TASKS.md` carries the port.
 
-**F5. OPEN — the destination cap's figure.** (`PAS-8`, `DST-3`.) A pass's recorded destinations
-are "capped in number" and no number is named anywhere. The cap is an anti-abuse bound of the
-same family as pacing, so it belongs in `bundle/timing.toml` with a rationale; the figure is
-undecided.
+**F5. OPEN — a pass's default bounds: its destination cap and its expiry.** (`PAS-8`, `DST-3`.)
+A pass's recorded destinations are "capped in number" and a pass runs "until it expires", and no
+default figure is named for either. The cap is an anti-abuse bound of the same family as pacing;
+the expiry is what a purchase buys. Both belong in `bundle/timing.toml` with a rationale, where
+`max_destinations` and `pass_expiry` stand commented out until the relay's owner decides them. An
+implementation picks neither figure on this set's behalf.
 
 **F6. OPEN — a rentable relay.** (`OPR-3`, `PAS-7`.) tau-web's ADR 0019 kept "a rentable relay
 remains a candidate lnrent tenant for later": a relay sold as a service through lnrent's
