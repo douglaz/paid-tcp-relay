@@ -37,9 +37,10 @@ companion carries the v1 handshake as a state machine and the destination pipeli
 stages — `TauWeb.Relay` under tau-web `tools/formal/`, tagged to tau-web's `CHN-15`, `CHN-16`
 and `CHN-16a`, with `docs/design/relay-witnesses-v1.json` as its witness file. The theorems
 are this set's properties: no dial before the AUTH is accepted, no byte before OK, the dialer
-receives only an admitted address, a replayed AUTH is refused. The module moves here when this
-set grows a formal layer; until then tau-web's index is the proof of record and this set's
-prose is authoritative. tau-web's `TASKS.md` carries the port.
+receives only an admitted address, a replayed AUTH is refused. This set now has its own
+formal layer in `formal/`, which proves these properties against the identifiers here; its
+`AUDIT_VS_SPEC.md` lists what the proofs leave out, and this set's prose is authoritative. What
+stays open is whether tau-web retires its module, which is tau-web's to decide.
 
 **F5. OPEN — a pass's default bounds: its destination cap and its expiry.** (`PAS-8`, `DST-3`.)
 A pass's recorded destinations are "capped in number" and a pass runs "until it expires", and no

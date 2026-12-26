@@ -3,13 +3,19 @@ name: gates
 # A green check that asserts nothing is worse than no check (a sibling set once shipped
 # a CI leg that tested the same configuration as the leg beside it and reported both green). So
 # every gate that can be broken on purpose is broken on purpose here, on a
-# scratch copy, and the run fails if the gate does not.
+# scratch copy, and the run fails unless the gate says why it refused
+# (`tools/expect-fail.sh`): a gate that crashes also exits 1.
 
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+
+# A newer push to a pull request supersedes the run before it. Every other run is its own group.
+concurrency:
+  group: gates-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 env:
   SHELL_CMD: nix develop ${{ github.workspace }} --command
@@ -21,6 +27,7 @@ jobs:
   gates:
     name: specification gates
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,11 +45,8 @@ jobs:
           cp -r . "$tmp/repo"
           cd "$tmp/repo"
           printf '\nA citation to `WIR-9999`, which does not exist.\n' >> 00-overview.md
-          if $SHELL_CMD python3 tools/check_ids.py; then
-            echo "::error::identifier gate passed a document with a dangling citation"
-            exit 1
-          fi
-          echo "identifier gate correctly rejected a dangling citation"
+          $SHELL_CMD bash tools/expect-fail.sh "DANGLING: ['WIR-9999']" \
+            python3 tools/check_ids.py
 
       - name: Prove the obligation gate can fail
         run: |
@@ -52,11 +56,8 @@ jobs:
           cd "$tmp/repo"
           printf '\n**OVR-9998** The relay `OPR-1` MUST record `a_column_opr1_never_mentions`.\n' \
             >> 00-overview.md
-          if $SHELL_CMD python3 tools/check_obligations.py; then
-            echo "::error::obligation gate passed a duty its target never mentions"
-            exit 1
-          fi
-          echo "obligation gate correctly rejected an orphaned obligation"
+          $SHELL_CMD bash tools/expect-fail.sh "mentions none of: a_column_opr1_never_mentions" \
+            python3 tools/check_obligations.py
 
       - name: Prove the citation gate can fail
         run: |
@@ -66,11 +67,8 @@ jobs:
           cd "$tmp/repo"
           printf '\n`OVR-1` says "a phrase OVR-1 has never contained anywhere".\n' \
             >> 00-overview.md
-          if $SHELL_CMD python3 tools/check_citations.py; then
-            echo "::error::citation gate passed a quote its target does not contain"
-            exit 1
-          fi
-          echo "citation gate correctly rejected an unverifiable quoted attribution"
+          $SHELL_CMD bash tools/expect-fail.sh "attributes to OVR-1 a phrase OVR-1 does not contain" \
+            python3 tools/check_citations.py
 
       - name: Prove the fixture gate can fail
         run: |
@@ -78,12 +76,10 @@ jobs:
           tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
           cp -r . "$tmp/repo"
           cd "$tmp/repo"
-          printf '{"ok": true, "created_at": 1.5}\n' > fixtures/wire/broken.json
-          if $SHELL_CMD python3 tools/check_fixtures.py; then
-            echo "::error::fixture gate passed a non-integer number"
-            exit 1
-          fi
-          echo "fixture gate correctly rejected a non-integer number"
+          # A generated fixture, so that being an unexpected file cannot be what fails it.
+          sed -i 's/1758672000/1758672000.5/' fixtures/wire/auth.json
+          $SHELL_CMD bash tools/expect-fail.sh "FAIL fixtures/wire/auth.json: \$.created_at: non-integer number 1758672000.5" \
+            python3 tools/check_fixtures.py
 
       - name: Prove the coverage gate can fail
         run: |
@@ -91,11 +87,41 @@ jobs:
           tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
           cp -r . "$tmp/repo"
           cd "$tmp/repo"
-          # An uncovered requirement above the recorded baseline is a regression.
-          printf '\n**OVR-9997** A requirement no conformance item cites.\n' >> 00-overview.md
           # 9997 would be an outlier for the identifier gate; the coverage gate does not care.
-          if $SHELL_CMD python3 tools/check_coverage.py; then
-            echo "::error::coverage gate passed a fall below the recorded baseline"
-            exit 1
-          fi
-          echo "coverage gate correctly rejected an uncovered requirement"
+          printf '\n**OVR-9997** A requirement no conformance item cites.\n' >> 00-overview.md
+          $SHELL_CMD bash tools/expect-fail.sh "FAIL: newly uncovered: OVR-9997" \
+            python3 tools/check_coverage.py
+
+      - name: Prove the timing gate can fail
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+          cp -r . "$tmp/repo"
+          cd "$tmp/repo"
+          sed -i 's/^window_cap = 200/window_cap = 0/' bundle/timing.toml
+          $SHELL_CMD bash tools/expect-fail.sh "FAIL relay.window_cap = 0 is not a positive integer or duration" \
+            python3 tools/check_timing.py
+
+  formal:
+    name: Lean companion
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      - name: Build the proofs and replay them in the kernel
+        run: nix shell --inputs-from . nixpkgs#elan --command bash -c 'cd formal && lake build && lake env leanchecker RelayFormal'
+
+      - name: Prove the axiom audit can fail
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+          cp -r . "$tmp/repo"
+          cd "$tmp/repo/formal"
+          printf '\ntheorem ci_false : False := sorry\n' >> RelayFormal/Credit.lean
+          nix shell --inputs-from "$GITHUB_WORKSPACE" nixpkgs#elan --command \
+            bash ../tools/expect-fail.sh "ci_false depends on the axiom sorryAx" lake build

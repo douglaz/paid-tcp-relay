@@ -1,6 +1,7 @@
 {
   # Dev shell for this specification set: the Python the document gates need.
-  # No Lean yet -- tau-web's TauWeb.Relay carries the formal companion (F4).
+  # The Lean companion in formal/ is not built here: its toolchain is formal/lean-toolchain's, which
+  # elan installs, and the workflow's `formal` job builds and checks it.
   description = "paid-tcp-relay specification gates";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/aff8a0b28396750446e5537a96461bc4facdb287";

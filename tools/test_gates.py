@@ -6,6 +6,7 @@ Offline. Gate tests run the real script on a scratch copy of this repository.
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -212,6 +213,37 @@ class Gates(unittest.TestCase):
     def test_obligation_gate_tracks_four_letter_names(self):
         self.edit("00-overview.md", lambda t: t + "\n**OVR-7** `OPR-8` MUST check the `dial`.\n")
         self.assertRejects("check_obligations", "mentions none of: dial")
+
+
+class Workflow(unittest.TestCase):
+    def setUp(self):
+        text = read(os.path.join(ROOT, ".github/workflows/gates.yml"))
+        self.top, _, jobs = text.partition("\njobs:\n")
+        parts = re.split(r"(?m)^  (\w+):\n", jobs)
+        self.jobs = dict(zip(parts[1::2], parts[2::2]))
+
+    def test_every_job_is_bounded_and_shares_the_same_pinned_actions(self):
+        self.assertEqual(set(self.jobs), {"gates", "formal"})
+        pins = [re.findall(r"uses: (\S+)", job) for job in self.jobs.values()]
+        self.assertEqual(pins[0], pins[1])
+        for pin in pins[0]:
+            self.assertRegex(pin, r"@[0-9a-f]{40}$")
+        self.assertIn("\n    timeout-minutes: 15\n", self.jobs["gates"])
+        self.assertIn("\n    timeout-minutes: 45\n", self.jobs["formal"])
+
+    def test_only_superseded_pull_request_runs_are_cancelled(self):
+        self.assertIn("group: gates-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}\n"
+                      "  cancel-in-progress: true", self.top)
+
+    def test_the_formal_job_builds_replays_and_refuses_sorry(self):
+        self.assertIn("lake build && lake env leanchecker RelayFormal", self.jobs["formal"])
+        self.assertIn("theorem ci_false : False := sorry", self.jobs["formal"])
+        self.assertIn('expect-fail.sh "ci_false depends on the axiom sorryAx" lake build', self.jobs["formal"])
+
+    def test_every_gate_has_a_control_that_names_its_diagnostic(self):
+        gates = set(re.findall(r"python3 tools/(check_\w+)\.py", read(os.path.join(ROOT, "tools/check-all.sh"))))
+        controls = re.findall(r'expect-fail\.sh "[^"]+" \\\n\s+python3 tools/(check_\w+)\.py', self.jobs["gates"])
+        self.assertEqual(sorted(gates), sorted(controls))
 
 
 class Rules(unittest.TestCase):
