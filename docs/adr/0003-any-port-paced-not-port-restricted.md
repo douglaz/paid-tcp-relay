@@ -37,7 +37,8 @@ of those limits. That is priced here so nobody mistakes it for a cryptographic b
 
 - `DST-3`'s figures — minimum spacing, window, window cap — are named in `bundle/timing.toml`
   and are the anti-abuse control, not politeness.
-- The destination cap's figure is still unnamed (`F5`).
+- The destination cap is named there too, `relay.max_destinations`: a default the operator may change
+  and must publish (`PAS-8`).
 
 ## October 26 eligibility amendment
 

@@ -414,14 +414,6 @@ class Rules(unittest.TestCase):
         self.assertRule("CNF-13", "across many ports of that host")
         self.assertRule("OPR-1", "paced per recorded host")
 
-    def test_undecided_pass_bounds_stand_as_placeholders_naming_f5(self):
-        self.assertRule("PAS-8", "neither is decided yet (`F5`)")
-        timing = read(os.path.join(ROOT, "bundle/timing.toml"))
-        finding = read(os.path.join(ROOT, "06-open-findings.md")).partition("**F5.")[2].partition("**F6.")[0]
-        for name in ("max_destinations", "pass_expiry"):
-            self.assertRegex(timing, rf"(?m)^# {name} .*undecided \(F5, PAS-8\)$")
-            self.assertIn(f"`{name}`", finding)
-
     def test_no_document_sells_a_quota_the_set_does_not_define(self):
         self.assertRule("PAS-8", "no rule here meters or caps the bytes")
         for path in sum(docs(), []):

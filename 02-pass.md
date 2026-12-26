@@ -56,7 +56,8 @@ offered to others, not of the protocol.
 operator sets and MUST publish to holders before purchase, so a holder knows what a pass buys.
 A pass buys its recorded destinations and a dial pace until it expires; no rule here meters or caps
 the bytes it carries or the connections it holds open (`F7`).
-The default figures belong in `bundle/timing.toml` (`OPR-7`); neither is decided yet (`F5`).
+The defaults are `relay.pass_expiry` and `relay.max_destinations`. An operator MAY set others; the
+figures it publishes in its terms (`WIR-19`) are the ones that hold for a pass bought under them.
 
 **PAS-9** **/v2/ retirement and removal.** A hand-removed pass is retired, distinct from a
 PAS-5 signed revocation. Under `/v2/`, revocation, retirement and reaching the recorded expiry

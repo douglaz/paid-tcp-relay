@@ -30,6 +30,11 @@ The value a `/v1/` relay sends can change, so the order of upgrades matters. A r
 alias that names its primary origin in every challenge worked with a client that did not compare; an
 updated client that dials the alias sends no AUTH. Such a relay is updated before its clients.
 
+The same day settled what `/v1/` had left unstated: early text and data sent while an AUTH is checked,
+the tag counts, a refusal at dial start, a refused path, the code for revocation, and the deadlines a
+relay may apply. Each names an outcome where the text named none, or allows one a relay already had. No
+stated frame, reason, close code or check order changes, so these need no new prefix either.
+
 ## Alternatives
 
 Mutating `/v1/` would violate the revision boundary. A browser cannot request close code
