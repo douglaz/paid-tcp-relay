@@ -543,13 +543,13 @@ theorem completed_dial_opened_or_dropped (C : Crypto Key Id Sig) (ctx : Ctx) (w 
       cases hv : ctx.profile <;> simp [gate, deadlineFailure, hp, hv, Phase.key?]
     simp [step, hg, hp, handle]
 
-/-- OK means "authorized and connected": it is sent only from a started dial to an address that an
-accepted AUTH obtained. -/
+/-- OK means "authorized and connected": it is sent only in the step where a started dial reports that
+TCP is up, and that dial went to an address an accepted AUTH obtained. -/
 theorem ok_only_after_dial (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : Conn Key Id Sig)
     (ins : List (World Key × Input Key Id Sig)) (outs : List Action)
     (h : Reach C ctx t0 c ins outs) (w : World Key) (i : Input Key Id Sig)
     (hx : Action.ok ∈ (step C ctx w c i).2) :
-    ∃ k a, c.phase = .dialing k a ∧ Accepted C ctx ins k a ∧ Action.dial a ∈ outs := by
+    ∃ k a, c.phase = .dialing k a ∧ i = .dialUp ∧ Accepted C ctx ins k a ∧ Action.dial a ∈ outs := by
   have inv := reach_inv C ctx t0 c ins outs h
   unfold step at hx
   cases hg : gate ctx w c with
@@ -562,8 +562,9 @@ theorem ok_only_after_dial (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : C
     simp only at hx
     cases hp : c.phase with
     | dialing k a =>
-      rw [hp] at inv
-      exact ⟨k, a, rfl, inv.1, inv.2.1⟩
+      rw [hp] at inv hx
+      have up : i = .dialUp := by cases i <;> simp [handle] at hx ⊢
+      exact ⟨k, a, rfl, up, inv.1, inv.2.1⟩
     | checking ev =>
       rw [hp] at hx
       cases i <;> simp only [handle] at hx <;> try (simp at hx; done)

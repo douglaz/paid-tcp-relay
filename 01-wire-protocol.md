@@ -186,9 +186,11 @@ How a holder buys a pass, records a destination and revokes, over ordinary HTTPS
 wire prefix and adds no frame to either; its version is its `challenge` text (`WIR-20`). What the
 operations do to a pass is `PAS-1`, `PAS-4`, `PAS-5` and `PAS-11`'s to state.
 
-**WIR-15** **The endpoint.** A relay that sells passes MUST serve `GET /pass` and `POST /pass` at the
-origin of its public base URL: for base `wss://<authority>/` the URL is `https://<authority>/pass`,
-with no query. A relay with several bases serves it at each. One that sells none MAY serve it. `GET` answers with the offer. `POST`
+**WIR-15** **The endpoint.** A relay that offers passes for sale, or holds a pass for anyone but its
+own operator, MUST serve `GET /pass` and `POST /pass`. Passes recorded by hand (`PAS-6`) count, because
+their holders revoke there. They stand at the origin of its public base URL: for base `wss://<authority>/` the URL is `https://<authority>/pass`,
+with no query. A relay with several bases serves it at each. One that serves only its operator (`PAS-7`) MAY leave it out. `GET` answers with the offer, which is
+`sales-off` at a relay that sells none. `POST`
 carries one signed event (`WIR-16`) as its whole body, UTF-8 JSON of at most `relay.control_max_bytes`
 bytes, with exactly one `Content-Length` header and no transfer coding. The relay MUST serve this over
 HTTP/1.1, MUST ignore the request's `Content-Type`, and MUST NOT redirect.
@@ -291,8 +293,10 @@ operator applies on this relay, in a form a client can read. Its members are:
 - `dial_pace`: `min_spacing_secs`, `window_secs` and `window_cap`, the figures `DST-3` applies.
 
 A `limits` object MUST carry `ports`, `families` and `dial_pace`, and MUST leave out either of the
-other two that the relay does not bound. It is a statement and not a term of sale: nobody signs it,
-and it may change.
+other two that the relay does not bound. `ports` and `families` state
+the coverage of `/v2/` where the relay serves it, and of `/v1/` where it serves only that; under `/v1/`
+every port is covered (`DST-2`). `limits` is a
+statement and not a term of sale: nobody signs it, and it may change.
 
 **WIR-20** **Repetition and separation.** A control event is not single use: nothing in it is fresh but
 `created_at`, and the relay keeps no list of events seen. An event may therefore arrive again while
@@ -304,7 +308,8 @@ and it may change.
 - `record` adds a host to a set, and a host already there is answered `recorded` even when the record
   is full. The holder has no message that removes a host, so an old event undoes nothing of theirs,
   and it cannot restore a host the operator removed (`PAS-4`);
-- `revoke` is final, and a repeat is answered `revoked`.
+- `revoke` is final, and a repeat is answered `revoked`. One refused because the key had no pass yet can
+  still take effect later, which is why its signer does not pay for that key (`PAS-11`).
 
 A control event and an AUTH share a `kind` and a key, and neither works as the other. A `WIR-4`
 challenge is 43 characters long and `pass-control-v1` is not, so the two can never be equal; besides, a

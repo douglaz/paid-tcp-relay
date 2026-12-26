@@ -33,7 +33,10 @@ updated client that dials the alias sends no AUTH. Such a relay is updated befor
 The same day settled what `/v1/` had left unstated: early text and data sent while an AUTH is checked,
 the tag counts, a refusal at dial start, a refused path, the code for revocation, and the deadlines a
 relay may apply. Each names an outcome where the text named none, or allows one a relay already had. No
-stated frame, reason, close code or check order changes, so these need no new prefix either.
+stated frame, reason, close code or check order changes, so these need no new prefix either. One of them
+can turn away an AUTH that the text once allowed: `WIR-5` now bounds the message at
+`relay.auth_max_bytes`. No tag that `WIR-5` asks for comes near that size; a client that fills the message
+with anything else must keep it under the bound.
 
 ## Alternatives
 

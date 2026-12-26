@@ -39,6 +39,11 @@ request, and a body outside the event would need its own binding to the signatur
 **Renewing a key.** Extending a pass under its old key lets old events apply to the new period, and links
 two purchases that `PAS-2` keeps apart. A holder buys again with a new key.
 
+**Starting the period when the relay notices the payment.** It would give back the time lost while a relay
+is down. It would also let a relay restored from an old copy start a paid period again, and make `expires`
+depend on when somebody asked. Settlement is one recorded moment. The signed `length_secs` counts from it,
+so an operator who offers a very short length sells one that can run out before it is noticed.
+
 **Putting the limits into the terms.** Clients sign the whole object and compare its members, so a fifth
 member breaks them. `limits` stands beside it, unsigned.
 
@@ -49,4 +54,6 @@ it. For the rest, `status` tells a holder what they may know about their own key
 
 - A lost answer costs nothing: the client asks `status`, or repeats itself.
 - A new control format takes a new challenge text, and a relay can serve both.
+- A buyer trusts the operator to credit a payment. The protocol proves neither payment nor refusal to
+  anybody else.
 - A holder cannot remove one host. Revoking the pass is the only signed way to narrow it.

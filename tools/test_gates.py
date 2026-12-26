@@ -367,6 +367,28 @@ class Rules(unittest.TestCase):
         self.assertEqual({a["body"]["reason"] for a in bodies if "reason" in a["body"]},
                          set(re.findall(r"^- `([a-z0-9-]+)`:", rule, re.M)))
 
+    def test_the_pending_answer_matches_the_signed_terms_and_its_invoice(self):
+        """WIR-18's three comparisons, reading the invoice itself. It is a historical one, long expired."""
+        body = next(a["body"] for a in fixture("control/answers.json") if a["body"]["status"] == "pending")
+        self.assertEqual(body["terms"], json.loads(fixture("control/buy.json")["tags"][2][2]))
+        prefix, data = body["invoice"].rsplit("1", 1)
+        words = ["qpzry9x8gf2tvdw0s3jn54khce6mua7l".index(c) for c in data]
+        polymod = 1
+        for v in [ord(c) >> 5 for c in prefix] + [0] + [ord(c) & 31 for c in prefix] + words:
+            top, polymod = polymod >> 25, (polymod & 0x1ffffff) << 5 ^ v
+            for i, g in enumerate((0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3)):
+                polymod ^= g if top >> i & 1 else 0
+        self.assertEqual(polymod, 1)
+        micro_btc = re.fullmatch(r"lnbc(\d+)u", prefix)[1]
+        self.assertEqual(int(micro_btc) * 100, body["terms"]["price_sat"])
+        fields, at = {}, 7  # past the timestamp; the last 110 words are the signature and checksum
+        while at < len(words) - 110:
+            size = words[at + 1] * 32 + words[at + 2]
+            fields[words[at]] = words[at + 3:at + 3 + size]
+            at += 3 + size
+        bits = "".join(f"{w:05b}" for w in fields[1])[:256]
+        self.assertEqual(f"{int(bits, 2):064x}", body["id"])
+
     def test_altered_auth_is_caught_only_by_recomputing_the_id(self):
         self.assertRule("WIR-6", "event id the relay recomputes from the received event's own fields",
                         "`sig` verifies over that recomputed id")

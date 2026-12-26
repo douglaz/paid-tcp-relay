@@ -30,7 +30,7 @@ addition MUST carry the relay key's signature, so nobody but the key holder can 
 The record is read at the host and not at the port (`DST-2`). The message is `WIR-17`'s `record`; an
 operator MAY record by hand (`PAS-6`). A host the operator removed from a pass MUST stay refused for
 `record` under that pass until the operator allows it again, so an event signed before the removal
-cannot restore it.
+cannot undo it.
 
 **PAS-5** Revocation is a message signed by the pass's key. A revoked pass MUST close its live
 connections and refuse new ones immediately. Under `/v1/` those connections close with code 1008,
@@ -87,13 +87,25 @@ since. After that:
 |---|---|---|
 | invoice unpaid | the same invoice | the same invoice |
 | active, expired or revoked | that state, and no invoice | that state |
-| invoice lapsed unpaid | `expired` with `expires` 0 if this `buy` finds the lapse; otherwise a new invoice | `none` |
+| retired (`PAS-9`) | `revoked`, and no invoice | `revoked` |
+| invoice lapsed unpaid | `expired` with `expires` 0 if this `buy` finds the lapse; otherwise a new invoice | `none`, or `unavailable` while sales are not open |
+
+A key whose pass was recorded by hand (`PAS-6`) is answered by the state of that pass, in the same way.
+An invoice has lapsed only when the relay's Lightning node reports that it ended unpaid and can no longer
+be paid. The clock alone does not make it lapse, and neither does a missing record: a node restored from
+an older copy can have forgotten an invoice that was paid. While a payment may still be under way, or the
+node cannot be read or does not know the invoice, the relay MUST keep the quote, MUST NOT issue another
+invoice for the key, and answers `payment-unavailable` when it cannot tell. The operator MAY settle such a
+case by hand once they have established what happened.
 
 `expires` 0 says that no pass ever began, so the key can still buy one. A `buy` is judged against the
 terms on offer now and only while the relay sells: with sales off, or after the terms changed, it can be
 answered `unavailable` or `refused` whatever the key holds. `status` is how a holder learns the state.
 
-A revoked or expired key MUST NOT become active again, whatever it signs or pays. A holder who wants
+A revoked, retired or expired key MUST NOT become active again, whatever it signs or pays. A holder who wants
 access again buys it with a new key (`PAS-2`), which also keeps an old event from meaning anything for
 the new pass. A key with no pass yet has nothing to revoke: a `revoke` is refused while the invoice is
-unpaid, and accepted for an expired pass.
+unpaid, and accepted for an expired pass. The same event can arrive again after the payment and revoke the
+new pass. So a client that has signed a `revoke` for a key MUST NOT pay an invoice for that key, and one
+that has started such a payment MUST NOT sign a `revoke` until it has seen the pass `active` or learned
+that the payment failed, unless its holder accepts losing what was paid.
