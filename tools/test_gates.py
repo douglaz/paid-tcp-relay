@@ -30,16 +30,67 @@ def origin(url):
     return u.scheme, u.hostname, u.port or 443
 
 
+def copy_repo(src, dst):
+    """The tracked set only: build output is large, and a dangling `result` link stops copytree."""
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns(
+        ".git", ".beads", "__pycache__", ".lake", "result*", ".context", ".gstack"))
+
+
+def bip340_verifies(pub, msg, sig):
+    """BIP-340 verification from the BIP's text, sharing no code with the signer it checks."""
+    p, n = 2**256 - 2**32 - 977, 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+    g = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+         0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+
+    def add(a, b):
+        if not a or not b or (a[0] == b[0] and a != b):
+            return None if a and b else a or b
+        m = 3 * a[0]**2 * pow(2 * a[1], -1, p) if a == b else (b[1] - a[1]) * pow(b[0] - a[0], -1, p)
+        x = (m * m - a[0] - b[0]) % p
+        return x, (m * (a[0] - x) - a[1]) % p
+
+    def mul(k, point):
+        out = None
+        for bit in bin(k)[2:]:
+            out = add(add(out, out), point if bit == "1" else None)
+        return out
+
+    x, r, s = int(pub, 16), int(sig[:64], 16), int(sig[64:], 16)
+    y = pow(x**3 + 7, (p + 1) // 4, p)
+    if x >= p or r >= p or s >= n or (y * y - x**3 - 7) % p:
+        return False
+    tag = hashlib.sha256(b"BIP0340/challenge").digest()
+    e = int.from_bytes(hashlib.sha256(tag * 2 + bytes.fromhex(sig[:64] + pub) + msg).digest(), "big")
+    point = add(mul(s, g), mul(-e % n, (x, y if y % 2 == 0 else p - y)))
+    return point is not None and point[1] % 2 == 0 and point[0] == r
+
+
+def event_id(event):
+    body = json.dumps([0] + [event[k] for k in ("pubkey", "created_at", "kind", "tags", "content")],
+                      separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
 class Gates(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.repo = os.path.join(tmp.name, "repo")
-        shutil.copytree(ROOT, self.repo, ignore=shutil.ignore_patterns(".git", ".beads", "__pycache__"))
+        copy_repo(ROOT, self.repo)
 
     def gate(self, name):
         return subprocess.run([sys.executable, f"tools/{name}.py"], cwd=self.repo,
-                              capture_output=True, text=True)
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def assertPasses(self, name):
+        run = self.gate(name)
+        self.assertEqual(run.returncode, 0, run.stdout)
+
+    def assertRejects(self, name, diagnostic):
+        """A crash also exits 1, so the exit status alone proves nothing."""
+        run = self.gate(name)
+        self.assertIn(diagnostic, run.stdout)
+        self.assertEqual(run.returncode, 1, run.stdout)
 
     def edit(self, path, change):
         path = os.path.join(self.repo, path)
@@ -48,23 +99,97 @@ class Gates(unittest.TestCase):
         with open(path, "w") as f:
             f.write(change(text))
 
+    def replace(self, path, old, new):
+        def change(text):
+            self.assertIn(old, text)
+            return text.replace(old, new)
+        self.edit(path, change)
+
+    def test_scratch_copy_skips_build_output(self):
+        os.symlink("/nonexistent", os.path.join(self.repo, "result-1"))
+        os.makedirs(os.path.join(self.repo, "formal/.lake/build"))
+        copy = self.repo + "-copy"
+        copy_repo(self.repo, copy)
+        self.assertFalse(os.path.lexists(os.path.join(copy, "result-1")))
+        self.assertFalse(os.path.exists(os.path.join(copy, "formal/.lake")))
+
+    def test_expect_fail_needs_the_diagnostic_and_not_just_a_failure(self):
+        def control(script):
+            return subprocess.run(["bash", "tools/expect-fail.sh", "FAIL: x", "bash", "-c", script],
+                                  cwd=self.repo, capture_output=True).returncode
+        self.assertEqual(control("echo 'FAIL: x' >&2; exit 1"), 0)
+        self.assertEqual(control("echo Traceback; exit 1"), 1)
+        self.assertEqual(control("echo 'FAIL: x'"), 1)
+
     def test_fixture_gate_rejects_an_altered_auth_tag(self):
-        self.assertEqual(self.gate("check_fixtures").returncode, 0)
-        self.edit("fixtures/wire/auth.json", lambda t: t.replace("203.0.113.10", "203.0.113.11"))
-        self.assertEqual(self.gate("check_fixtures").returncode, 1)
+        self.assertPasses("check_fixtures")
+        self.replace("fixtures/wire/auth.json", "203.0.113.10", "203.0.113.11")
+        self.assertRejects("check_fixtures", "FAIL fixtures/wire/auth.json: differs from")
 
     def test_fixture_gate_rejects_a_missing_fixture(self):
         os.remove(os.path.join(self.repo, "fixtures/discovery/withdrawn.json"))
-        self.assertEqual(self.gate("check_fixtures").returncode, 1)
+        self.assertRejects("check_fixtures", "FAIL fixtures/discovery/withdrawn.json: missing")
+
+    def test_fixture_gate_rejects_a_file_nothing_generates(self):
+        for name in ("wire/extra.json", "wire/notes.txt"):
+            path = os.path.join(self.repo, "fixtures", name)
+            with open(path, "w") as f:
+                f.write("{}\n")
+            self.assertRejects("check_fixtures", f"FAIL fixtures/{name}: not produced by")
+            os.remove(path)
 
     def test_citation_gate_fails_closed_without_a_usable_baseline(self):
         self.edit("00-overview.md", lambda t: t + "\n`OVR-1` says it is fine to restate.\n")
         baseline = os.path.join(self.repo, "tools/citation-baseline.json")
         self.edit("tools/citation-baseline.json", lambda t: "{")
-        self.assertNotEqual(self.gate("check_citations").returncode, 0)
+        self.assertRejects("check_citations", "FAIL: unusable baseline citation-baseline.json")
         os.remove(baseline)
-        self.assertNotEqual(self.gate("check_citations").returncode, 0)
+        self.assertRejects("check_citations", "FAIL: unusable baseline citation-baseline.json")
         self.assertFalse(os.path.exists(baseline), "the gate must not write its own baseline")
+
+    def test_citation_gate_searches_an_adr_only_when_the_sentence_names_it(self):
+        quote = "the port restriction made it **smaller**"  # ADR-0003's words, not OVR-1's
+        self.edit("00-overview.md", lambda t: t + f'\n`OVR-1` says, as `ADR-0003` does, "{quote}".\n')
+        self.assertPasses("check_citations")
+        self.edit("00-overview.md", lambda t: t + f'\n`OVR-1` says "{quote}".\n')
+        self.assertRejects("check_citations", "attributes to OVR-1 a phrase OVR-1 does not contain")
+
+    def test_citation_gate_checks_a_quote_containing_a_historical_word(self):
+        self.edit("00-overview.md", lambda t: t + '\n`OVR-1` says "a retired pass is still good".\n')
+        self.assertRejects("check_citations", '"a retired pass is still good"')
+
+    def test_identifier_gate_rejects_losing_the_highest_requirement(self):
+        self.assertPasses("check_ids")
+        self.edit("05-conformance-checklist.md", lambda t: t.partition("- [ ] **CNF-21**")[0])
+        self.assertRejects("check_ids", "NUMBER GAPS: {'CNF': [21]}")
+
+    def test_identifier_gate_makes_a_new_requirement_raise_the_high_water_mark(self):
+        self.edit("05-conformance-checklist.md", lambda t: t + "\n- [ ] **CNF-22** New. (`OVR-1`)\n")
+        self.assertRejects("check_ids", "ABOVE HIGH_WATER: {'CNF': 22}")
+
+    def test_identifier_gate_rejects_a_withdrawn_id_still_defined(self):
+        self.replace("README.md", "| Identifier | Was | Why it went |\n|---|---|---|\n",
+                     "| Identifier | Was | Why it went |\n|---|---|---|\n| `OVR-1` | a | b |\n")
+        self.assertRejects("check_ids", "DEFINED AND WITHDRAWN: ['OVR-1']")
+
+    def test_identifier_gate_rejects_conflict_markers_in_the_bundle(self):
+        self.edit("bundle/timing.toml", lambda t: t + "<<<<<<< ours\n")
+        self.assertRejects("check_ids", "CONFLICT MARKERS: ['bundle/timing.toml']")
+
+    def test_coverage_gate_rejects_trading_one_uncovered_requirement_for_another(self):
+        item = "- [ ] **CNF-1** The implementation"
+        self.replace("05-conformance-checklist.md", item, "- [ ] **CNF-1** (`WIR-11`) The implementation")
+        self.assertPasses("check_coverage")  # a listed requirement may gain its item
+        self.edit("00-overview.md", lambda t: t + "\n**OVR-7** Cited by nothing.\n")
+        self.assertRejects("check_coverage", "FAIL: newly uncovered: OVR-7")
+
+    def test_obligation_gate_reads_past_a_dot_inside_a_name(self):
+        self.edit("00-overview.md", lambda t: t + "\n**OVR-7** `OPR-1` MUST apply `relay.no_such_cap`.\n")
+        self.assertRejects("check_obligations", "mentions none of: no_such_cap")
+
+    def test_obligation_gate_tracks_four_letter_names(self):
+        self.edit("00-overview.md", lambda t: t + "\n**OVR-7** `OPR-8` MUST check the `dial`.\n")
+        self.assertRejects("check_obligations", "mentions none of: dial")
 
 
 class Rules(unittest.TestCase):
@@ -78,6 +203,20 @@ class Rules(unittest.TestCase):
                          "e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca8215"
                          "25f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0")
 
+    def test_committed_signatures_verify_independently_of_the_signer(self):
+        self.assertTrue(bip340_verifies(  # BIP-340 vector 0
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9", bytes(32),
+            "e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca8215"
+            "25f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0"))
+        names = [path.removeprefix("fixtures/") for path in gen_fixtures.fixtures()]
+        signed = {name: fixture(name) for name in names if "sig" in fixture(name)}
+        self.assertIn("wire/auth.json", signed)
+        for name, event in signed.items():
+            with self.subTest(name):
+                self.assertTrue(bip340_verifies(event["pubkey"], bytes.fromhex(event["id"]), event["sig"]))
+                self.assertFalse(bip340_verifies(event["pubkey"], bytes(32), event["sig"]))
+                self.assertEqual(event_id(event) == event["id"], name != "refusals/altered-auth.json")
+
     def test_altered_auth_is_caught_only_by_recomputing_the_id(self):
         self.assertRule("WIR-6", "event id the relay recomputes from the received event's own fields",
                         "`sig` verifies over that recomputed id")
@@ -88,9 +227,7 @@ class Rules(unittest.TestCase):
         self.assertEqual(auth["tags"], fixture("wire/auth.json")["tags"])
         self.assertIn(["challenge", fixture("wire/challenge.json")["challenge"]], auth["tags"])
         # ...and the id is not this event's.
-        body = json.dumps([0] + [auth[k] for k in ("pubkey", "created_at", "kind", "tags", "content")],
-                          separators=(",", ":"), ensure_ascii=False)
-        self.assertNotEqual(hashlib.sha256(body.encode()).hexdigest(), auth["id"])
+        self.assertNotEqual(event_id(auth), auth["id"])
 
     def test_a_relayed_challenge_is_stopped_only_by_comparing_origins(self):
         self.assertRule("WIR-4", "Under `/v1/`, `relay` MUST have the origin that connection was opened under.")

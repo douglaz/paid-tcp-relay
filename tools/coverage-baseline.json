@@ -1,5 +1,8 @@
 {
-  "max_uncovered_ratcheted": 2,
-  "recorded": "2026-09-24",
-  "note": "Lower is better. Raise only deliberately, with a reason."
+  "uncovered_ratcheted": [
+    "DST-8",
+    "WIR-11"
+  ],
+  "recorded": "2026-12-26",
+  "note": "May shrink. Add only deliberately, with a reason."
 }

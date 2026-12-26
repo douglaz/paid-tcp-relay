@@ -44,12 +44,11 @@ worst defect of 2026-09-03 and it stays a review problem.
 Exit 0 = clean, 1 = an unverifiable quote or a rise above the baseline.
 """
 
-import json
 import os
 import re
 import sys
 
-from check_ids import NS, docs, read
+from check_ids import ADR_RE, NS, baseline, docs, read
 from check_obligations import load as load_requirements
 
 BASELINE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -86,7 +85,8 @@ DOC = re.compile(r"`(\d\d-[a-z-]+\.md|README\.md|CONTEXT\.md|AGENTS\.md|executiv
 
 # A quotation of wording that was deliberately removed cannot be found in the
 # body, and this set retains such quotations on purpose (README, "Identifiers
-# are append-only. Text is not."). Recognise the sentence, do not check it.
+# are append-only. Text is not."). Recognise the sentence, do not check it. Only its own
+# prose counts: these words inside the quotation are the claim being checked.
 HISTORICAL = re.compile(
     r"withdraw|withdrew|until 20|previously|the original|first draft|old (?:item|text|wording)"
     r"|earlier (?:draft|version|text|wording|revision|note|phrasing)|stood (?:here|there)"
@@ -107,14 +107,13 @@ def norm(s):
     return re.sub(r"\s+", " ", s).lower().strip(" .,;:")
 
 
-def find(texts, adr, reqs):
-    """Return (unverified_quotes, unquoted_attributions)."""
+def find(texts, adrs, reqs):
+    """Return (unverified_quotes, unquoted_attributions). `adrs` maps a number to its text."""
     bad, unquoted = [], []
-    nadr = norm(adr)
     for f, text in texts.items():
         for sent in SPLIT.split(text):
             m = ATTRIB.search(sent)
-            if not m or HISTORICAL.search(sent) or TEACHING.search(sent):
+            if not m or HISTORICAL.search(QUOTE.sub(" ", sent)) or TEACHING.search(sent):
                 continue
             rid = m.group(1) or m.group(3)
             verb = (m.group(2) or "").lower()
@@ -135,7 +134,8 @@ def find(texts, adr, reqs):
             # STO-14 for it inverts the claim. Bullet lists are handled by SPLIT
             # instead, which is where that confusion actually came from.
             pool = [norm(reqs[rid][1])] if rid in reqs else []
-            pool += [norm(texts[d]) for d in DOC.findall(sent) if d in texts] + [nadr]
+            pool += [norm(texts[d]) for d in DOC.findall(sent) if d in texts]
+            pool += [norm(adrs[n]) for n in ADR_RE.findall(sent) if n in adrs]
             for q in quotes:
                 frags = [p.strip() for p in re.split(r"\.\.\.|…", q)]
                 if not any(all(fr in p for fr in frags) for p in pool):
@@ -145,8 +145,8 @@ def find(texts, adr, reqs):
 
 def main():
     root_md, adr_md = docs()
-    bad, unquoted = find({f: read(f) for f in root_md}, " ".join(map(read, adr_md)),
-                         load_requirements())
+    bad, unquoted = find({f: read(f) for f in root_md},
+                         {os.path.basename(f)[:4]: read(f) for f in adr_md}, load_requirements())
     for f, rid, q in bad:
         print(f"  {f} attributes to {rid} a phrase {rid} does not contain:")
         print(f'      "{q}"')
@@ -157,9 +157,7 @@ def main():
     print("quoted attributions verified: clean")
 
     sigs = sorted({f"{f}:{rid}" for f, rid, _ in unquoted})
-    # A missing or unreadable baseline must fail: rewriting it here would accept
-    # every standing violation.
-    base = set(json.loads(read(BASELINE))["unquoted_attributions"])
+    base = baseline(BASELINE, "unquoted_attributions")
     new = [x for x in sigs if x not in base]
     if new:
         for sig in new:

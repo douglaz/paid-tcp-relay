@@ -22,7 +22,8 @@ file under fixtures/:
   * signature fields are exactly 128 lowercase hex characters
   * `listing_id` fields are a 30402 coordinate over a 64-hex pubkey
 
-Every file tools/gen_fixtures.py produces must also exist with exactly those bytes. A
+Every file tools/gen_fixtures.py produces must also exist with exactly those bytes, and
+nothing else may sit under fixtures/ but its README. A
 well-formed AUTH with one altered tag no longer matches its signature, and no shape
 check can see that.
 
@@ -40,6 +41,7 @@ Exit status 0 = clean, 1 = failures.
 import glob
 import json
 import os
+import pathlib
 import re
 import sys
 
@@ -149,7 +151,8 @@ def check_json(body, where):
 
 def check_generated():
     problems = 0
-    for path, text in gen_fixtures.fixtures().items():
+    expected = gen_fixtures.fixtures()
+    for path, text in expected.items():
         if not os.path.isfile(path):
             print(f"FAIL {path}: missing")
             problems += 1
@@ -158,6 +161,11 @@ def check_generated():
             if f.read() != text:
                 print(f"FAIL {path}: differs from tools/gen_fixtures.py's output")
                 problems += 1
+    present = {p.as_posix() for p in pathlib.Path("fixtures").rglob("*")
+               if p.is_symlink() or not p.is_dir()}
+    for path in sorted(present - expected.keys() - {"fixtures/README.md"}):
+        print(f"FAIL {path}: not produced by tools/gen_fixtures.py")
+        problems += 1
     return problems
 
 

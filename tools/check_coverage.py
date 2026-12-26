@@ -8,14 +8,16 @@ requirement with no conformance item contradicts nothing, so every review pass
 walks straight past it.
 
 This gate measures it. A requirement is COVERED when at least one CNF item
-cites it. Coverage may not fall below the recorded baseline.
+cites it. `coverage-baseline.json` names the requirements allowed to be uncovered; any other
+uncovered requirement fails. It holds names, not a count: a count lets one requirement lose
+its item while another gains one.
 
 The baseline exists because the sibling provisiond specification recorded this
 failure twice: a session adding requirements faster than conformance items,
 noticed only when somebody counted. A specification that grows faster than its
 checklist is getting less testable, not more finished.
 
-Exit status 0 = at or above baseline, 1 = regression.
+Exit status 0 = nothing newly uncovered, 1 = regression.
 """
 
 import json
@@ -23,7 +25,7 @@ import os
 import re
 import sys
 
-from check_ids import CITE_RE, NAMESPACES, NS, ROOT, definitions, docs, read
+from check_ids import CITE_RE, NAMESPACES, NS, ROOT, baseline, definitions, docs, read
 
 BASELINE = os.path.join(ROOT, "tools", "coverage-baseline.json")
 CHECKLIST = "05-conformance-checklist.md"
@@ -83,34 +85,28 @@ def main():
         if items:
             print(f"  {ns}: {' '.join(items)}")
 
-    if not os.path.exists(BASELINE):
-        print(f"\nno baseline at {BASELINE} -- run with --write-baseline to create one")
+    base = baseline(BASELINE, "uncovered_ratcheted")
+    new = [rid for rid in uncovered if rid not in base]
+    if new:
+        print(f"\nFAIL: newly uncovered: {' '.join(new)}. A requirement needs a conformance "
+              f"item, or add it to the baseline deliberately and say why.")
         return 1
 
-    base = json.loads(read(BASELINE))
-    limit = base["max_uncovered_ratcheted"]
-    if len(uncovered) > limit:
-        print(
-            f"\nFAIL: {len(uncovered)} uncovered exceeds baseline {limit} "
-            f"(set {base['recorded']}). New requirements need conformance items, "
-            f"or raise the baseline deliberately and say why."
-        )
-        return 1
-
-    print(f"\nOK: {len(uncovered)} uncovered, at or below baseline {limit} "
-          f"(set {base['recorded']})")
+    print("\nOK: nothing uncovered outside the baseline")
+    if base - set(uncovered):
+        print(f"no longer uncovered, drop from the baseline: {' '.join(sorted(base - set(uncovered)))}")
     return 0
 
 
 if __name__ == "__main__":
     if "--write-baseline" in sys.argv:
-        count = len(measure()[1])
+        uncovered = measure()[1]
         stamp = sys.argv[sys.argv.index("--write-baseline") + 1]
         with open(BASELINE, "w") as f:
-            json.dump({"max_uncovered_ratcheted": count, "recorded": stamp,
-                       "note": "Lower is better. Raise only deliberately, with a reason."},
+            json.dump({"uncovered_ratcheted": uncovered, "recorded": stamp,
+                       "note": "May shrink. Add only deliberately, with a reason."},
                       f, indent=2)
             f.write("\n")
-        print(f"baseline written: {count} uncovered, {stamp}")
+        print(f"baseline written: {len(uncovered)} uncovered, {stamp}")
         sys.exit(0)
     sys.exit(main())

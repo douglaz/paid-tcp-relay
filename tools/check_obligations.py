@@ -38,12 +38,13 @@ import sys
 
 from check_ids import DEF_RE, NS, docs, read
 
-OBLIG_RE = re.compile(r"`((?:%s)-\d+[a-z]?)`\s+(?:MUST|SHOULD)\b([^.]{0,300})" % NS)
+# A dot inside a name (`relay.window_cap`) does not end the clause.
+OBLIG_RE = re.compile(r"`((?:%s)-\d+[a-z]?)`\s+(?:MUST|SHOULD)\b((?:[^.]|\.(?=\w)){0,300})" % NS)
 
 # An identifier-shaped token inside a backtick span: `destroy_committed IS NULL`
 # yields destroy_committed. Requiring the WHOLE span to be a bare identifier
 # misses exactly that case -- which is the case this gate exists for.
-TOKEN_RE = re.compile(r"\b([a-z][a-z_0-9]{4,})\b")
+TOKEN_RE = re.compile(r"\b([a-z][a-z_0-9]{3,})\b")
 
 # Words that appear in prose as often as in schemas; a target "mentioning" one of
 # these proves nothing.
@@ -52,6 +53,8 @@ NOISE = {
     "about", "after", "every", "other", "under", "being", "their", "whether",
     "because", "within", "against", "though", "rather", "cannot", "already",
     "before", "during", "however", "instead", "itself", "either", "neither",
+    "with", "from", "that", "this", "when", "then", "must", "only", "each",
+    "relay",
 }
 
 

@@ -5,7 +5,8 @@ Enforces the README's append-only convention mechanically:
 
   * every requirement id is defined exactly once      (duplicate ids)
   * every cited id is defined somewhere               (dangling citations)
-  * no id is missing from a namespace's sequence      (renumbering / gaps)
+  * no id is missing up to its namespace's recorded high-water mark (renumbering / gaps)
+  * no id is both defined and withdrawn               (reuse)
   * every cited ADR exists on disk                    (bad ADR references)
 
 Identifiers are append-only. Deleting a requirement is permitted -- the gap in
@@ -17,13 +18,17 @@ Exit status 0 = clean, 1 = failures.
 """
 
 import glob
+import json
 import os
 import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-NAMESPACES = ["OVR", "WIR", "PAS", "DST", "OPR", "CNF"]
+# The highest number ever minted per namespace. Without it, deleting the last requirement
+# leaves no gap. Raise it in the commit that mints an id; never lower it.
+HIGH_WATER = {"OVR": 6, "WIR": 14, "PAS": 10, "DST": 8, "OPR": 10, "CNF": 21}
+NAMESPACES = list(HIGH_WATER)
 NS = "|".join(NAMESPACES)
 
 # A requirement is *defined* in one of three shapes the set actually uses:
@@ -57,6 +62,15 @@ def definitions(root_md):
     return [(m.group(1) or m.group(2), f) for f in root_md for m in DEF_RE.finditer(read(f))]
 
 
+def baseline(path, key):
+    """A ratchet's recorded set. A missing or unreadable baseline must fail: an empty default
+    hides the breakage, and rewriting the file would accept every standing violation."""
+    try:
+        return set(json.loads(read(path))[key])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        sys.exit(f"FAIL: unusable baseline {os.path.basename(path)}: {e!r}")
+
+
 MARKER_RE = re.compile(r"^(<<<<<<< |=======$|>>>>>>> )", re.M)
 
 
@@ -67,7 +81,7 @@ def conflict_markers(files):
 
 def main():
     root_md, adr_md = docs()
-    markers = conflict_markers(root_md + adr_md + sorted(glob.glob("tools/*")))
+    markers = conflict_markers(root_md + adr_md + sorted(glob.glob("tools/*") + glob.glob("bundle/*")))
     print(f"CONFLICT MARKERS: {markers or 'none'}")
 
     defined, dupes = {}, []
@@ -87,24 +101,26 @@ def main():
     withdrawn = set(WITHDRAWN_RE.findall(readme.partition("Withdrawn identifiers")[2]))
 
     dangling = sorted(cited - defined.keys() - withdrawn)
+    reused = sorted(defined.keys() & withdrawn)
 
     # A single mistyped identifier (**API-9999**) would otherwise make every
     # integer below it "missing" and bury the real finding under 20KB of noise.
     # An id far above its neighbours is itself the anomaly, so report it as one
     # and compute gaps against the rest.
-    gaps, outliers = {}, {}
+    gaps, outliers, unrecorded = {}, {}, {}
     for ns in NAMESPACES:
         nums = sorted(
             int(re.match(r"[A-Z]+-(\d+)", k).group(1))
             for k in defined
             if k.startswith(ns + "-")
         )
-        if not nums:
-            continue
         while len(nums) > 1 and nums[-1] - nums[-2] > 50:
             outliers.setdefault(ns, []).append(nums.pop())
+        top = max(nums, default=0)
+        if top > HIGH_WATER[ns]:
+            unrecorded[ns] = top
         missing = [
-            n for n in range(1, nums[-1] + 1)
+            n for n in range(1, max(top, HIGH_WATER[ns]) + 1)
             if n not in nums and f"{ns}-{n}" not in withdrawn
         ]
         if missing:
@@ -119,11 +135,14 @@ def main():
     print(f"withdrawn ids indexed: {len(withdrawn)}")
     print("DUPES:", dupes or "none")
     print("DANGLING:", dangling or "none")
+    print("DEFINED AND WITHDRAWN:", reused or "none")
     print("NUMBER GAPS:", gaps or "none")
+    print("ABOVE HIGH_WATER:", unrecorded or "none")
     print("OUTLIER IDS:", outliers or "none")
     print("BAD ADR REFS:", sorted(bad_adrs) or "none")
 
-    return 1 if (markers or dupes or dangling or gaps or outliers or bad_adrs) else 0
+    return 1 if (markers or dupes or dangling or reused or gaps or unrecorded or outliers
+                 or bad_adrs) else 0
 
 
 if __name__ == "__main__":
