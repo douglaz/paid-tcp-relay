@@ -149,6 +149,7 @@ by exact address (`Destination.metadata_endpoint_refused`).
 
 `DST-4` now refuses "by exact address and wherever that address lies, every endpoint on an explicit list
 of metadata endpoints". The operator keeps the list; the model's four entries stand for it.
+All four are IPv4: the model does not cover an IPv6 entry on that list.
 
 ### A-12. DNS outcomes (`03-destination-policy.md:78`, `01-wire-protocol.md:152`)
 

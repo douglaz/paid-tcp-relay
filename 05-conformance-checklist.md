@@ -225,6 +225,7 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       is still under way or the node has no record of the invoice: the answer is `payment-unavailable` when the
       relay cannot tell. A retired pass is answered `revoked`. A client that signed a `revoke` for a key does
       not pay for that key, and one whose payment is under way signs no `revoke`. Every control event is sent twice, and the
-      second changes nothing. Recording an already recorded host on a full pass succeeds and a further
+      second changes nothing, except that a second `buy` after a confirmed lapse makes a new invoice; at most
+      one invoice is ever payable. Recording an already recorded host on a full pass succeeds and a further
       host is refused. After the operator removes a host, the `record` event that added it is refused
       until the operator allows the host again. (`PAS-4`, `PAS-5`, `PAS-11`, `WIR-20`)

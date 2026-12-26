@@ -84,7 +84,7 @@ def v4Table : List Cidr :=
   , ⟨ip 224 0 0 0, 28⟩      -- multicast
   , ⟨ip 240 0 0 0, 28⟩ ]    -- reserved, limited broadcast
 
-/-- `DST-4`'s explicit list of metadata endpoints, with four known ones standing in for the entries an
+/-- `DST-4`'s explicit list of metadata endpoints, IPv4 only, with four known ones standing in for the entries an
 operator maintains. The last one is globally routable by every address table, so only an explicit entry
 refuses it (finding A-03). -/
 def metadata4 : List Nat :=

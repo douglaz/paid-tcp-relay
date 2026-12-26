@@ -31,7 +31,9 @@ closes: none of `WIR-7`'s reasons describes a path.
 **WIR-3** The path prefix `/v1/` is the protocol revision. A relay MUST refuse a prefix it does
 not serve with close code 1008 before any other check, in the way `WIR-2` gives for a path that does
 not parse. A revision that changes a frame, a
-reason string, a close code or the check order is a new prefix, never a mutation of `/v1/`.
+reason string, a close code or the check order is a new prefix, never a mutation of `/v1/`. There is one
+exception, made under both prefixes: `WIR-5`'s size bound ends an oversized AUTH before the checks and
+without their refusal, where the text once had them run (`ADR-0004`).
 The `/v2/` prefix selects this set's second profile; serving it does not mutate or remove `/v1/`.
 
 ## The handshake

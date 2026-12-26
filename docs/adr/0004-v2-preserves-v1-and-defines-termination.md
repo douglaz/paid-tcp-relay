@@ -33,9 +33,12 @@ updated client that dials the alias sends no AUTH. Such a relay is updated befor
 The same day settled what `/v1/` had left unstated: early text and data sent while an AUTH is checked,
 the tag counts, a refusal at dial start, a refused path, the code for revocation, and the deadlines a
 relay may apply. Each names an outcome where the text named none, or allows one a relay already had. No
-stated frame, reason, close code or check order changes, so these need no new prefix either. One of them
-can turn away an AUTH that the text once allowed: `WIR-5` now bounds the message at
-`relay.auth_max_bytes`. No tag that `WIR-5` asks for comes near that size; a client that fills the message
+stated frame, reason, close code or check order changes, so these need no new prefix either.
+
+`WIR-5`'s size bound is the one exception to `WIR-3`, and `WIR-3` names it. An AUTH over
+`relay.auth_max_bytes` was once checked, and accepted or refused with JSON and 1008; now the connection
+ends unchecked. A relay needs some bound to be safe, and a new prefix for it would leave `/v1/` with none.
+No tag that `WIR-5` asks for comes near that size; a client that fills the message
 with anything else must keep it under the bound.
 
 ## Alternatives
