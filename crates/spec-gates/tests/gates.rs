@@ -130,6 +130,10 @@ fn ids() {
             (vec![add(OVERVIEW, "**OVR-9999** Mistyped.")], Fail("OVR-9999 is an outlier")),
             (vec![add(OVERVIEW, "### OVR-1 - Again")], Fail("OVR-1 is a duplicate; 00-overview.md:")),
             (vec![add(OVERVIEW, "See ADR-0099.")], Fail("ADR-0099 is not in docs/adr/")),
+            (
+                vec![Edit::Write("docs/adr/0003-z.md", "# Z\n")],
+                Fail("0003-z.md: another ADR has the same number"),
+            ),
             (vec![add(BUNDLE, "<<<<<<< ours")], Fail("conflict marker")),
             (vec![add(COVERAGE, "=======")], Fail("conflict marker")),
         ],
@@ -175,6 +179,11 @@ fn fixtures() {
             (example(r#"{"sig": "ab"}"#), Fail("$.sig: sig must be exactly 128")),
             (example(r#"{"id": "ab", "kind": 1, "sig": null}"#), Fail("$.id: event id must be exactly 64")),
             (example(r#"{"listing_id": "30402:ab:c"}"#), Fail("listing_id must be a 30402")),
+            // A diagram left open does not hide the example after it.
+            (
+                vec![add(OVERVIEW, "```mermaid\ngraph TD\n```json\n{\"n\": 1.5}\n```")],
+                Fail("$.n: non-integer number 1.5"),
+            ),
             (diagram("graph TD\n  a[\"b\"] --> c"), Pass),
             (diagram("grid\n  a"), Fail("declares no known diagram type")),
             (diagram("graph TD\n  a[b"), Fail("unbalanced []")),
@@ -227,8 +236,15 @@ fn coverage() {
             (vec![new(), cite("`OVR-6`–`OVR-8`")], Pass),
             // A range covers its interior within one namespace only.
             (vec![new(), cite("`OVR-6`–`WIR-8`")], Fail("newly uncovered: OVR-7")),
+            (
+                vec![add(OVERVIEW, "**OVR-02** Another."), cite("`OVR-1`–`OVR-3`")],
+                Fail("newly uncovered: OVR-02"),
+            ),
             // One requirement cannot be traded for another, and new coverage shrinks the baseline.
-            (vec![new(), cite("`WIR-11`")], Fail("newly uncovered: OVR-7")),
+            (
+                vec![add(OVERVIEW, "**OVR-7** Cited by nothing."), cite("`WIR-11`")],
+                Fail("newly uncovered: OVR-7"),
+            ),
             (vec![cite("`WIR-11`")], Fail("drop from the coverage baseline: WIR-11")),
             (vec![cite("`WIR-11`"), swap(COVERAGE, "\"DST-8\",\n    \"WIR-11\"", "\"DST-8\"")], Pass),
             // Prose under a heading belongs to no item.
@@ -259,6 +275,17 @@ fn citations() {
             (
                 vec![add(OVERVIEW, &format!("`OVR-1` says \"{other}\"."))],
                 Fail("\"the port restriction made it smaller\""),
+            ),
+            (
+                vec![add(OVERVIEW, "`OVR-1` says \"the `00-overview.md` permits arbitrary uploads\".")],
+                Fail("permits arbitrary uploads\""),
+            ),
+            (
+                vec![add(
+                    OVERVIEW,
+                    "With `\"` as a mark, `OVR-1` says, as `AGENTS.md` does, “a consumer cites a rule here by identifier”.",
+                )],
+                Pass,
             ),
             (vec![add(OVERVIEW, &format!("`DST-2` says \"{own}\"."))], Pass),
             (
@@ -345,6 +372,20 @@ fn empty_input_fails() {
         assert_eq!(code, Some(1), "{gate}");
         assert!(output.contains("no requirement is defined"), "{gate}:\n{output}");
     }
+}
+
+#[test]
+fn a_checklist_alone_covers_nothing() {
+    let root = scratch("checklist-alone");
+    for entry in fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().path()) {
+        if entry.is_file() {
+            fs::remove_file(entry).unwrap();
+        }
+    }
+    fs::write(root.join(CHECKLIST), "- [ ] **CNF-1** Placeholder\n").unwrap();
+    fs::write(root.join(COVERAGE), r#"{"uncovered_ratcheted": []}"#).unwrap();
+    let (code, output) = run(&root, &["coverage"]);
+    assert!(code == Some(1) && output.contains("nothing to cover"), "{output}");
 }
 
 #[test]

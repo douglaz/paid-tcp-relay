@@ -41,9 +41,9 @@ pub fn check(root: &Path) -> Result<Report, String> {
                 continue;
             }
 
-            let named = grammar.document.captures_iter(text).map(|m| m.extract::<1>().1[0]);
-            let named: Vec<&str> = named.collect();
             let unquoted = grammar.quoted.replace_all(text, " ");
+            let named: Vec<&str> =
+                grammar.document.captures_iter(&unquoted).map(|m| m.extract::<1>().1[0]).collect();
             let adrs: Vec<&str> =
                 grammar.adr.captures_iter(&unquoted).map(|m| m.extract::<1>().1[0]).collect();
             let documents = spec.documents.iter().filter(|d| named.contains(&d.path.as_str()));
@@ -99,8 +99,9 @@ impl Grammar {
             boundary: pattern(r"[.!?]\s+|\n\s*[-*]\s+|\n\s*\n|\n\|"),
             document: pattern(r"`(\d\d-[a-z-]+\.md|README\.md|CONTEXT\.md|AGENTS\.md)`"),
             adr: pattern(r"ADR-(\d{4})"),
-            // Of any length, one cut off by the end of the sentence included.
-            quoted: pattern(r#"“[^”]*(?:”|\z)|"[^"]*(?:"|\z)"#),
+            // Of any length, one cut off by the end of the sentence included. A mark shown as code, `"`,
+            // opens nothing.
+            quoted: pattern(r#"`["“”]`|“[^”]*(?:”|\z)|"[^"]*(?:"|\z)"#),
             // Wording that was deliberately removed cannot be found in the body.
             historical: pattern(
                 r"(?i-u:withdraw|withdrew|until 20|previously|the original|first draft|old (?:item|text|wording)|earlier (?:draft|version|text|wording|revision|note|phrasing)|stood (?:here|there)|used to|no longer|superseded|retired|amended|version one|version two|rewritten|this said|it said|it read|had said|once (?:said|read|contained)|corrected|described it as|merged into|split into|the claim that did not)",

@@ -45,19 +45,25 @@ pub fn check(root: &Path) -> Result<Report, String> {
         examples += 1;
         profile.check(path, &read(root, path)?, &mut failures);
     }
-    let fence = pattern(r"(?ms)^```(json|mermaid)\s*\n(.*?)^```");
+    // Each kind has a scan of its own: a diagram left open must not hide the example after it.
+    let [json, mermaid] = ["json", "mermaid"].map(|kind| pattern(&format!(r"(?ms)^```{kind}\s*\n(.*?)^```")));
     let mut diagrams = 0;
     for document in spec.documents.iter().chain(&spec.adrs) {
-        for m in fence.captures_iter(&document.text) {
-            let start = m.get(0).expect("the whole match").start();
-            let at = format!("{}:{}", document.path, line_of(&document.text, start));
-            if &m[1] == "json" {
-                examples += 1;
-                profile.check(&at, &m[2], &mut failures);
-            } else {
-                diagrams += 1;
-                diagram(&at, &m[2], &mut failures);
-            }
+        let blocks = |fence: &Regex| -> Vec<(String, String)> {
+            let found = fence
+                .captures_iter(&document.text)
+                .filter_map(|m| Some((m.get(0)?.start(), m[1].to_owned())));
+            found
+                .map(|(at, body)| (format!("{}:{}", document.path, line_of(&document.text, at)), body))
+                .collect()
+        };
+        for (at, body) in blocks(&json) {
+            examples += 1;
+            profile.check(&at, &body, &mut failures);
+        }
+        for (at, body) in blocks(&mermaid) {
+            diagrams += 1;
+            diagram(&at, &body, &mut failures);
         }
     }
     let checked =

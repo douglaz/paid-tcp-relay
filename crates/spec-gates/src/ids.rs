@@ -1,6 +1,6 @@
 //! Identifiers are append-only (README.md, "Requirement conventions"). Every requirement is defined
 //! once, every cited one resolves, no number is missing without being withdrawn, none is both
-//! withdrawn and defined, and every cited ADR exists.
+//! withdrawn and defined, and every cited ADR exists once.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -33,7 +33,12 @@ pub fn check(root: &Path) -> Result<Report, String> {
 
     let cited_id = pattern("`(<ID>)`");
     let cited_adr = pattern(r"ADR-(\d{4})");
-    let adrs: BTreeSet<&str> = spec.adrs.iter().filter_map(adr_number).collect();
+    let mut adrs = BTreeSet::new();
+    for adr in &spec.adrs {
+        if adr_number(adr).is_some_and(|number| !adrs.insert(number)) {
+            failures.push(format!("{}: another ADR has the same number", adr.path));
+        }
+    }
     for document in spec.documents.iter().chain(&spec.adrs) {
         for (id, at) in citations(&cited_id, document) {
             if !defined.contains_key(id) && !withdrawn.contains_key(id) {

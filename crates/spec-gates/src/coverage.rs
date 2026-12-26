@@ -21,6 +21,9 @@ pub fn check(root: &Path) -> Result<Report, String> {
 
     let required = || spec.requirements.iter().filter(|r| !r.id.starts_with("CNF-"));
     let all: BTreeSet<&str> = required().map(|r| r.id.as_str()).collect();
+    if all.is_empty() {
+        return Err("no requirement but the conformance items themselves: nothing to cover".into());
+    }
     let uncovered: BTreeSet<&str> = all.iter().copied().filter(|id| !cited.covers(id)).collect();
     let allowed = baseline(root, "coverage", "uncovered_ratcheted")?;
 
@@ -76,9 +79,11 @@ impl Cited {
     }
 
     fn covers(&self, id: &str) -> bool {
-        let number = id.split_once('-').and_then(|(ns, n)| Some((ns, n.parse::<u32>().ok()?)));
+        // `OVR-02` is another identifier than `OVR-2`, and a range names the plain spelling only.
+        let number = id.split_once('-').and_then(|(ns, n)| Some((ns, n.parse::<u32>().ok()?, n)));
+        let number = number.filter(|(_, n, spelled)| n.to_string() == *spelled);
         self.ids.contains(id)
-            || number.is_some_and(|(namespace, n)| {
+            || number.is_some_and(|(namespace, n, _)| {
                 self.ranges.iter().any(|(ns, low, high)| ns == namespace && (*low..=*high).contains(&n))
             })
     }

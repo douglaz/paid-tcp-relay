@@ -1,7 +1,7 @@
 //! The gates that check this specification set.
 //!
-//! Each gate reads the tree under a root directory and reports every violation it finds, with its
-//! file and line. A gate that cannot read its input, or finds nothing to check, fails: a green
+//! Each gate reads the tree under a root directory and reports every violation it finds, with the
+//! file and line where it stands on one. A gate that cannot read its input, or finds nothing to check, fails: a green
 //! check that asserted nothing is worse than no check.
 
 pub mod citations;

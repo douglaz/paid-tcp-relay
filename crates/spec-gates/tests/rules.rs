@@ -7,6 +7,7 @@ use std::path::Path;
 use regex::Regex;
 use secp256k1::{Keypair, XOnlyPublicKey, schnorr};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use spec_gates::generate::{CREATED_AT, auth, event_id, fixtures};
 use spec_gates::spec::Spec;
 
@@ -103,6 +104,18 @@ fn committed_signatures_verify() {
         assert!(!verifies_event(&event, &[0; 32]), "{name}");
         assert_eq!(event_id(&event)[..] == id[..], !name.contains("altered"), "{name}");
     }
+}
+
+/// NIP-01's serialization written out here, so that a changed `event_id` cannot vouch for itself.
+#[test]
+fn an_event_id_is_the_hash_nip01_defines() {
+    let event = fixture("wire/auth.json");
+    let challenge = fixture("wire/challenge.json");
+    let serialized = format!(
+        r#"[0,{},1758672000,22242,[["relay","wss://relay.example.net/"],["challenge",{}],["destination","203.0.113.10","22"]],""]"#,
+        event["pubkey"], challenge["challenge"]
+    );
+    assert_eq!(hex(event["id"].as_str().unwrap()), Sha256::digest(serialized)[..]);
 }
 
 #[test]
