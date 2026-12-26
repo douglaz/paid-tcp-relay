@@ -223,9 +223,11 @@ class Gates(unittest.TestCase):
 
     def test_timing_gate_reads_only_the_one_live_lean_definition(self):
         path = "formal/RelayFormal/Pacing.lean"
-        good = "def specParams : Params := ⟨1, 900, 200, by decide⟩"
-        drifted = "def specParams : Params := { spacing := 1, window := 900, cap := 201, spacing_le := by decide }"
-        for stale in (f"-- {good}", f"/- old /- nested -/ {good} -/", f'def note := "/-"\n-- {good}',
+        good = ("def specParams : Params where\n  spacing := 1\n  window := 900\n  cap := 200\n"
+                "  spacing_le := by decide")
+        commented = "-- " + good.replace("\n", "\n-- ")
+        drifted = "def specParams : Params := ⟨1, 900, 201, by decide⟩"
+        for stale in (commented, f"/- old /- nested -/ {good} -/", f'def note := "/-"\n{commented}',
                       f'def note := "{good}"'):
             with self.subTest(stale):
                 self.replace(path, good, f"{stale}\n{drifted}")
@@ -237,7 +239,7 @@ class Gates(unittest.TestCase):
         self.assertRejects("check_timing", f"FAIL {path} copies")
 
     def test_timing_gate_rejects_a_lean_copy_that_drifts(self):
-        for path, old, new in (("Pacing", "⟨1, 900, 200,", "⟨1, 900, 201,"),
+        for path, old, new in (("Pacing", "cap := 200", "cap := 201"),
                                ("Session", "dialTimeout := 15", "dialTimeout := 16")):
             with self.subTest(path):
                 path = f"formal/RelayFormal/{path}.lean"
@@ -286,7 +288,8 @@ class Workflow(unittest.TestCase):
 
     def test_the_formal_job_builds_replays_and_refuses_sorry(self):
         self.assertIn("lake build && lake env leanchecker RelayFormal", self.jobs["formal"])
-        self.assertIn("theorem ci_false : False := sorry", self.jobs["formal"])
+        # In the root module, which an audit compiled inside the library cannot see.
+        self.assertIn("theorem ci_false : False := sorry\\n' >> RelayFormal.lean", self.jobs["formal"])
         self.assertIn('expect-fail.sh "ci_false depends on the axiom sorryAx" lake build', self.jobs["formal"])
 
     def test_every_gate_has_a_control_that_names_its_diagnostic(self):
@@ -311,9 +314,13 @@ class Rules(unittest.TestCase):
             "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9", bytes(32),
             "e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca8215"
             "25f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0"))
+        # Named here, not found by their `sig`: a generator that stopped signing one would hide it.
+        signed = {name: fixture(name) for name in (
+            "wire/auth.json", "wire/v2/primary-auth.json", "wire/v2/alternate-auth.json",
+            "discovery/listed.json", "discovery/renewed.json", "discovery/withdrawn.json",
+            "refusals/altered-auth.json")}
         names = [path.removeprefix("fixtures/") for path in gen_fixtures.fixtures()]
-        signed = {name: fixture(name) for name in names if "sig" in fixture(name)}
-        self.assertIn("wire/auth.json", signed)
+        self.assertEqual({name for name in names if "sig" in fixture(name)}, signed.keys())
         for name, event in signed.items():
             with self.subTest(name):
                 self.assertTrue(bip340_verifies(event["pubkey"], bytes.fromhex(event["id"]), event["sig"]))
@@ -357,6 +364,7 @@ class Rules(unittest.TestCase):
 
     def test_ipv6_forms_of_ipv4_addresses_are_refused(self):
         self.assertRule("DST-4", "`64:ff9b::/96`", "any other NAT64 prefix", "`::/96`",
+                        "the NAT64 prefixes its network translates are part of that inventory",
                         "`2002::/16`", "`2001::/32`")
         self.assertRule("DST-6", "The registries only add refusals.", "`fec0::/10`")
         self.assertIn("64:ff9b::a9fe:a9fe", fixture("refusals/addresses.json")["addresses"])

@@ -38,7 +38,7 @@ KINDS = {
 # Where formal/ copies figures, in seconds: file -> (pattern, the names it captures in order).
 LEAN = {
     "formal/RelayFormal/Pacing.lean": (
-        r"def specParams : Params := ⟨(\d+), (\d+), (\d+),",
+        r"def specParams : Params where\s+spacing := (\d+)\s+window := (\d+)\s+cap := (\d+)\s",
         ("min_spacing", "window", "window_cap")),
     "formal/RelayFormal/Session.lean": (
         r"authSkew := (\d+)\s+authTimeout := (\d+)\s+dialTimeout := (\d+)",

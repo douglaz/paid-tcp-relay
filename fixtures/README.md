@@ -15,7 +15,8 @@ withdrawal, not a fallback instruction.
 
 `refusals/` contains inputs a relay or client must refuse. `altered-auth.json` answers
 `wire/challenge.json`: its `sig` is genuine for its `id`, but its `challenge` tag was replaced
-after signing, so only a relay that recomputes the id refuses it (WIR-6, reason `auth`).
+after signing, so only a relay that recomputes the id refuses it (WIR-6, reason `auth`). Test it with
+the relay's clock at its `created_at`; outside the allowed skew, the skew check gives the same answer.
 `addresses.json` lists addresses that a registry-only classifier can take for global unicast
 (DST-4, DST-6, reason `address`); classify them as parsed addresses, not as URL spellings.
 `relayed-challenge.json` is a client's input: its `challenge` frame, equal to `wire/challenge.json`,

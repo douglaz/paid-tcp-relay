@@ -1,6 +1,6 @@
 # Audit: the Lean model against the specification text
 
-Specification revision: `95ef2ab`. Line numbers refer to that revision; the findings were first
+Specification revision: `95ef2ab`; A-17 was closed after it. Line numbers refer to that revision; the findings were first
 raised against `a32fe8d`. Theorem names are relative to `RelayFormal`. Severity runs from P0 (loss or
 compromise) to P3 (no change in behaviour); none is a P0, because this repository holds text and no
 running relay.
@@ -30,7 +30,7 @@ No P1 is open.
 | A-13 | P2 | open | `CNF-3` demands a "stated reason" for path refusals that have none | reading |
 | A-14 | P2 | open | No stated outcome when pace or address fails at dial start, after AUTH was accepted | reading |
 | A-15 | P2 | open | Handshake data and occupancy cases with no stated outcome | proved in part |
-| A-17 | P2 | open | Not knowing the network's own NAT64 prefixes does not fail closed | proved |
+| A-17 | P1 | **closed** | Not knowing the network's own NAT64 prefixes did not fail closed | proved |
 | A-16 | P3 | open | The registry revision `DST-6` requires to be stated is not stated | reading |
 
 ## Closed
@@ -53,7 +53,16 @@ No P1 is open.
 - `Destination.refusal_fixture_refused`: the addresses in `fixtures/refusals/addresses.json`.
 
 `Destination.registry_only_admits_every_nat64_wrapping` stays as the reason for the rule: a classifier
-that uses the registry alone, as a standard library may, admits all 2^32. What is left is A-17.
+that uses the registry alone, as a standard library may, admits all 2^32.
+
+### A-17. The network's own NAT64 prefixes (`03-destination-policy.md:53`)
+
+`DST-4` covers "any other NAT64 prefix its network translates", but such a prefix can be ordinary
+global unicast space and nothing in the address shows it. `DST-4` now makes these prefixes part of the
+inventory that must be complete and current, so a relay that does not know them refuses.
+`Destination.stale_inventory_fails_closed` proves the refusal, and
+`Destination.unlisted_nat64_prefix_admits_private` stays as the reason: without the rule, a private
+IPv4 address behind an unlisted prefix is admitted.
 
 ### A-02. Classes the registries omit (`03-destination-policy.md:86`)
 
@@ -145,17 +154,6 @@ that its bounds "do not specify a DNS-admission deadline".
 ### A-16. No pinned revision (`03-destination-policy.md:85`)
 
 `DST-6` wants the registries "pinned at a stated revision". No file in the set states one.
-
-### A-17. The network's own NAT64 prefixes (`03-destination-policy.md:53`)
-
-What A-01 leaves behind. `DST-4` covers "any other NAT64 prefix its network translates", but such a
-prefix can be ordinary global unicast space and nothing in the address shows it. The self-address
-inventory "MUST be complete and current" or the relay fails closed; the text says no such thing about
-these prefixes. A relay that has not been told of one admits a private IPv4 address behind it
-(`Destination.unlisted_nat64_prefix_admits_private`). Only a relay on such a network is affected.
-
-*Suggested text:* the relay's translated prefixes are part of the inventory `DST-4` requires to be
-complete and current.
 
 ## Open: pacing
 
@@ -263,6 +261,8 @@ These follow from the rules as written and are not defects.
 - Challenge freshness is a hypothesis (`WIR-4` demands it); randomness is not modelled.
 - JSON parsing, IDNA, canonical address text, certificates, discovery (`WIR-14`), logging
   (`OPR-5`) and firewalling (`DST-7`) are out of scope.
+- The IPv4 address inside a translated prefix comes from a parameter (`Translated.embedded`). The A-01
+  theorems hold for the address it returns; that it is the one the network reaches is assumed.
 - `Session.lean` decides pass expiry and deadlines when an input arrives, a timer tick included. That
   an implementation wakes up in time is not proved.
 - `Session.lean` asks an abstract pacer; `Pacing.lean` proves a pacer. The two are not composed.

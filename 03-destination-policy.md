@@ -60,6 +60,10 @@ For a containerized relay, its own addresses include the assigned pod/workload a
 underlying node addresses and relay service/public front-door addresses, including public
 addresses and both families. The effective self-address inventory MUST be complete and current
 before accepting a registration or admitting a dial; missing, stale or incomplete knowledge fails closed with `address`.
+For every relay that dials IPv6, containerized or not, the NAT64 prefixes its network translates are
+part of that inventory, as is the fact that there are none: such a prefix can be ordinary global
+unicast space, and nothing in an address shows it. The relay MUST decode the IPv4 address by the
+prefix length its network uses.
 Recheck against current inventory before a queued dial starts. An injected test inventory is
 not evidence of deployed completeness.
 

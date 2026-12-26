@@ -264,7 +264,9 @@ theorem encapsulation_never_global (e : Encap) (x v : Nat) (hv : v < 2 ^ 32)
 /-! ## The relay's configured policy -/
 
 /-- A NAT64 prefix the relay's network translates besides `64:ff9b::/96` (`DST-4`), with the
-position of the IPv4 address inside it, which RFC 6052 makes depend on the prefix length. -/
+position of the IPv4 address inside it, which RFC 6052 makes depend on the prefix length. `embedded`
+is taken on trust: the theorems hold for the IPv4 address it returns, and it must be the one the
+network translates to. -/
 structure Translated where
   prefix_ : Cidr
   embedded : Nat → Nat
@@ -272,7 +274,7 @@ structure Translated where
 /-- What check 5 of `WIR-6` evaluates against. The `/v2/` fields are options that `/v1/` does not have;
 `Policy.withoutOptions` is what is left for it. -/
 structure Policy where
-  /-- `DST-4`: the self-address inventory is complete and current. -/
+  /-- `DST-4`: the inventory of self addresses and of `translated` prefixes is complete and current. -/
   inventoryCurrent : Bool
   self4 : List Nat
   self6 : List Nat
@@ -709,7 +711,8 @@ theorem public_controls_admitted :
 /-- A network's own NAT64 prefix in ordinary global unicast space. -/
 def ownNat64 : Translated := ⟨⟨hex2 0x2606 0x4700 + 0x64 * 2 ^ 80, 32⟩, (· % 2 ^ 32)⟩
 
-/-- Finding A-17: nothing in such an address gives it away. Unlisted, it carries a private IPv4
+/-- Why `DST-4` puts these prefixes in the inventory that must be complete: nothing in such an address
+gives it away. Unlisted, it carries a private IPv4
 address past every other check; listed, it is refused, and its public addresses still pass. -/
 theorem unlisted_nat64_prefix_admits_private :
     let wrap (v : Nat) (h : hex2 0x2606 0x4700 + 0x64 * 2 ^ 80 + v < 2 ^ 128) : Addr :=

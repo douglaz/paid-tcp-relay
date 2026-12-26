@@ -9,8 +9,8 @@ the requirement that depends on it is quietly false.
 
 That is not a hypothetical in the sibling provisiond specification, where the
 gate was written: a fence requirement stated another requirement's half of a
-contention and the other requirement never mentioned it, and two full-set
-cross-model reviews read past it. Ported here unchanged (via btc-policy-spec)
+contention and the other requirement never mentioned it, and two full reviews
+missed it. Ported here unchanged (via btc-policy-spec)
 because lnrent's own documents carried the same shape: the refund contract
 assigned duties to the sweep and readiness paths that those sections did not
 state in their own words.

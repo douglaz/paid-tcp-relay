@@ -6,8 +6,8 @@ claim about a specific span of text. On 2026-09-03 several of those claims were
 false, in both directions: `WIR-20` and `WIR-35` attributed this set's
 wire-contract precedence rule to `WIR-1`, which carries the JSON, money and
 timestamp conventions and says nothing of the kind; `DOM-30` reported that
-`WIR-30` forbids what `WIR-30` in fact mandates. Two full review passes at
-`high` effort read past all of them. See `ddd3df0` and `254fc24`.
+`WIR-30` forbids what `WIR-30` in fact mandates. Two full reviews missed all of
+them.
 
 The other gates cannot see this class. `check_ids.py` is satisfied -- the
 citation resolves to a real identifier. `check_obligations.py` is satisfied --

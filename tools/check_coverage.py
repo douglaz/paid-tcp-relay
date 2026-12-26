@@ -58,9 +58,9 @@ def measure():
     # assignments, "Before production", the blocking-count discussion — is
     # credited to whichever item happened to precede it, and a requirement named
     # only in prose counts as demonstrated. That bug shipped on 2026-08-31 and
-    # inflated the reported figure by eight points; found by a cross-model review
-    # the same day. A gate that overstates coverage is worse than no gate,
-    # because the ratchet then guards a number nobody earned.
+    # inflated the reported figure by eight points; found the same day. A gate that
+    # overstates coverage is worse than no gate, because the ratchet then guards a
+    # number nobody earned.
     covered, current = set(), None
     for line in read(CHECKLIST).split("\n"):
         if line.startswith("#"):

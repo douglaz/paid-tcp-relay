@@ -1,17 +1,12 @@
 import Lean
-import RelayFormal.Destination
-import RelayFormal.Pacing
-import RelayFormal.AlignedWindow
-import RelayFormal.Auth
-import RelayFormal.Session
-import RelayFormal.OriginBinding
-import RelayFormal.Credit
+import RelayFormal
 
 /-!
 # Axiom audit
 
-`audit_axioms` walks every constant compiled from a `RelayFormal` module, so a new theorem cannot
-be left out by forgetting to list it. The build fails if any of them is an axiom or depends on an
+`audit_axioms` walks every constant compiled from a `RelayFormal` module, the root included, so a new
+theorem cannot be left out by forgetting to list it. It is a library of its own because it can only
+see modules that are already compiled. The build fails if any of them is an axiom or depends on an
 axiom other than `propext`, `Classical.choice` and `Quot.sound`; `sorry` (`sorryAx`) and
 `native_decide` both show up as such a dependency. The `#print axioms` lines below are the
 per-theorem record.
@@ -19,7 +14,7 @@ per-theorem record.
 
 open Lean Elab Command
 
-namespace RelayFormal.AxiomAudit
+namespace RelayAudit
 
 /-- The standard axioms of Lean 4. -/
 def allowed : List Name := [``propext, ``Classical.choice, ``Quot.sound]
@@ -34,6 +29,7 @@ elab "audit_axioms" : command => do
   let constants := packageConstants env
   let theorems := constants.countP fun (_, info) => info matches .thmInfo _
   if theorems == 0 then throwError "the audit saw no theorem"
+  unless env.header.moduleNames.contains `RelayFormal do throwError "the audit did not see the root module"
   for (name, info) in constants do
     if info matches .axiomInfo _ then throwError "axiom declared in the package: {name}"
     for ax in ← collectAxioms name do
@@ -42,7 +38,7 @@ elab "audit_axioms" : command => do
 
 audit_axioms
 
-end RelayFormal.AxiomAudit
+end RelayAudit
 
 #print axioms RelayFormal.Destination.Cidr.has_iff_range
 #print axioms RelayFormal.Destination.global4_false_of_row
@@ -129,6 +125,8 @@ end RelayFormal.AxiomAudit
 #print axioms RelayFormal.Session.mem_terminate_not_effect
 #print axioms RelayFormal.Session.no_dial_before_auth_accepted
 #print axioms RelayFormal.Session.no_byte_before_ok
+#print axioms RelayFormal.Session.queued_dial_rechecks_every_answer
+#print axioms RelayFormal.Session.completed_dial_opened_or_dropped
 #print axioms RelayFormal.Session.ok_only_after_dial
 #print axioms RelayFormal.Session.at_most_one_dial_and_ok
 #print axioms RelayFormal.Session.challenge_is_single_use

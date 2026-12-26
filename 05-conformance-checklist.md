@@ -47,7 +47,10 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
 
       Under both profiles, answer the challenge in `fixtures/wire/challenge.json` with
       `fixtures/refusals/altered-auth.json`, whose `challenge` tag was replaced under a retained
-      `id` and `sig`: it is refused as auth/1008 before any dial. (`WIR-6`, `WIR-9`)
+      `id` and `sig`: it is refused as auth/1008 before any dial. Set the relay's clock to the
+      fixture's `created_at`, or the skew check refuses it first and nothing is shown. As the control,
+      `fixtures/wire/auth.json` on the same relay and clock passes checks 1 and 2 and is refused
+      later, for another reason. (`WIR-6`, `WIR-9`)
       A relay served only at that challenge's origin likewise refuses
       `fixtures/wire/v2/alternate-auth.json`, which names another relay. A client that dialed any
       base in `fixtures/refusals/relayed-challenge.json` and receives its challenge frame sends no
@@ -141,7 +144,8 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       of loopback, private and link-local IPv4 and IPv6, metadata endpoints, IPv4-mapped IPv6,
       alternate numeric spellings, every address in `fixtures/refusals/addresses.json` both as a
       literal and as a DNS answer, and the relay host's own addresses. Include assigned pod/workload, underlying node and service/public front-door
-      addresses in both families, missing/stale/incomplete inventories, and an inventory change
+      addresses in both families, missing/stale/incomplete inventories, a NAT64 prefix the relay's
+      network translates in public unicast space, both listed and left undeclared, and an inventory change
       before a queued dial starts. Under `/v2/`, also exercise adopted environment-exclusion
       sets, including public addresses and DNS answers, whole-host refusal across ports and
       unrelated public positive controls. Check reporting against DST-2: "A DST-4 exclusion

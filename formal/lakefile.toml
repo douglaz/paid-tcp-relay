@@ -1,6 +1,9 @@
 name = "relay-formal"
 version = "0.1.0"
-defaultTargets = ["RelayFormal"]
+defaultTargets = ["RelayFormal", "RelayAudit"]
 
 [[lean_lib]]
 name = "RelayFormal"
+
+[[lean_lib]]
+name = "RelayAudit"

@@ -16,7 +16,7 @@ root is authoritative; this directory changes none of it.
 | `RelayFormal/Destination.lean` | `DST-2`, `DST-4`, `DST-5`, `DST-6` |
 | `RelayFormal/Pacing.lean`, `RelayFormal/AlignedWindow.lean` | `DST-3` |
 | `RelayFormal/Credit.lean` | none: a reference design for metering, which the set does not have |
-| `RelayFormal/AxiomAudit.lean` | fails the build on `sorry`, `native_decide` or any added axiom |
+| `RelayAudit.lean` | none: fails the build on `sorry`, `native_decide` or any added axiom |
 
 [`AUDIT_VS_SPEC.md`](./AUDIT_VS_SPEC.md) lists where the specification is silent, contradicts itself
 or admits an unsafe reading, which findings are closed, and what the proofs leave out.

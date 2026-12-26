@@ -86,8 +86,8 @@ Fragmentation does not change the application message type. Either side closing 
 closes the TCP connection; WIR-12 owns the other termination outcomes.
 
 **WIR-9** A replayed AUTH fails at `WIR-6` step 2, because its challenge is not this
-connection's. The relay learns the destination and the key and nothing more: it never sees
-plaintext, because the SSH or TLS session inside the bytes is pinned end to end by the
+connection's. What the relay learns of a connection is `OPR-6`'s to state. Of the bytes it never
+sees plaintext, because the SSH or TLS session inside them is pinned end to end by the
 consumer (`OVR-2`).
 
 ## The two invariants

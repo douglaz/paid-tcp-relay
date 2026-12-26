@@ -21,7 +21,11 @@ structure Params where
   spacing_le : spacing ≤ window
 
 /-- The figures in `bundle/timing.toml`, in seconds. -/
-def specParams : Params := ⟨1, 900, 200, by decide⟩
+def specParams : Params where
+  spacing := 1
+  window := 900
+  cap := 200
+  spacing_le := by decide
 
 /-- Still inside the window that ends at `now`. -/
 def live (W now s : Nat) : Bool := decide (now < s + W)

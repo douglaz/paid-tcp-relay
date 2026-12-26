@@ -122,6 +122,7 @@ jobs:
           tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
           cp -r . "$tmp/repo"
           cd "$tmp/repo/formal"
-          printf '\ntheorem ci_false : False := sorry\n' >> RelayFormal/Credit.lean
+          # The root module: an audit compiled inside the library would not see it.
+          printf '\ntheorem ci_false : False := sorry\n' >> RelayFormal.lean
           nix shell --inputs-from "$GITHUB_WORKSPACE" nixpkgs#elan --command \
             bash ../tools/expect-fail.sh "ci_false depends on the axiom sorryAx" lake build
