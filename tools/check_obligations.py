@@ -33,19 +33,11 @@ discharges its duty in its own vocabulary. The negative control lives in
 Exit 0 = clean, 1 = at least one orphaned obligation.
 """
 
-import glob
-import os
 import re
-import subprocess
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-NS = "OVR|WIR|PAS|DST|OPR|CNF"
+from check_ids import DEF_RE, NS, docs, read
 
-HEAD_RE = re.compile(
-    r"^(?:[-*]\s+(?:\[[ x]\]\s+)?)?\*\*((?:%s)-\d+[a-z]?)\*\*"
-    r"|^#{1,6}\s+\**((?:%s)-\d+[a-z]?)\**" % (NS, NS)
-)
 OBLIG_RE = re.compile(r"`((?:%s)-\d+[a-z]?)`\s+(?:MUST|SHOULD)\b([^.]{0,300})" % NS)
 
 # An identifier-shaped token inside a backtick span: `destroy_committed IS NULL`
@@ -66,7 +58,7 @@ NOISE = {
 def bodies(text):
     out, cur, buf = {}, None, []
     for line in text.splitlines(True):
-        m = HEAD_RE.match(line)
+        m = DEF_RE.match(line)
         if m:
             if cur:
                 out.setdefault(cur, "".join(buf))
@@ -78,17 +70,10 @@ def bodies(text):
     return out
 
 
-def load(rev=None):
-    os.chdir(ROOT)
+def load():
     all_bodies = {}
-    for f in sorted(glob.glob("*.md")):
-        if rev:
-            text = subprocess.run(
-                ["git", "show", f"{rev}:{f}"], capture_output=True, text=True
-            ).stdout
-        else:
-            text = open(f).read()
-        for k, v in bodies(text).items():
+    for f in docs()[0]:
+        for k, v in bodies(read(f)).items():
             all_bodies.setdefault(k, (f, v))
     return all_bodies
 
@@ -105,12 +90,9 @@ def find(all_bodies):
                 toks.update(TOKEN_RE.findall(span))
             toks -= NOISE
             toks = {t for t in toks if not re.match(r"^(?:%s)-" % NS.lower(), t)}
-            if not toks:
-                continue
             tf, tbody = all_bodies[target]
-            missing = {t for t in toks if t not in tbody}
-            if missing == toks:
-                hits.append((rid, f, target, tf, sorted(missing),
+            if toks and not any(t in tbody for t in toks):
+                hits.append((rid, f, target, tf, sorted(toks),
                              " ".join(clause.split())[:120]))
     return hits
 

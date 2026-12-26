@@ -15,38 +15,19 @@ failure twice: a session adding requirements faster than conformance items,
 noticed only when somebody counted. A specification that grows faster than its
 checklist is getting less testable, not more finished.
 
-One namespace is excluded from the ratchet and reported separately:
-
-  SEC -- 12-security-requirements.md's own scope note makes it cite rules owned
-         elsewhere rather than restate them, so an uncited SEC requirement is
-         usually the convention working.
-
-It is still printed, because "usually" is not "always".
-
 Exit status 0 = at or above baseline, 1 = regression.
 """
 
-import collections
-import glob
 import json
 import os
 import re
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from check_ids import CITE_RE, NAMESPACES, NS, ROOT, definitions, docs, read
+
 BASELINE = os.path.join(ROOT, "tools", "coverage-baseline.json")
 CHECKLIST = "05-conformance-checklist.md"
 
-NAMESPACES = ["OVR", "WIR", "PAS", "DST", "OPR"]
-NS = "|".join(NAMESPACES + ["CNF"])
-EXCLUDED = ("SEC-",)
-
-DEF_RE = re.compile(
-    r"^(?:[-*]\s+(?:\[[ x]\]\s+)?)?\*\*((?:%s)-\d+[a-z]?)\*\*"
-    r"|^#{1,6}\s+\**((?:%s)-\d+[a-z]?)\**" % (NS, NS),
-    re.M,
-)
-CITE_RE = re.compile(r"`((?:%s)-\d+[a-z]?)`" % NS)
 CNF_ITEM_RE = re.compile(r"\*\*(CNF-\d+[a-z]?)\*\*")
 # A checklist item citing `DUR-23`-`DUR-25` demonstrates DUR-24 as surely as the two it names.
 # Without this the interior of every cited range reads as uncovered, which inflated the figure
@@ -56,7 +37,7 @@ RANGE_RE = re.compile(r"`((?:%s))-(\d+)`\s*[–—-]\s*`(?:%s)-(\d+)`" % (NS, NS
 
 
 def cited(line):
-    found = {m.group(1) for m in CITE_RE.finditer(line)}
+    found = set(CITE_RE.findall(line))
     for namespace, low, high in RANGE_RE.findall(line):
         if int(low) < int(high):
             found.update(f"{namespace}-{n}" for n in range(int(low), int(high) + 1))
@@ -64,13 +45,7 @@ def cited(line):
 
 
 def measure():
-    os.chdir(ROOT)
-
-    defined = {}
-    for f in sorted(glob.glob("*.md")):
-        for m in DEF_RE.finditer(open(f).read()):
-            rid = m.group(1) or m.group(2)
-            defined.setdefault(rid, f)
+    reqs = {rid for rid, _ in definitions(docs()[0]) if not rid.startswith("CNF-")}
 
     # Attribute every line of the checklist to the CNF item it belongs to, then
     # collect what that item cites.
@@ -84,7 +59,7 @@ def measure():
     # the same day. A gate that overstates coverage is worse than no gate,
     # because the ratchet then guards a number nobody earned.
     covered, current = set(), None
-    for line in open(CHECKLIST):
+    for line in read(CHECKLIST).split("\n"):
         if line.startswith("#"):
             current = None
         m = CNF_ITEM_RE.search(line)
@@ -93,67 +68,49 @@ def measure():
         if current:
             covered.update(cited(line))
 
-    reqs = {k for k in defined if not k.startswith("CNF-")}
-    uncovered = sorted(k for k in reqs if k not in covered)
-    return reqs, uncovered
+    return len(reqs), sorted(reqs - covered, key=lambda s: (len(s), s))
 
 
 def main():
-    reqs, uncovered = measure()
-    ratcheted = [k for k in uncovered if not k.startswith(EXCLUDED)]
-    excluded = [k for k in uncovered if k.startswith(EXCLUDED)]
-
-    total = len(reqs)
+    total, uncovered = measure()
     cov = total - len(uncovered)
     pct = 100 * cov // total if total else 0
 
     print(f"requirements: {total} | covered by >=1 CNF item: {cov} ({pct}%)")
-    print(f"uncovered (ratcheted): {len(ratcheted)}")
-    print(f"uncovered (SEC, reported only): {len(excluded)}")
-
-    by_ns = collections.Counter(k.split("-")[0] for k in ratcheted)
+    print(f"uncovered (ratcheted): {len(uncovered)}")
     for ns in NAMESPACES:
-        if by_ns.get(ns):
-            items = sorted(
-                (k for k in ratcheted if k.startswith(ns + "-")),
-                key=lambda s: (len(s), s),
-            )
+        items = [k for k in uncovered if k.startswith(ns + "-")]
+        if items:
             print(f"  {ns}: {' '.join(items)}")
 
     if not os.path.exists(BASELINE):
         print(f"\nno baseline at {BASELINE} -- run with --write-baseline to create one")
         return 1
 
-    base = json.load(open(BASELINE))
+    base = json.loads(read(BASELINE))
     limit = base["max_uncovered_ratcheted"]
-    if len(ratcheted) > limit:
+    if len(uncovered) > limit:
         print(
-            f"\nFAIL: {len(ratcheted)} uncovered exceeds baseline {limit} "
+            f"\nFAIL: {len(uncovered)} uncovered exceeds baseline {limit} "
             f"(set {base['recorded']}). New requirements need conformance items, "
             f"or raise the baseline deliberately and say why."
         )
         return 1
 
-    print(f"\nOK: {len(ratcheted)} uncovered, at or below baseline {limit} "
+    print(f"\nOK: {len(uncovered)} uncovered, at or below baseline {limit} "
           f"(set {base['recorded']})")
     return 0
 
 
 if __name__ == "__main__":
     if "--write-baseline" in sys.argv:
-        reqs, uncovered = measure()
-        ratcheted = [k for k in uncovered if not k.startswith(EXCLUDED)]
+        count = len(measure()[1])
         stamp = sys.argv[sys.argv.index("--write-baseline") + 1]
-        json.dump(
-            {
-                "max_uncovered_ratcheted": len(ratcheted),
-                "recorded": stamp,
-                "note": "Lower is better. Raise only deliberately, with a reason.",
-            },
-            open(BASELINE, "w"),
-            indent=2,
-        )
-        open(BASELINE, "a").write("\n")
-        print(f"baseline written: {len(ratcheted)} uncovered, {stamp}")
+        with open(BASELINE, "w") as f:
+            json.dump({"max_uncovered_ratcheted": count, "recorded": stamp,
+                       "note": "Lower is better. Raise only deliberately, with a reason."},
+                      f, indent=2)
+            f.write("\n")
+        print(f"baseline written: {count} uncovered, {stamp}")
         sys.exit(0)
     sys.exit(main())

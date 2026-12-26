@@ -44,8 +44,8 @@ import re
 import sys
 
 import gen_fixtures
+from check_ids import docs, read
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MAX_INT = 2 ** 53 - 1
 HEX32_FIELDS = {"event_id", "pubkey", "buyer_pubkey", "operator_pubkey",
                 "master_pubkey", "op_pubkey", "host_op_pubkey", "sender_pubkey",
@@ -100,13 +100,13 @@ MERMAID_KINDS = (
 )
 
 
-def check_mermaid():
+def check_mermaid(md_files):
     """A structural sanity check, not a parser: a block that declares no diagram
     type, and unbalanced brackets or quotes in a label."""
     problems = 0
     count = 0
-    for f in sorted(glob.glob("*.md")) + sorted(glob.glob("docs/adr/*.md")):
-        text = open(f).read()
+    for f in md_files:
+        text = read(f)
         for m in MERMAID_RE.finditer(text):
             count += 1
             line = text[: m.start()].count("\n") + 1
@@ -134,17 +134,17 @@ def check_mermaid():
 def check_json(body, where):
     if "..." in body:
         print(f"FAIL {where}: contains a `...` placeholder")
-        return 1, None
+        return 1
     try:
         doc = json.loads(body, object_pairs_hook=no_duplicate_keys)
     except ValueError as e:
         print(f"FAIL {where}: {e}")
-        return 1, None
+        return 1
     problems = []
     walk(doc, "$", problems)
     for p in problems:
         print(f"FAIL {where}: {p}")
-    return len(problems), doc
+    return len(problems)
 
 
 def check_generated():
@@ -152,36 +152,32 @@ def check_generated():
     for path, text in gen_fixtures.fixtures().items():
         if not os.path.isfile(path):
             print(f"FAIL {path}: missing")
-        elif open(path, newline="").read() != text:
-            print(f"FAIL {path}: differs from tools/gen_fixtures.py's output")
-        else:
+            problems += 1
             continue
-        problems += 1
+        with open(path, newline="") as f:
+            if f.read() != text:
+                print(f"FAIL {path}: differs from tools/gen_fixtures.py's output")
+                problems += 1
     return problems
 
 
 def main():
-    os.chdir(ROOT)
-    mermaid_failures = check_mermaid()
+    root_md, adr_md = docs()
+    md_files = root_md + adr_md
+    mermaid_failures = check_mermaid(md_files)
     failures = check_generated()
-    blocks = 0
-    standalone_types = set()
 
     files = sorted(glob.glob("fixtures/**/*.json", recursive=True))
+    blocks = len(files)
     for f in files:
-        blocks += 1
-        n, doc = check_json(open(f).read(), f)
-        failures += n
-        if isinstance(doc, dict) and isinstance(doc.get("type"), str):
-            standalone_types.add(doc["type"])
+        failures += check_json(read(f), f)
 
-    for f in sorted(glob.glob("*.md")) + sorted(glob.glob("docs/adr/*.md")):
-        text = open(f).read()
+    for f in md_files:
+        text = read(f)
         for i, m in enumerate(FENCE_RE.finditer(text), 1):
             blocks += 1
             line = text[: m.start()].count("\n") + 1
-            n, doc = check_json(m.group(1), f"{f}:{line} (json block {i})")
-            failures += n
+            failures += check_json(m.group(1), f"{f}:{line} (json block {i})")
 
     print(f"json fixtures checked: {blocks} ({len(files)} standalone) | failures: {failures}")
     return 1 if (failures or mermaid_failures) else 0

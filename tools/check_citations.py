@@ -44,20 +44,16 @@ worst defect of 2026-09-03 and it stays a review problem.
 Exit 0 = clean, 1 = an unverifiable quote or a rise above the baseline.
 """
 
-import glob
 import json
 import os
 import re
-import subprocess
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from check_ids import NS, docs, read
+from check_obligations import load as load_requirements
+
 BASELINE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "citation-baseline.json")
-NS = "OVR|WIR|PAS|DST|OPR|CNF"
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from check_obligations import bodies  # noqa: E402  -- one span-splitter, not two
 
 # Direct-speech attribution only. Summary verbs (forbids, requires, mandates,
 # calls, makes) are out of scope by design -- see the module docstring.
@@ -111,66 +107,46 @@ def norm(s):
     return re.sub(r"\s+", " ", s).lower().strip(" .,;:")
 
 
-def load(rev=None):
-    os.chdir(ROOT)
-    def read(f):
-        if rev:
-            return subprocess.run(["git", "show", f"{rev}:{f}"],
-                                  capture_output=True, text=True).stdout
-        return open(f).read()
-    docs = {f: read(f) for f in sorted(glob.glob("*.md"))}
-    adr = " ".join(read(f) for f in sorted(glob.glob("docs/adr/*.md")))
-    reqs = {}
-    for f, t in docs.items():
-        for k, v in bodies(t).items():
-            reqs.setdefault(k, (f, v))
-    return docs, adr, reqs
-
-
-def find(docs, adr, reqs):
+def find(texts, adr, reqs):
     """Return (unverified_quotes, unquoted_attributions)."""
     bad, unquoted = [], []
     nadr = norm(adr)
-    for f, text in docs.items():
+    for f, text in texts.items():
         for sent in SPLIT.split(text):
             m = ATTRIB.search(sent)
             if not m or HISTORICAL.search(sent) or TEACHING.search(sent):
                 continue
             rid = m.group(1) or m.group(3)
             verb = (m.group(2) or "").lower()
-            quotes = [(qm.start(), qm.group(1) or qm.group(2))
-                      for qm in QUOTE.finditer(sent)]
             # Only quotes AFTER the attribution verb: a quote earlier in the
             # chunk belongs to whatever introduced it, not to this attribution.
             # CNF-6's merge marker quotes its own withdrawn text and then
             # CNF-107's, in that order, in one chunk.
-            quotes = [(p, q) for p, q in quotes
-                      if len(norm(q).split()) >= 4 and p > m.start()]
+            quotes = [norm(qm.group(1) or qm.group(2))
+                      for qm in QUOTE.finditer(sent) if qm.start() > m.start()]
+            quotes = [q for q in quotes if len(q.split()) >= 4]
             if not quotes:
                 if verb not in CONSULTS:
                     unquoted.append((f, rid, " ".join(sent.split())[:100]))
                 continue
-            docpool = [norm(docs[d]) for d in DOC.findall(sent) if d in docs]
-            for _pos, q in quotes:
-                # The quote belongs to whoever the attribution verb attaches to,
-                # NOT to the nearest citation before it: "`STO-43` says `STO-14`
-                # 'reaches settled operations'" is STO-43's sentence about
-                # STO-14, and blaming STO-14 for it inverts the claim. Bullet
-                # lists are handled by SPLIT instead, which is where that
-                # confusion actually came from.
-                owner = rid
-                pool = [norm(reqs[owner][1])] if owner in reqs else []
-                pool += docpool + [nadr]
-                frags = [x for x in
-                         (p.strip() for p in re.split(r"\.\.\.|…", norm(q))) if x]
+            # A quote belongs to whoever the attribution verb attaches to, NOT to
+            # the nearest citation before it: "`STO-43` says `STO-14` 'reaches
+            # settled operations'" is STO-43's sentence about STO-14, and blaming
+            # STO-14 for it inverts the claim. Bullet lists are handled by SPLIT
+            # instead, which is where that confusion actually came from.
+            pool = [norm(reqs[rid][1])] if rid in reqs else []
+            pool += [norm(texts[d]) for d in DOC.findall(sent) if d in texts] + [nadr]
+            for q in quotes:
+                frags = [p.strip() for p in re.split(r"\.\.\.|…", q)]
                 if not any(all(fr in p for fr in frags) for p in pool):
-                    bad.append((f, owner, norm(q)[:95]))
+                    bad.append((f, rid, q[:95]))
     return bad, unquoted
 
 
 def main():
-    docs, adr, reqs = load()
-    bad, unquoted = find(docs, adr, reqs)
+    root_md, adr_md = docs()
+    bad, unquoted = find({f: read(f) for f in root_md}, " ".join(map(read, adr_md)),
+                         load_requirements())
     for f, rid, q in bad:
         print(f"  {f} attributes to {rid} a phrase {rid} does not contain:")
         print(f'      "{q}"')
@@ -178,12 +154,12 @@ def main():
         print(f"\nFAIL: {len(bad)} unverifiable quoted attribution(s). Quote the "
               f"requirement's own words, or cite it without quoting.")
         return 1
-    print(f"quoted attributions verified: clean")
+    print("quoted attributions verified: clean")
 
     sigs = sorted({f"{f}:{rid}" for f, rid, _ in unquoted})
     # A missing or unreadable baseline must fail: rewriting it here would accept
     # every standing violation.
-    base = set(json.load(open(BASELINE))["unquoted_attributions"])
+    base = set(json.loads(read(BASELINE))["unquoted_attributions"])
     new = [x for x in sigs if x not in base]
     if new:
         for sig in new:
