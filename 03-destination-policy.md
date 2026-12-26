@@ -26,7 +26,9 @@ rule, see `ADR-0003`.
 
 **DST-3** Dials to a recorded destination MUST be **paced**: at least `relay.min_spacing`
 between dials to one destination, and at most `relay.window_cap` dials to one destination per
-`relay.window` (`bundle/timing.toml`, `OPR-7`). A dial the pace does not allow is refused with
+`relay.window` (`bundle/timing.toml`, `OPR-7`). Both bounds are kept per recorded host, as the
+record is: dials to different ports of one host MUST share one spacing and one window, so changing
+the port never buys another dial. A dial the pace does not allow is refused with
 reason `pace` (`WIR-7`). Under `/v2/`, consume the spacing and window slot atomically when
 the dial starts, not when check 6 admits an unstarted reservation. Serialize concurrent
 attempts at initiation so they cannot exceed either bound. Failed or cancelled initiated
@@ -47,6 +49,10 @@ multicast, broadcast, documentation, reserved and every other non-global address
 IPv6, including metadata endpoints, IPv4-mapped IPv6 and alternate numeric spellings after
 normalization, and MUST refuse every address belonging to the relay host itself, including its
 public ones. Unknown address forms fail closed. The refusal is reason `address` (`WIR-7`).
+An IPv6 address that stands for an IPv4 one is judged by the IPv4 address it reaches: the relay
+MUST refuse an address under `64:ff9b::/96`, or under any other NAT64 prefix its network
+translates, unless this rule admits the embedded IPv4 address too, and MUST refuse
+IPv4-compatible (`::/96`), 6to4 (`2002::/16`) and Teredo (`2001::/32`) addresses outright.
 Destination authorization never grants access to the relay's private network, and a
 hand-recorded pass (`PAS-6`) obeys the same rule.
 
@@ -54,6 +60,10 @@ For a containerized relay, its own addresses include the assigned pod/workload a
 underlying node addresses and relay service/public front-door addresses, including public
 addresses and both families. The effective self-address inventory MUST be complete and current
 before accepting a registration or admitting a dial; missing, stale or incomplete knowledge fails closed with `address`.
+For every relay that dials IPv6, containerized or not, the NAT64 prefixes its network translates are
+part of that inventory, as is the fact that there are none: such a prefix can be ordinary global
+unicast space, and nothing in an address shows it. The relay MUST decode the IPv4 address by the
+prefix length its network uses.
 Recheck against current inventory before a queued dial starts. An injected test inventory is
 not evidence of deployed completeness.
 
@@ -77,7 +87,9 @@ authorization and the same check. v1 dials the first admitted answer (`WIR-11`).
 
 **DST-6** The address tables the relay classifies by MUST be the IANA special-purpose address
 registries, pinned at a stated revision; an update to them is a reviewed policy change, never
-an unattended refresh.
+an unattended refresh. The registries only add refusals. An address they omit, or mark globally
+reachable, is not thereby admitted: multicast, deprecated site-local (`fec0::/10`) and NAT64
+addresses are still refused as `DST-4` directs.
 
 **DST-7** The relay host SHOULD deny non-global, self and adopted profile-environment routes
 at its egress firewall as defence in depth. For application destination checks, see DST-4.
@@ -94,6 +106,6 @@ destinations. Desired policy objects alone do not establish enforcement.
 
 **DST-8** The relay cannot verify that a recorded destination belongs to the holder, and is not
 asked to. What bounds the residual is economic, and is stated so that nobody mistakes it for a
-cryptographic bound: a pass buys a capped, paced, revocable, billed view of a handful of
+cryptographic bound: a pass buys a capped, paced, revocable, paid view of a handful of
 addresses, where the same money rents a machine with none of those limits. A tool strictly
 worse than what an attacker already has does not attract them.

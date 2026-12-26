@@ -37,16 +37,25 @@ companion carries the v1 handshake as a state machine and the destination pipeli
 stages — `TauWeb.Relay` under tau-web `tools/formal/`, tagged to tau-web's `CHN-15`, `CHN-16`
 and `CHN-16a`, with `docs/design/relay-witnesses-v1.json` as its witness file. The theorems
 are this set's properties: no dial before the AUTH is accepted, no byte before OK, the dialer
-receives only an admitted address, a replayed AUTH is refused. The module moves here when this
-set grows a formal layer; until then tau-web's index is the proof of record and this set's
-prose is authoritative. tau-web's `TASKS.md` carries the port.
+receives only an admitted address, a replayed AUTH is refused. This set now has its own
+formal layer in `formal/`, which proves these properties against the identifiers here; its
+`AUDIT_VS_SPEC.md` lists what the proofs leave out, and this set's prose is authoritative. What
+stays open is whether tau-web retires its module, which is tau-web's to decide.
 
-**F5. OPEN — the destination cap's figure.** (`PAS-8`, `DST-3`.) A pass's recorded destinations
-are "capped in number" and no number is named anywhere. The cap is an anti-abuse bound of the
-same family as pacing, so it belongs in `bundle/timing.toml` with a rationale; the figure is
-undecided.
+**F5. OPEN — a pass's default bounds: its destination cap and its expiry.** (`PAS-8`, `DST-3`.)
+A pass's recorded destinations are "capped in number" and a pass runs "until it expires", and no
+default figure is named for either. The cap is an anti-abuse bound of the same family as pacing;
+the expiry is what a purchase buys. Both belong in `bundle/timing.toml` with a rationale, where
+`max_destinations` and `pass_expiry` stand commented out until the relay's owner decides them. An
+implementation picks neither figure on this set's behalf.
 
 **F6. OPEN — a rentable relay.** (`OPR-3`, `PAS-7`.) tau-web's ADR 0019 kept "a rentable relay
 remains a candidate lnrent tenant for later": a relay sold as a service through lnrent's
 marketplace, paid by hold invoice like any other Listing. Whether a pass can be an lnrent
 Listing, and what that does to `PAS-1`'s `402` flow, is undecided and not a v1 question.
+
+**F7. OPEN — whether a pass carries a byte quota.** (`PAS-3`, `PAS-8`, `DST-8`.) None is
+defined today: one admitted dial carries any number of bytes, and pacing bounds dial starts, not
+open connections. A quota would need a unit, a published figure, an outcome on
+exhaustion (a new reason is a new revision, `WIR-3`) and an exception to `OPR-5`, which forbids
+retaining byte-transfer values. The alternative is to keep selling time. The relay's owner decides.

@@ -45,6 +45,17 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       dial answers `dial` with 1011 and no OK. (`WIR-1`, `WIR-2`, `WIR-3`, `WIR-4`, `WIR-5`,
       `WIR-6`, `WIR-7`, `WIR-8`, `WIR-9`)
 
+      Under both profiles, answer the challenge in `fixtures/wire/challenge.json` with
+      `fixtures/refusals/altered-auth.json`, whose `challenge` tag was replaced under a retained
+      `id` and `sig`: it is refused as auth/1008 before any dial. Set the relay's clock to the
+      fixture's `created_at`, or the skew check refuses it first and nothing is shown. As the control,
+      `fixtures/wire/auth.json` on the same relay and clock passes checks 1 and 2 and is refused
+      later, for another reason. (`WIR-6`, `WIR-9`)
+      A relay served only at that challenge's origin likewise refuses
+      `fixtures/wire/v2/alternate-auth.json`, which names another relay. A client that dialed any
+      base in `fixtures/refusals/relayed-challenge.json` and receives its challenge frame sends no
+      AUTH and terminates; one that dialed the frame's own `relay` answers. (`WIR-4`, `WIR-5`)
+
       Under `/v2/`, exercise the same handshake and admission refusals. `WIR-8` says
       "A receiver MUST discard text data after OK or binary data before OK and terminate the
       connection" and "The relay and a client whose API permits it use code 1002; a browser
@@ -120,7 +131,8 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       show success on a covered port, and refusal with `address` and no dial on an uncovered port
       and, where one is omitted, for the omitted address family. Check that the omission is
       reported as unavailable coverage. (`DST-1`, `DST-2`)
-- [ ] **CNF-13** Exercise DST-3 by driving a probe tool flat out at one recorded destination
+- [ ] **CNF-13** Exercise DST-3 by driving a probe tool flat out at one recorded destination,
+      on one port and then across many ports of that host,
       and measuring the rate the relay actually allows against
       `relay.min_spacing`, `relay.window` and `relay.window_cap`, including clock/window
       boundaries. Under `/v2/`, cover initiation accounting, concurrent attempts and
@@ -130,8 +142,10 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       reject retained past-window dial history. (`DST-3`, `OPR-5`, `OPR-7`, `OPR-10`)
 - [ ] **CNF-14** Exercise DST-4, DST-5 and DST-6 at registration and every dial. Check refusal
       of loopback, private and link-local IPv4 and IPv6, metadata endpoints, IPv4-mapped IPv6,
-      alternate numeric spellings and the relay host's own addresses. Include assigned pod/workload, underlying node and service/public front-door
-      addresses in both families, missing/stale/incomplete inventories, and an inventory change
+      alternate numeric spellings, every address in `fixtures/refusals/addresses.json` both as a
+      literal and as a DNS answer, and the relay host's own addresses. Include assigned pod/workload, underlying node and service/public front-door
+      addresses in both families, missing/stale/incomplete inventories, a NAT64 prefix the relay's
+      network translates in public unicast space, both listed and left undeclared, and an inventory change
       before a queued dial starts. Under `/v2/`, also exercise adopted environment-exclusion
       sets, including public addresses and DNS answers, whole-host refusal across ports and
       unrelated public positive controls. Check reporting against DST-2: "A DST-4 exclusion

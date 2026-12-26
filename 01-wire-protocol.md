@@ -35,7 +35,7 @@ The `/v2/` prefix selects this set's second profile; serving it does not mutate 
 
 **WIR-4** On open, the relay MUST send one text frame, the **challenge**: a JSON object
 `{"challenge": "<32 random bytes, base64url, no padding>", "relay": "<relay URL>"}`. The
-challenge MUST be fresh per connection and never reused. For each `/v2/` connection the relay MUST select, from its configured public base URLs in WIR-14's URL form, the public base URL R under which that connection was opened, preserving any non-default public port, and copy R byte for byte into `relay`. R's authority MUST equal the externally requested authority after WHATWG origin serialization, including default-port elision. The mapping is configured for every served public authority and MUST NOT be inferred from the relay's listening socket or select another alias. Multiple served aliases do not enlarge that connection's accepted AUTH names.
+challenge MUST be fresh per connection and never reused. Under `/v1/`, `relay` MUST have the origin that connection was opened under. For each `/v2/` connection the relay MUST select, from its configured public base URLs in WIR-14's URL form, the public base URL R under which that connection was opened, preserving any non-default public port, and copy R byte for byte into `relay`. R's authority MUST equal the externally requested authority after WHATWG origin serialization, including default-port elision. The mapping is configured for every served public authority and MUST NOT be inferred from the relay's listening socket or select another alias. Multiple served aliases do not enlarge that connection's accepted AUTH names.
 
 **WIR-5** The client MUST answer with one text frame, the **AUTH**: a NIP-42-shaped Nostr event
 signed by the relay key (`PAS-2`): `kind` 22242; tags `["relay", "<relay URL>"]`,
@@ -45,15 +45,22 @@ signed by the relay key (`PAS-2`): `kind` 22242; tags `["relay", "<relay URL>"]`
 
 For `/v2/`, the AUTH `relay` tag MUST equal the challenge's `relay` byte for byte. Before sending AUTH, a client MUST require the challenge's `relay` to equal the public base URL it dialed. On mismatch it MUST send no AUTH and terminate; a browser application client uses close code 4002.
 
+For `/v1/`, before sending AUTH a client MUST require the challenge's `relay` to have the origin it
+dialed, compared as WHATWG URL origins, and the AUTH `relay` tag MUST have that origin. On
+mismatch it MUST send no AUTH and terminate. A client that signs whatever `relay` it is sent lets
+a hostile relay pass on another relay's challenge and open a connection there on the holder's pass.
+
 **WIR-6** The relay MUST run these checks, in this order, and stop at the first failure:
 
-1. **shape** — `kind` is 22242, the `relay` tag names this relay, `created_at` is within skew,
-   exactly one `destination` tag and it equals the path. For `/v2/`, the shape check is:
+1. **shape** — `kind` is 22242, the `relay` tag names this relay (under `/v1/`, by an origin it serves),
+   `created_at` is within skew, exactly one `destination` tag and it equals the path. For `/v2/`, the shape check is:
    `kind` is 22242, exactly one `relay` tag is present and its value equals this connection's
    configured public base URL R byte for byte, `created_at` is within skew, exactly one
    `destination` tag and it equals the path;
-2. **signature** — the signature verifies for the event's `pubkey`, and the `challenge` tag
-   equals this connection's challenge;
+2. **signature** — `id` equals the NIP-01 event id the relay recomputes from the received
+   event's own fields, `sig` verifies over that recomputed id for the event's `pubkey`, and the
+   `challenge` tag equals this connection's challenge. A signature checked against the `id` as
+   received binds none of the tags;
 3. **pass** — that key holds a pass that is unexpired and not revoked (`PAS-3`, `PAS-5`);
 4. **destination** — the destination is in that pass's recorded set (`PAS-4`: the record is
    the authorization);
@@ -79,8 +86,8 @@ Fragmentation does not change the application message type. Either side closing 
 closes the TCP connection; WIR-12 owns the other termination outcomes.
 
 **WIR-9** A replayed AUTH fails at `WIR-6` step 2, because its challenge is not this
-connection's. The relay learns the destination and the key and nothing more: it never sees
-plaintext, because the SSH or TLS session inside the bytes is pinned end to end by the
+connection's. What the relay learns of a connection is `OPR-6`'s to state. Of the bytes it never
+sees plaintext, because the SSH or TLS session inside them is pinned end to end by the
 consumer (`OVR-2`).
 
 ## The two invariants

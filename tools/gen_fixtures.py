@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate fixtures/wire/ from one deterministic relay key.
+"""Regenerate fixtures/ from deterministic keys.
 
 The AUTH fixture is a real BIP-340 signature over a real NIP-01 event id, so CNF-5's
 "the AUTH fixture's signature verifies for its pubkey" is a test, not a picture. Pure Python
@@ -54,35 +54,36 @@ def sign(d, msg):
     return pub.hex(), (r + ((k + e * d) % N).to_bytes(32, "big")).hex()
 
 
-def main():
-    os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-    d = int.from_bytes(hashlib.sha256(b"paid-tcp-relay fixture relay key 1").digest(), "big") % N
-    relay = "wss://relay.example.net/"
-    challenge = "c2VydmVyLWNoYWxsZW5nZS0zMi1ieXRlcy0wMDAwMDE"  # base64url of 32 bytes, no padding
-    host, port = "203.0.113.10", "22"
-    pub, _ = sign(d, bytes(32))
-    created_at = 1758672000
-    tags = [["relay", relay], ["challenge", challenge], ["destination", host, port]]
-    ser = json.dumps([0, pub, created_at, 22242, tags, ""], separators=(",", ":"), ensure_ascii=False)
-    eid = hashlib.sha256(ser.encode()).digest()
-    pub2, sig = sign(d, eid)
-    assert pub2 == pub
-    auth = {"id": eid.hex(), "pubkey": pub, "created_at": created_at, "kind": 22242,
-            "tags": tags, "content": "", "sig": sig}
-    frames = {
-        "challenge.json": {"challenge": challenge, "relay": relay},
-        "auth.json": auth,
-        "ok.json": {"ok": True},
-        "refused.json": {"ok": False, "reason": "destination"},
-        "dial-failed.json": {"ok": False, "reason": "dial"},
-    }
-    os.makedirs("fixtures/wire", exist_ok=True)
-    for name, obj in frames.items():
-        with open(os.path.join("fixtures/wire", name), "w") as f:
-            json.dump(obj, f, indent=2); f.write("\n")
-    generate_v2(d, challenge, host, port, created_at)
-    print("url:", f"{relay.rstrip('/')}/v1/tcp/{host}/{port}")
-    print("pubkey:", pub)
+def key(label):
+    return int.from_bytes(hashlib.sha256(f"paid-tcp-relay fixture {label} 1".encode()).digest(), "big") % N
+
+
+HOLDER = key("relay key")
+PUBLISHER = key("publisher discovery key")
+CREATED_AT = 1758672000
+CHALLENGE = "c2VydmVyLWNoYWxsZW5nZS0zMi1ieXRlcy0wMDAwMDE"  # base64url of 32 bytes, no padding
+EARLIER_CHALLENGE = "c2VydmVyLWNoYWxsZW5nZS0zMi1ieXRlcy0wMDAwMDA"
+PRIMARY, ALTERNATE = "wss://relay.example.net/", "wss://relay-alt.example.net:8443/"
+
+# Bases a hostile relay may be dialed at while it passes on PRIMARY's challenge frame (WIR-5).
+RELAYING_BASES = [
+    "wss://hostile.example.org/",
+    "wss://relay.example.net.hostile.example.org/",  # PRIMARY's host as a prefix
+    "wss://relay.example.net:8443/",                 # PRIMARY's host, another port
+]
+
+# Addresses DST-4 refuses although the IANA special-purpose registries omit them, call them
+# globally reachable, or give no answer.
+REFUSED_ADDRESSES = [
+    "64:ff9b::7f00:1",     # NAT64 of 127.0.0.1
+    "64:ff9b::a00:1",      # NAT64 of 10.0.0.1
+    "64:ff9b::a9fe:a9fe",  # NAT64 of 169.254.169.254
+    "::7f00:1",            # IPv4-compatible
+    "2002:7f00:1::",       # 6to4
+    "2001:0:7f00:1::",     # Teredo
+    "fec0::1",             # deprecated site-local
+    "ff0e::1",             # global-scope multicast
+]
 
 
 def event(d, created_at, kind, tags, content=""):
@@ -95,27 +96,51 @@ def event(d, created_at, kind, tags, content=""):
             "kind": kind, "tags": tags, "content": content, "sig": sig}
 
 
-def generate_v2(holder, challenge, host, port, created_at):
-    frames = {}
-    aliases = ["wss://relay.example.net/", "wss://relay-alt.example.net:8443/"]
-    for label, base in zip(("primary", "alternate"), aliases):
-        frames[f"wire/v2/{label}-challenge.json"] = {"challenge": challenge, "relay": base}
-        frames[f"wire/v2/{label}-auth.json"] = event(
-            holder, created_at, 22242,
-            [["relay", base], ["challenge", challenge], ["destination", host, port]])
-    publisher = int.from_bytes(hashlib.sha256(
-        b"paid-tcp-relay fixture publisher discovery key 1").digest(), "big") % N
-    for offset, label, relays in [(0, "listed", aliases), (1, "withdrawn", []),
-                                  (2, "renewed", aliases)]:
-        content = json.dumps({"version": 1, "relays": relays}, separators=(",", ":"))
-        frames[f"discovery/{label}.json"] = event(
-            publisher, created_at + offset, 30079,
-            [["d", "paid-tcp-relays"], ["expiration", str(created_at + 3600 + offset)]], content)
-    for name, obj in frames.items():
-        path = os.path.join("fixtures", name)
+def auth(relay, challenge=CHALLENGE):
+    return event(HOLDER, CREATED_AT, 22242, [["relay", relay], ["challenge", challenge],
+                                             ["destination", "203.0.113.10", "22"]])
+
+
+def announcement(offset, relays):
+    created_at = CREATED_AT + offset
+    return event(PUBLISHER, created_at, 30079,
+                 [["d", "paid-tcp-relays"], ["expiration", str(created_at + 3600)]],
+                 json.dumps({"version": 1, "relays": relays}, separators=(",", ":")))
+
+
+def fixtures():
+    """Every committed fixture: repository path -> exact file text."""
+    primary = auth(PRIMARY)
+    frames = {
+        "wire/challenge.json": {"challenge": CHALLENGE, "relay": PRIMARY},
+        "wire/auth.json": primary,
+        "wire/ok.json": {"ok": True},
+        "wire/refused.json": {"ok": False, "reason": "destination"},
+        "wire/dial-failed.json": {"ok": False, "reason": "dial"},
+        "wire/v2/primary-challenge.json": {"challenge": CHALLENGE, "relay": PRIMARY},
+        "wire/v2/primary-auth.json": primary,
+        "wire/v2/alternate-challenge.json": {"challenge": CHALLENGE, "relay": ALTERNATE},
+        "wire/v2/alternate-auth.json": auth(ALTERNATE),
+        # Signed for an earlier connection, its challenge tag then replaced with this
+        # connection's while `id` and `sig` stay: the replay WIR-6 step 2 exists to refuse.
+        "refusals/altered-auth.json": {**auth(PRIMARY, EARLIER_CHALLENGE), "tags": primary["tags"]},
+        "refusals/relayed-challenge.json": {
+            "dialed": RELAYING_BASES, "challenge": {"challenge": CHALLENGE, "relay": PRIMARY}},
+        "refusals/addresses.json": {"reason": "address", "addresses": REFUSED_ADDRESSES},
+        "discovery/listed.json": announcement(0, [PRIMARY, ALTERNATE]),
+        "discovery/withdrawn.json": announcement(1, []),
+        "discovery/renewed.json": announcement(2, [PRIMARY, ALTERNATE]),
+    }
+    return {f"fixtures/{name}": json.dumps(obj, indent=2) + "\n" for name, obj in frames.items()}
+
+
+def main():
+    os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    for path, text in fixtures().items():
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
-            json.dump(obj, f, indent=2); f.write("\n")
+            f.write(text)
+        print("wrote", path)
 
 
 if __name__ == "__main__":

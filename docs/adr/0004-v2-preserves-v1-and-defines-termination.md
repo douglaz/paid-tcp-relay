@@ -18,6 +18,18 @@ revocation. Pacing is consumed at dial initiation and is not refunded for a star
 or cancellation. Publisher discovery has an independent signed format and does not change
 holder pass identity or reset shared state across names.
 
+## December 26 `/v1/` amendment
+
+`/v1/` left the client's origin comparison unstated, so a hostile relay could use a holder's AUTH
+at an honest relay that holds a pass for the same key. `WIR-5` now requires the comparison under
+both profiles, and `WIR-4` has a `/v1/` relay name the origin the connection was opened under. No
+frame, reason, close code or check order changes, so `WIR-3` needs no new prefix. A client that
+does not compare stays exposed: the honest relay cannot tell the two cases apart.
+
+The value a `/v1/` relay sends can change, so the order of upgrades matters. A relay reached under an
+alias that names its primary origin in every challenge worked with a client that did not compare; an
+updated client that dials the alias sends no AUTH. Such a relay is updated before its clients.
+
 ## Alternatives
 
 Mutating `/v1/` would violate the revision boundary. A browser cannot request close code

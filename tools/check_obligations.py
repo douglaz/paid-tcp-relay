@@ -9,8 +9,8 @@ the requirement that depends on it is quietly false.
 
 That is not a hypothetical in the sibling provisiond specification, where the
 gate was written: a fence requirement stated another requirement's half of a
-contention and the other requirement never mentioned it, and two full-set
-cross-model reviews read past it. Ported here unchanged (via btc-policy-spec)
+contention and the other requirement never mentioned it, and two full reviews
+missed it. Ported here unchanged (via btc-policy-spec)
 because lnrent's own documents carried the same shape: the refund contract
 assigned duties to the sweep and readiness paths that those sections did not
 state in their own words.
@@ -33,25 +33,18 @@ discharges its duty in its own vocabulary. The negative control lives in
 Exit 0 = clean, 1 = at least one orphaned obligation.
 """
 
-import glob
-import os
 import re
-import subprocess
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-NS = "OVR|WIR|PAS|DST|OPR|CNF"
+from check_ids import DEF_RE, NS, docs, read
 
-HEAD_RE = re.compile(
-    r"^(?:[-*]\s+(?:\[[ x]\]\s+)?)?\*\*((?:%s)-\d+[a-z]?)\*\*"
-    r"|^#{1,6}\s+\**((?:%s)-\d+[a-z]?)\**" % (NS, NS)
-)
-OBLIG_RE = re.compile(r"`((?:%s)-\d+[a-z]?)`\s+(?:MUST|SHOULD)\b([^.]{0,300})" % NS)
+# A dot inside a name (`relay.window_cap`) does not end the clause.
+OBLIG_RE = re.compile(r"`((?:%s)-\d+[a-z]?)`\s+(?:MUST|SHOULD)\b((?:[^.]|\.(?=\w)){0,300})" % NS)
 
 # An identifier-shaped token inside a backtick span: `destroy_committed IS NULL`
 # yields destroy_committed. Requiring the WHOLE span to be a bare identifier
 # misses exactly that case -- which is the case this gate exists for.
-TOKEN_RE = re.compile(r"\b([a-z][a-z_0-9]{4,})\b")
+TOKEN_RE = re.compile(r"\b([a-z][a-z_0-9]{3,})\b")
 
 # Words that appear in prose as often as in schemas; a target "mentioning" one of
 # these proves nothing.
@@ -60,13 +53,20 @@ NOISE = {
     "about", "after", "every", "other", "under", "being", "their", "whether",
     "because", "within", "against", "though", "rather", "cannot", "already",
     "before", "during", "however", "instead", "itself", "either", "neither",
+    "with", "from", "that", "this", "when", "then", "must", "only", "each",
+    "relay",
 }
+
+
+def mentions(body, name):
+    """`name` as a whole identifier: `global_window_cap` is not `window_cap`."""
+    return re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", body)
 
 
 def bodies(text):
     out, cur, buf = {}, None, []
     for line in text.splitlines(True):
-        m = HEAD_RE.match(line)
+        m = DEF_RE.match(line)
         if m:
             if cur:
                 out.setdefault(cur, "".join(buf))
@@ -78,17 +78,10 @@ def bodies(text):
     return out
 
 
-def load(rev=None):
-    os.chdir(ROOT)
+def load():
     all_bodies = {}
-    for f in sorted(glob.glob("*.md")):
-        if rev:
-            text = subprocess.run(
-                ["git", "show", f"{rev}:{f}"], capture_output=True, text=True
-            ).stdout
-        else:
-            text = open(f).read()
-        for k, v in bodies(text).items():
+    for f in docs()[0]:
+        for k, v in bodies(read(f)).items():
             all_bodies.setdefault(k, (f, v))
     return all_bodies
 
@@ -105,12 +98,9 @@ def find(all_bodies):
                 toks.update(TOKEN_RE.findall(span))
             toks -= NOISE
             toks = {t for t in toks if not re.match(r"^(?:%s)-" % NS.lower(), t)}
-            if not toks:
-                continue
             tf, tbody = all_bodies[target]
-            missing = {t for t in toks if t not in tbody}
-            if missing == toks:
-                hits.append((rid, f, target, tf, sorted(missing),
+            if toks and not any(mentions(tbody, t) for t in toks):
+                hits.append((rid, f, target, tf, sorted(toks),
                              " ".join(clause.split())[:120]))
     return hits
 

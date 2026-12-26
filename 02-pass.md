@@ -34,8 +34,8 @@ connections and refuse new ones immediately. What revocation protects is money a
 `DST-2` says "For those eligible destinations, the relay's view MUST equal the world's: a relay
 that forwards only port 22 makes every machine behind it show exactly one open port to a consumer
 that probes which ports answer, which is a check that cannot fail and is worse than no check."
-A pass in the wrong hands reaches nothing the public internet does not; it spends the holder's
-paid quota and gets the holder's pass blamed for the traffic. The revocation message's wire is not in v1 (`F2`).
+A pass in the wrong hands reaches nothing the public internet does not; it uses up the
+holder's dial pace (`DST-3`) and gets the holder's pass blamed for the traffic. The revocation message's wire is not in v1 (`F2`).
 
 **PAS-6** A relay operator MAY record a pass by hand — a key's public half, its destination set
 and **an expiry** — for a holder enrolled out of band. A hand-recorded pass MUST NOT be
@@ -49,7 +49,9 @@ offered to others, not of the protocol.
 
 **PAS-8** A pass's expiry and its number of recorded destinations are bounds the relay's
 operator sets and MUST publish to holders before purchase, so a holder knows what a pass buys.
-The default figures are `bundle/timing.toml`'s (`OPR-7`); the destination cap's figure is `F5`.
+A pass buys its recorded destinations and a dial pace until it expires; no rule here meters or caps
+the bytes it carries or the connections it holds open (`F7`).
+The default figures belong in `bundle/timing.toml` (`OPR-7`); neither is decided yet (`F5`).
 
 **PAS-9** **/v2/ retirement and removal.** A hand-removed pass is retired, distinct from a
 PAS-5 signed revocation. Under `/v2/`, revocation, retirement and reaching the recorded expiry
