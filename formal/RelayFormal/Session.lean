@@ -2,7 +2,7 @@ import RelayFormal.Auth
 import RelayFormal.Destination
 
 /-!
-# One connection: WIR-6 to WIR-8, WIR-10, WIR-12, WIR-13, PAS-3, PAS-5, PAS-9
+# One connection: WIR-6 to WIR-8, WIR-10, WIR-12, WIR-13, PAS-3, PAS-5, PAS-9, DST-2, DST-4
 
 `Unauthenticated → Authenticated → Open → Closed` is `awaiting → admitted/dialing → opened →
 closed`; the middle state is split because `DST-3` charges a dial when it starts, not when it is
@@ -37,12 +37,22 @@ def Pass.liveAt (p : Pass) (now : Nat) : Bool := !p.revoked && !p.retired && dec
 structure World (Key : Type) where
   now : Nat
   passes : Key → Option Pass
+  /-- One relay may serve both profiles, so this holds the `/v2/` options whichever profile a
+  connection uses; `policyFor` decides whether they apply. -/
   policy : Policy
   answers : String → List Addr
   /-- The pacer's answer (`Pacing.mayDial`). It is asked about a host; the port is not in reach. -/
   paceFree : Key → String → Bool
 
 variable {Key Id Sig : Type} [DecidableEq Id]
+
+/-- The policy a connection is judged by. Declared environment exclusions (`DST-4`) and tunnel
+coverage (`DST-2`) exist under `/v2/` only: "`/v1/` gains no optional environment-exclusion
+predicate". -/
+def policyFor (ctx : Ctx) (p : Policy) : Policy :=
+  match ctx.profile with
+  | .v1 => p.withoutOptions
+  | .v2 => p
 
 /-- `WIR-6`: the six checks, in order, stopping at the first failure. -/
 def check (C : Crypto Key Id Sig) (w : World Key) (c : Ctx) (ev : Event Key Id Sig) :
@@ -53,7 +63,7 @@ def check (C : Crypto Key Id Sig) (w : World Key) (c : Ctx) (ev : Event Key Id S
     | some p =>
       if p.liveAt w.now then
         if p.hosts.contains c.host then
-          match admitAnswers w.policy c.port (w.answers c.host) with
+          match admitAnswers (policyFor c w.policy) c.port (w.answers c.host) with
           | none => .error .address
           | some a => if w.paceFree ev.body.pubkey c.host then .ok a else .error .pace
         else .error .destination
@@ -65,7 +75,7 @@ theorem check_ok_iff (C : Crypto Key Id Sig) (w : World Key) (c : Ctx) (ev : Eve
     (a : Addr) : check C w c ev = .ok a ↔
       authOk C c w.now ev = true ∧
       (∃ p, w.passes ev.body.pubkey = some p ∧ p.liveAt w.now = true ∧ c.host ∈ p.hosts) ∧
-      admitAnswers w.policy c.port (w.answers c.host) = some a ∧
+      admitAnswers (policyFor c w.policy) c.port (w.answers c.host) = some a ∧
       w.paceFree ev.body.pubkey c.host = true := by
   unfold check
   constructor
@@ -189,7 +199,7 @@ def handle (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (p : Phase Key)
   | .awaiting, _ => (.awaiting, [])
   -- accepted, dial not started: re-check address and pace at initiation (DST-3, DST-4)
   | .admitted k a, .startDial =>
-    if admitTarget w.policy ctx.port a then
+    if admitTarget (policyFor ctx w.policy) ctx.port a then
       if w.paceFree k ctx.host then (.dialing k a, [.dial a])
       else (.closed, [.refuse .pace, .close 1008])
     else (.closed, [.refuse .address, .close 1008])
@@ -389,7 +399,7 @@ theorem no_dial_before_auth_accepted (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : N
     (h : Reach C ctx t0 c ins outs) (w : World Key) (i : Input Key Id Sig) (a : Addr)
     (hd : Action.dial a ∈ (step C ctx w c i).2) :
     ∃ k, c.phase = .admitted k a ∧ Accepted C ctx ins k a ∧
-      admitTarget w.policy ctx.port a = true ∧ w.paceFree k ctx.host = true := by
+      admitTarget (policyFor ctx w.policy) ctx.port a = true ∧ w.paceFree k ctx.host = true := by
   have inv := reach_inv C ctx t0 c ins outs h
   unfold step at hd
   cases hg : gate ctx w c with
@@ -596,6 +606,64 @@ theorem early_client_data_closes_1002 (C : Crypto Key Id Sig) (ctx : Ctx) (w : W
   rcases pending with hp | hp <;> rw [hp] <;>
     rcases data with rfl | ⟨b, rfl⟩ | ⟨ev, rfl⟩ <;> simp [handle]
 
+/-! ## Destination policy per profile -/
+
+/-- Both profiles, `DST-4`: an address is dialed only while the self inventory is current and the
+address is public unicast and not the relay's own, with no help from any `/v2/` option. -/
+theorem dialed_address_meets_dst4 (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : Conn Key)
+    (ins : List (World Key × Input Key Id Sig)) (outs : List Action)
+    (h : Reach C ctx t0 c ins outs) (w : World Key) (i : Input Key Id Sig) (a : Addr)
+    (hd : Action.dial a ∈ (step C ctx w c i).2) :
+    w.policy.inventoryCurrent = true ∧ admitAddr w.policy.withoutOptions a = true := by
+  obtain ⟨_, _, _, ht, _⟩ := no_dial_before_auth_accepted C ctx t0 c ins outs h w i a hd
+  have : admitTarget w.policy.withoutOptions ctx.port a = true := by
+    unfold policyFor at ht
+    split at ht
+    · exact ht
+    · exact options_only_refuse _ _ _ ht
+  simp only [admitTarget, Bool.and_eq_true] at this
+  exact ⟨(admitted_address_sound _ a this.2).1, this.2⟩
+
+/-- `/v2/`, `DST-2` and `DST-4`: nothing is dialed outside the declared port and family coverage, in
+an excluded environment range, or while the environment inventory is not current. -/
+theorem v2_dial_respects_options (C : Crypto Key Id Sig) (ctx : Ctx) (hv : ctx.profile = .v2)
+    (t0 : Nat) (c : Conn Key) (ins : List (World Key × Input Key Id Sig)) (outs : List Action)
+    (h : Reach C ctx t0 c ins outs) (w : World Key) (i : Input Key Id Sig) (a : Addr)
+    (hd : Action.dial a ∈ (step C ctx w c i).2) :
+    w.policy.coversPort ctx.port = true ∧ w.policy.envCurrent = true ∧
+      match a with
+      | .v4 x => w.policy.covers4 = true ∧ ∀ r ∈ w.policy.env4, r.has x.val = false
+      | .v6 x => w.policy.covers6 = true ∧ ∀ r ∈ w.policy.env6, r.has x.val = false := by
+  obtain ⟨_, _, _, ht, _⟩ := no_dial_before_auth_accepted C ctx t0 c ins outs h w i a hd
+  simp only [policyFor, hv, admitTarget, Bool.and_eq_true] at ht
+  have s := admitted_address_sound _ a ht.2
+  refine ⟨ht.1, s.2.1, ?_⟩
+  cases a with
+  | v4 x =>
+    have := ht.2
+    simp only [admitAddr, Bool.and_eq_true] at this
+    exact ⟨this.1, s.2.2.2.2⟩
+  | v6 x =>
+    have := ht.2
+    simp only [admitAddr, Bool.and_eq_true] at this
+    exact ⟨this.1, s.2.2.2.1⟩
+
+/-- `/v1/`: the options change nothing. Two policies that differ only in them give the same step on
+every input, so a `/v1/` connection is never refused because of one. -/
+theorem v1_step_ignores_options (C : Crypto Key Id Sig) (ctx : Ctx) (hv : ctx.profile = .v1)
+    (w : World Key) (p : Policy) (same : p.withoutOptions = w.policy.withoutOptions)
+    (c : Conn Key) (i : Input Key Id Sig) :
+    step C ctx { w with policy := p } c i = step C ctx w c i := by
+  have hp : policyFor ctx p = policyFor ctx w.policy := by simp [policyFor, hv, same]
+  have hc : ∀ ev, check C { w with policy := p } ctx ev = check C w ctx ev := fun ev => by
+    simp only [check, hp]
+  have hh : handle C ctx { w with policy := p } c.phase i = handle C ctx w c.phase i := by
+    unfold handle
+    simp only [hc, hp]
+  have hg : gate ctx { w with policy := p } c = gate ctx w c := rfl
+  unfold step
+  rw [hg, hh]
+
 /-! ## Pass lifetime -/
 
 /-- `/v2/`, `PAS-9`: nothing is dialed, acknowledged or forwarded at a moment when the pass is
@@ -732,6 +800,18 @@ theorem open_is_reachable (v : Profile) :
   have r3 := Reach.step (toyWorld 0) .dialUp r2
   rw [e3] at r3
   exact ⟨_, _, r3⟩
+
+/-- The options matter: each one alone (an excluded public range, a stale environment inventory, an
+uncovered port, an uncovered family) refuses under `/v2/` the AUTH that `/v1/` admits in the same
+world. -/
+theorem options_refuse_under_v2_only :
+    ∀ p ∈ [{ openPolicy with env4 := [⟨ip 8 8 8 0, 8⟩] }, { openPolicy with envCurrent := false },
+        { openPolicy with coversPort := (· == 443) }, { openPolicy with covers4 := false }],
+      check toy { toyWorld 0 with policy := p } (toyCtx .v1) (toyEvent .v1) = .ok toyAddr ∧
+      check toy { toyWorld 0 with policy := p } (toyCtx .v2) (toyEvent .v2) = .error .address := by
+  intro p hp
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hp
+  rcases hp with rfl | rfl | rfl | rfl <;> exact ⟨rfl, rfl⟩
 
 /-- Finding A-11: under `/v1/` a connection opened before expiry forwards bytes at every later time,
 however long ago the pass ran out. -/

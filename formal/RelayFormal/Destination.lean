@@ -269,7 +269,8 @@ structure Translated where
   prefix_ : Cidr
   embedded : Nat → Nat
 
-/-- What check 5 of `WIR-6` evaluates against. -/
+/-- What check 5 of `WIR-6` evaluates against. The `/v2/` fields are options that `/v1/` does not have;
+`Policy.withoutOptions` is what is left for it. -/
 structure Policy where
   /-- `DST-4`: the self-address inventory is complete and current. -/
   inventoryCurrent : Bool
@@ -287,6 +288,12 @@ structure Policy where
   both; the theorems below hold for both settings. -/
   decodeNat64 : Bool
   translated : List Translated
+
+/-- The policy with no environment exclusion and full tunnel coverage. -/
+def Policy.withoutOptions (p : Policy) : Policy :=
+  { p with
+    envCurrent := true, env4 := [], env6 := []
+    coversPort := fun _ => true, covers4 := true, covers6 := true }
 
 /-- IPv4 admission: public unicast, not this relay, not an excluded environment target. -/
 def admit4 (p : Policy) (n : Nat) : Bool :=
@@ -417,13 +424,50 @@ theorem stale_inventory_fails_closed (p : Policy) (a : Addr) (h : p.inventoryCur
     admitAddr p a = false := by
   cases a <;> simp [admitAddr, admit4, admit6, h]
 
-/-- An environment exclusion covers the whole host: no port reaches it. -/
+/-- The `/v2/` options only refuse: what a policy admits, it admits without them too. -/
+theorem options_only_refuse (p : Policy) (port : Nat) (a : Addr) (h : admitTarget p port a = true) :
+    admitTarget p.withoutOptions port a = true := by
+  have v4 : ∀ n, admit4 p n = true → admit4 p.withoutOptions n = true := by
+    intro n h
+    simp only [admit4, Bool.and_eq_true] at h
+    show (p.inventoryCurrent && true && global4 n && !(p.self4.contains n) && true) = true
+    rw [h.1.1.1.1, h.1.1.2, h.1.2]
+    rfl
+  cases a with
+  | v4 x =>
+    simp only [admitTarget, admitAddr, Bool.and_eq_true] at h
+    exact v4 _ h.2.2
+  | v6 x =>
+    simp only [admitTarget, admitAddr, admit6, Bool.and_eq_true, Bool.or_eq_true,
+      List.all_eq_true] at h
+    obtain ⟨_, _, ⟨⟨⟨⟨⟨h1, _⟩, h2⟩, _⟩, h3⟩, h4⟩⟩ := h
+    have h3' : p.translated.all
+        (fun t => !t.prefix_.has x.val || admit4 p.withoutOptions (t.embedded x.val)) = true :=
+      List.all_eq_true.mpr fun t ht => by
+        rcases h3 t ht with g | g
+        · simp [g]
+        · simp [v4 _ g]
+    have h4' : (global6 x.val ||
+        (p.decodeNat64 && nat64.has x.val && admit4 p.withoutOptions (x.val % 2 ^ 32))) = true := by
+      rcases h4 with g | ⟨g, g'⟩
+      · simp [g]
+      · simp [g, v4 _ g']
+    show (p.inventoryCurrent && true && !(p.self6.contains x.val) && true &&
+      p.translated.all (fun t => !t.prefix_.has x.val || admit4 p.withoutOptions (t.embedded x.val)) &&
+      (global6 x.val ||
+        (p.decodeNat64 && nat64.has x.val && admit4 p.withoutOptions (x.val % 2 ^ 32)))) = true
+    rw [h1, h2, h3', h4']
+    rfl
+
+/-- An environment exclusion covers the whole host: no port reaches it. Only `/v2/` has such
+exclusions (`Session.policyFor`). -/
 theorem environment_exclusion_covers_every_port (p : Policy) (c : Cidr) (hc : c ∈ p.env4)
     (v : V4) (h : c.has v.val = true) (port : Nat) : admitTarget p port (.v4 v) = false := by
   have : p.env4.any (·.has v.val) = true := List.any_eq_true.mpr ⟨c, hc, h⟩
   simp [admitTarget, admitAddr, admit4, this]
 
-/-- `DST-2`: a port outside the declared coverage is refused at check 5. -/
+/-- `DST-2`: a port outside the declared coverage is refused at check 5. Only `/v2/` can declare
+one (`Session.policyFor`). -/
 theorem uncovered_port_refused (p : Policy) (port : Nat) (a : Addr)
     (h : p.coversPort port = false) : admitTarget p port a = false := by
   simp [admitTarget, h]

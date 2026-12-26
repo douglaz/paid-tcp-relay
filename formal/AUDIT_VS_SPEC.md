@@ -78,8 +78,9 @@ and `DST-4` refuses `::/96`. `Destination.forbidden_ipv4_class_refused` and
 ### A-07. The event id (`01-wire-protocol.md:60`)
 
 Check 2 now has the relay recompute the NIP-01 id, and `CNF-3` has an altered-event case.
-`Auth.altered_event_rejected_or_collision` and `Auth.accepted_auth_was_signed_by_holder` prove that a
-changed event, or one the holder never signed, needs a hash collision.
+`Auth.altered_event_rejected_or_collision` proves that a changed event is refused unless its body has
+the same hash as the accepted one, and `Auth.accepted_auth_was_signed_by_holder` that an accepted body
+is one the holder signed unless it has the same hash as a different body the holder signed.
 `Auth.trusting_supplied_id_is_universal_forgery` stays as the reason for the rule.
 
 ### A-08. Hostile relay in the middle, `/v1/` (`01-wire-protocol.md:48`, `01-wire-protocol.md:55`)
@@ -92,9 +93,10 @@ origin it serves.
 - `OriginBinding.v1_honest_relay_rejects_foreign_origin`: an AUTH that names no origin the relay
   serves is refused as `auth` with 1008 and no dial.
 - `OriginBinding.v1_no_cross_relay_theft`: if a connection's challenge reached the holder's clients
-  only through other origins, no event anyone can build authenticates as the holder there, or here is
-  a hash collision. `OriginBinding.accepted_auth_came_from_holders_connection` is the general form and
-  covers a holder and a relay in different profiles.
+  only through other origins, an event authenticates as the holder there only if its body has the same
+  hash as a different body the holder signed.
+  `OriginBinding.accepted_auth_came_from_holders_connection` is the general form and covers a holder
+  and a relay in different profiles.
 - `OriginBinding.relayed_challenge_fixture`: the bases in `fixtures/refusals/relayed-challenge.json`.
 
 **Legacy clients stay exposed.** `OriginBinding.v1_legacy_client_remains_vulnerable` is the exact
@@ -104,8 +106,11 @@ sends when it dials the honest relay, so no check a relay makes on the event can
 updating the client, or `/v2/` with its own comparison (`Auth.v2_client_answer_useless_elsewhere`),
 does.
 
-The proofs take the weakest relay the text allows, one that accepts any `relay` tag naming a served
-origin, because `/v1/` still gives no count for that tag.
+The proofs do not cover every relay the text allows. For the `relay` tag they take the weakest
+reading, a relay that accepts any one naming a served origin, because `/v1/` gives no count for that
+tag. For the `challenge` tag they assume a relay that demands exactly one, which the text does not say
+(A-09, open). The theorems above say nothing of a relay that accepts an event because *some*
+`challenge` tag matches.
 
 ### A-10. What a pass buys (`02-pass.md:38`, `02-pass.md:52`, `03-destination-policy.md:105`)
 
@@ -210,6 +215,26 @@ that fits. It is also unstated whether `WIR-4`'s challenge is sent first on such
   (`Session.v1_unauthenticated_occupancy_unbounded`). `WIR-13` bounds this for `/v2/`
   (`Session.v2_deadlines_enforced`).
 
+## Destination policy per profile
+
+`DST-2` lets a hosting profile narrow its tunnel coverage, and `DST-4` lets it exclude environment
+addresses, under `/v2/` only (`03-destination-policy.md:18`, `03-destination-policy.md:66`); "`/v1/`
+gains no optional environment-exclusion predicate" (`03-destination-policy.md:75`). The model follows
+this (`Session.policyFor`):
+
+- `Session.dialed_address_meets_dst4`: in both profiles, only addresses `DST-4` admits without those
+  options are dialed.
+- `Session.v2_dial_respects_options`: under `/v2/`, no dial leaves the declared coverage, enters an
+  excluded range or happens while the environment inventory is not current.
+- `Session.v1_step_ignores_options`: under `/v1/`, the options never change what a connection does.
+- `Session.options_refuse_under_v2_only`: each option refuses under `/v2/` what `/v1/` admits in the
+  same world.
+
+So a relay that serves both prefixes does not protect an excluded public environment address, or keep
+to its declared coverage, against a `/v1/` connection. The `Destination` theorems about exclusions and
+coverage are about a policy that has them, and so about `/v2/`. Registration-time use of the exclusions
+is not modelled.
+
 ## Consequences worth knowing
 
 These follow from the rules as written and are not defects.
@@ -223,8 +248,12 @@ These follow from the rules as written and are not defects.
 
 ## What the proofs do not cover
 
-- SHA-256 and BIP-340 are parameters. Results are "or here is a collision" and "given that signatures
-  verify only for bodies the holder signed". No axiom is assumed.
+- SHA-256 and BIP-340 are parameters. Results are "or these two bodies collide" and "given that
+  signatures verify only for bodies the holder signed". No axiom is assumed. The two bodies are named,
+  the received one and one the holder signed or the relay accepted, because "some collision exists" is
+  true of every fixed-length hash. That such a pair is infeasible to find for SHA-256 is not proved.
+  `OriginBinding.no_cross_relay_theft_under_checksum` and its two neighbours apply the results to an
+  8-bit checksum, which has collisions: only the colliding event gets through.
 - URL parsing is a parameter too (`Crypto.originOf`), shared by client and relay. If the two disagree
   about a URL's origin, the A-08 theorems do not apply. That a hostile relay cannot answer for the
   honest relay's origin is TLS's job and is not modelled.

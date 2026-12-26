@@ -133,68 +133,72 @@ theorem accepted_body_was_for_this_relay (C : Crypto Key Id Sig) (c : Ctx)
 
 /-! ## Both together -/
 
-/-- A key used only as `WIR-5` allows. `ran p dialed ch` says a client holding `k` dialed `dialed`
-and was shown `ch`. A signature that verifies for `k` is over the id of a body the holder signed,
-and every AUTH (`kind` 22242) among those came from one of these runs. -/
-def CompliantHolder (C : Crypto Key Id Sig) (k : Key)
-    (ran : Profile → String → Challenge → Prop) : Prop :=
-  ∀ i s, C.verify k i s = true → ∃ b, C.hash b = i ∧
-    (b.kind = 22242 → ∃ p dialed ch, ran p dialed ch ∧ FollowsWir5 C p dialed ch b)
+/-- A key used only as `WIR-5` allows. `signed` is the set of bodies the holder really signed, and
+`ran p dialed ch` says a client holding `k` dialed `dialed` and was shown `ch`. -/
+structure CompliantHolder (C : Crypto Key Id Sig) (k : Key) (signed : Body Key → Prop)
+    (ran : Profile → String → Challenge → Prop) : Prop where
+  /-- A signature that verifies for `k` is over the id of a body in `signed`. -/
+  unforgeable : ∀ i s, C.verify k i s = true → ∃ b, signed b ∧ C.hash b = i
+  /-- Every AUTH (`kind` 22242) in `signed` came from one of the runs. This constrains the signed
+  bodies, not merely some body with the same id. -/
+  wir5 : ∀ b, signed b → b.kind = 22242 → ∃ p dialed ch, ran p dialed ch ∧ FollowsWir5 C p dialed ch b
 
 /-- An AUTH that an honest relay accepts for a compliant holder's key answers a connection which
-that holder's own client opened to this relay, or exhibits a hash collision. -/
+that holder's own client opened to this relay, or a body the holder signed collides with it. -/
 theorem accepted_auth_came_from_holders_connection (C : Crypto Key Id Sig) (k : Key)
-    (ran : Profile → String → Challenge → Prop) (holder : CompliantHolder C k ran) (c : Ctx)
+    (signed : Body Key → Prop) (ran : Profile → String → Challenge → Prop)
+    (holder : CompliantHolder C k signed ran) (c : Ctx)
     (self : c.profile = .v2 → c.NamesItself C) (now : Nat) (ev : Event Key Id Sig)
     (key : ev.body.pubkey = k) (h : authOk C c now ev = true) :
     (∃ p dialed ch, ran p dialed ch ∧ originIn C c.served dialed = true ∧
-      ch.challenge = c.challenge) ∨ Collision C := by
+      ch.challenge = c.challenge) ∨ ∃ b, signed b ∧ Collides C b ev.body := by
   obtain ⟨hk, _, _, _, _, _, _, hv⟩ := accepted_auth_binds C c now ev h
   rw [key] at hv
-  obtain ⟨b, hb, client⟩ := holder _ _ hv
+  obtain ⟨b, hs, hb⟩ := holder.unforgeable _ _ hv
   by_cases he : b = ev.body
   · subst he
-    obtain ⟨p, dialed, ch, hran, f⟩ := client hk
+    obtain ⟨p, dialed, ch, hran, f⟩ := holder.wir5 _ hs hk
     have ⟨h1, h2⟩ := accepted_body_was_for_this_relay C c self now ev h p dialed ch f
     exact .inl ⟨p, dialed, ch, hran, h1, h2⟩
-  · exact .inr ⟨b, ev.body, he, hb⟩
+  · exact .inr ⟨b, hs, he, hb⟩
 
 /-- **No cross-relay theft under `/v1/`.** Suppose this connection's challenge was shown to the
 holder's clients only on connections to URLs the honest relay does not serve, which is what a relay
-in the middle achieves. Then no event at all, built by anyone from anything, authenticates as the
-holder here, and no such connection ever dials or opens. -/
-theorem v1_no_cross_relay_theft (C : Crypto Key Id Sig) (k : Key)
-    (ran : Profile → String → Challenge → Prop) (holder : CompliantHolder C k ran) (c : Ctx)
+in the middle achieves. Then an event, built by anyone from anything, authenticates as the holder
+here only if its body collides with one the holder signed, and a connection runs under the holder's
+key only if it received such an event. -/
+theorem v1_no_cross_relay_theft (C : Crypto Key Id Sig) (k : Key) (signed : Body Key → Prop)
+    (ran : Profile → String → Challenge → Prop) (holder : CompliantHolder C k signed ran) (c : Ctx)
     (hv : c.profile = .v1)
     (stolen : ∀ p dialed ch, ran p dialed ch → ch.challenge = c.challenge →
       originIn C c.served dialed = false) :
-    ((∀ now ev, ev.body.pubkey = k → authOk C c now ev = false) ∧
-      ∀ t0 conn ins outs, Reach C c t0 conn ins outs → conn.phase.key? ≠ some k) ∨
-    Collision C := by
-  by_cases col : Collision C
-  · exact .inr col
-  · have reject : ∀ now ev, ev.body.pubkey = k → authOk C c now ev = false := by
-      intro now ev key
-      cases h : authOk C c now ev with
-      | false => rfl
-      | true =>
-        rcases accepted_auth_came_from_holders_connection C k ran holder c (by simp [hv]) now ev
-          key h with ⟨p, dialed, ch, hran, hserved, hch⟩ | h
-        · rw [stolen p dialed ch hran hch] at hserved
-          cases hserved
-        · exact absurd h col
-    refine .inl ⟨reject, fun t0 conn ins outs hreach hkey => ?_⟩
-    have inv := reach_inv C c t0 conn ins outs hreach
-    have : ∃ a, Accepted C c ins k a := by
-      cases hp : conn.phase <;> simp only [hp, Phase.key?, Option.some.injEq, reduceCtorEq] at hkey
-      all_goals
-        subst hkey
-        simp only [hp, Session.Inv] at inv
-        exact ⟨_, inv.1⟩
-    obtain ⟨a, w, ev, _, hc, key⟩ := this
-    have := ((check_ok_iff C w c ev a).mp hc).1
-    rw [reject w.now ev key] at this
-    cases this
+    (∀ now ev, ev.body.pubkey = k →
+      authOk C c now ev = false ∨ ∃ b, signed b ∧ Collides C b ev.body) ∧
+    ∀ t0 conn ins outs, Reach C c t0 conn ins outs → conn.phase.key? = some k →
+      ∃ w ev, (w, Input.auth ev) ∈ ins ∧ ev.body.pubkey = k ∧
+        ∃ b, signed b ∧ Collides C b ev.body := by
+  have reject : ∀ now ev, ev.body.pubkey = k →
+      authOk C c now ev = false ∨ ∃ b, signed b ∧ Collides C b ev.body := by
+    intro now ev key
+    cases h : authOk C c now ev with
+    | false => exact .inl rfl
+    | true =>
+      rcases accepted_auth_came_from_holders_connection C k signed ran holder c (by simp [hv]) now
+        ev key h with ⟨p, dialed, ch, hran, hserved, hch⟩ | h
+      · rw [stolen p dialed ch hran hch] at hserved
+        cases hserved
+      · exact .inr h
+  refine ⟨reject, fun t0 conn ins outs hreach hkey => ?_⟩
+  have inv := reach_inv C c t0 conn ins outs hreach
+  have : ∃ a, Accepted C c ins k a := by
+    cases hp : conn.phase <;> simp only [hp, Phase.key?, Option.some.injEq, reduceCtorEq] at hkey
+    all_goals
+      subst hkey
+      simp only [hp, Session.Inv] at inv
+      exact ⟨_, inv.1⟩
+  obtain ⟨a, w, ev, hm, hc, key⟩ := this
+  refine ⟨w, ev, hm, key, (reject w.now ev key).resolve_left ?_⟩
+  simp [((check_ok_iff C w c ev a).mp hc).1]
 
 /-! ## The client that does not compare -/
 
@@ -238,28 +242,125 @@ theorem v1_legacy_client_remains_vulnerable (C : Crypto Key Id Sig) (sign : Key 
     rw [(originIn_iff C _ _).mpr ⟨o', ho, this ▸ hh⟩] at foreign
     cases foreign
 
-/-! ## Non-vacuity and the published vectors -/
+/-! ## Non-vacuity under a hash that collides
 
-/-- `CompliantHolder` can be met by a holder whose AUTH an honest relay does accept, with no
-collision to hide behind. -/
-theorem compliant_holder_can_connect :
-    ∃ (C : Crypto Nat (Body Nat) Unit) (ran : Profile → String → Challenge → Prop) (c : Ctx)
-      (ev : Event Nat (Body Nat) Unit), c.profile = .v1 ∧ CompliantHolder C 7 ran ∧
-      ev.body.pubkey = 7 ∧ authOk C c 0 ev = true ∧ ¬ Collision C := by
-  let c := toyCtx .v1
-  let ch : Challenge := ⟨c.challenge, c.relayUrl⟩
-  let b : Body Nat := clientBody 7 0 ch c.host c.port
-  let C : Crypto Nat (Body Nat) Unit := ⟨id, fun _ i _ => decide (i = b), toy.originOf⟩
-  refine ⟨C, fun p d x => p = .v1 ∧ d = c.relayUrl ∧ x = ch, c, ⟨b, b, ()⟩, rfl, ?_, rfl, ?_, ?_⟩
-  · intro i s h
-    have : i = b := by simpa [C] using h
-    subst this
-    exact ⟨b, rfl, fun _ => ⟨.v1, c.relayUrl, ch, ⟨rfl, rfl, rfl⟩,
-      clientAnswer_follows_wir5 C (fun _ _ => ()) .v1 c.relayUrl 7 0 ch c.host c.port ⟨b, b, ()⟩ rfl⟩⟩
-  · simp [authOk, shapeOk, signatureOk, withinSkew, named, namesServed, originIn, C, c, b, ch, toyCtx,
-      toy, clientBody, Ctx.challengeTag, Ctx.destinationTag]
-  · rintro ⟨x, y, hne, h⟩
-    exact hne h
+`checksum` has 256 ids for infinitely many bodies, so "some collision exists" is true of it, as it is
+of SHA-256. The theorems above must still conclude something for it, and do: every event whose body
+does not collide with the one named is refused. Events that do collide with it are accepted, so the
+collision they name cannot be left out either. -/
+
+/-- The bytes of a string, added up. -/
+def byteSum (s : String) : Nat := (s.toList.map Char.toNat).sum
+
+/-- An additive checksum of all five signed fields, modulo 256. -/
+def checksumHash (b : Body Nat) : Fin 256 :=
+  Fin.ofNat 256 (b.pubkey + b.createdAt + b.kind + ((b.tags.flatten).map byteSum).sum +
+    byteSum b.content)
+
+/-- What the holder of key 7 signed: one AUTH, for challenge `d` on the relay's own URL. -/
+def checksumSigned : Body Nat := clientBody 7 0 ⟨"d", (toyCtx .v1).relayUrl⟩ "h" 22
+
+/-- Only the signature on `checksumSigned` verifies. -/
+def checksum : Crypto Nat (Fin 256) Unit where
+  hash := checksumHash
+  verify k i _ := decide (k = 7 ∧ i = checksumHash checksumSigned)
+  originOf := toy.originOf
+
+/-- The one run of the holder's client. -/
+def checksumRan (p : Profile) (dialed : String) (ch : Challenge) : Prop :=
+  p = .v1 ∧ dialed = (toyCtx .v1).relayUrl ∧ ch = ⟨"d", (toyCtx .v1).relayUrl⟩
+
+/-- The connection the holder's client opened. -/
+def checksumCtx : Ctx := { toyCtx .v1 with challenge := "d" }
+
+/-- `checksumSigned` with other fields: the holder's signature on a body the holder did not sign. -/
+def forged (createdAt : Nat) (challenge : String) : Event Nat (Fin 256) Unit :=
+  let b := clientBody 7 createdAt ⟨challenge, (toyCtx .v1).relayUrl⟩ "h" 22
+  ⟨b, checksumHash b, ()⟩
+
+theorem checksum_holder_compliant :
+    CompliantHolder checksum 7 (· = checksumSigned) checksumRan where
+  unforgeable i s h := by
+    have : i = checksumHash checksumSigned := by simpa [checksum] using h
+    exact ⟨_, rfl, this.symm⟩
+  wir5 b hb _ := by
+    subst hb
+    exact ⟨.v1, _, _, ⟨rfl, rfl, rfl⟩, clientAnswer_follows_wir5 checksum (fun _ _ => ()) .v1
+      (toyCtx .v1).relayUrl 7 0 ⟨"d", (toyCtx .v1).relayUrl⟩ "h" 22 ⟨checksumSigned, _, ()⟩ rfl⟩
+
+/-- The hash is not injective, so an "or some collision exists" clause would always hold. -/
+theorem checksum_has_collisions : ∃ a b : Body Nat, Collides checksum a b :=
+  ⟨(forged 0 "d").body, (forged 256 "d").body, by decide, by decide⟩
+
+/-- `altered_event_rejected_or_collision` under `checksum`: an accepted event exists; every altered
+event under its id is refused unless that very body has the same checksum; one that does not is
+refused, and one that does is accepted. -/
+theorem altered_event_rejected_under_checksum :
+    authOk checksum checksumCtx 0 (forged 0 "d") = true ∧
+    (∀ c now (ev : Event Nat (Fin 256) Unit), ev.id = (forged 0 "d").id →
+      ev.body ≠ (forged 0 "d").body → checksumHash ev.body ≠ checksumHash (forged 0 "d").body →
+      authOk checksum c now ev = false) ∧
+    checksumHash (forged 1 "d").body ≠ checksumHash (forged 0 "d").body ∧
+    (forged 256 "d").body ≠ (forged 0 "d").body ∧
+    authOk checksum checksumCtx 0 (forged 256 "d") = true := by
+  have ok : authOk checksum checksumCtx 0 (forged 0 "d") = true := by decide
+  refine ⟨ok, fun c now ev id ne sep => ?_, by decide, by decide, by decide⟩
+  exact (altered_event_rejected_or_collision checksum checksumCtx c 0 now _ ev ok id ne).resolve_right
+    fun col => sep col.2
+
+/-- `accepted_auth_was_signed_by_holder` and `accepted_auth_came_from_holders_connection` under
+`checksum`: an accepted event whose body does not collide with the signed one is the signed one, and
+answers the holder's own connection. Such an event exists. -/
+theorem accepted_auth_is_holders_under_checksum :
+    (∀ c now (ev : Event Nat (Fin 256) Unit), c.profile = .v1 → authOk checksum c now ev = true →
+      ¬ Collides checksum checksumSigned ev.body →
+      ev.body = checksumSigned ∧ c.challenge = "d" ∧
+        originIn checksum c.served (toyCtx .v1).relayUrl = true) ∧
+    authOk checksum checksumCtx 0 (forged 0 "d") = true ∧
+    ¬ Collides checksum checksumSigned (forged 0 "d").body := by
+  refine ⟨fun c now ev hv h sep => ?_, by decide, fun col => col.1 rfl⟩
+  have key : ev.body.pubkey = 7 := by
+    have := (accepted_auth_binds checksum c now ev h).2.2.2.2.2.2.2
+    simp only [checksum, decide_eq_true_eq] at this
+    exact this.1
+  constructor
+  · refine ((accepted_auth_was_signed_by_holder checksum (fun k b => k = 7 ∧ b = checksumSigned)
+      ?_ c now ev h).resolve_right ?_).1.2
+    · intro k i s hs
+      simp only [checksum, decide_eq_true_eq] at hs
+      exact ⟨_, ⟨hs.1, rfl⟩, hs.2.symm⟩
+    · rintro ⟨b, ⟨_, rfl⟩, col⟩
+      exact sep col
+  · obtain ⟨p, dialed, ch, ⟨_, rfl, rfl⟩, served, same⟩ :=
+      (accepted_auth_came_from_holders_connection checksum 7 _ _ checksum_holder_compliant c
+        (by simp [hv]) now ev key h).resolve_right (by rintro ⟨b, rfl, col⟩; exact sep col)
+    exact ⟨same.symm, served⟩
+
+/-- `v1_no_cross_relay_theft` under `checksum`, on a connection with challenge `c` that the holder
+never saw. No event authenticates as the holder unless its body has the checksum of the signed one,
+and no connection that received none of those runs under the holder's key. Moving the challenge alone
+gives such a refused event; also moving `created_at` by one to repair the checksum gives a theft, which
+is the collision the theorem names. -/
+theorem no_cross_relay_theft_under_checksum :
+    (∀ now (ev : Event Nat (Fin 256) Unit), ev.body.pubkey = 7 →
+      ¬ Collides checksum checksumSigned ev.body → authOk checksum (toyCtx .v1) now ev = false) ∧
+    (∀ t0 conn ins outs, Reach checksum (toyCtx .v1) t0 conn ins outs →
+      (∀ w ev, (w, Input.auth ev) ∈ ins → ¬ Collides checksum checksumSigned ev.body) →
+      conn.phase.key? ≠ some 7) ∧
+    ¬ Collides checksum checksumSigned (forged 0 "c").body ∧
+    Collides checksum checksumSigned (forged 1 "c").body ∧
+    authOk checksum (toyCtx .v1) 0 (forged 1 "c") = true := by
+  obtain ⟨events, conns⟩ := v1_no_cross_relay_theft checksum 7 _ _ checksum_holder_compliant
+    (toyCtx .v1) rfl (by rintro _ _ _ ⟨_, _, rfl⟩ h; exact absurd h (by decide))
+  refine ⟨fun now ev key sep => (events now ev key).resolve_right ?_,
+    fun t0 conn ins outs reach sep key => ?_, fun col => absurd col.2 (by decide),
+    ⟨by decide, by decide⟩, by decide⟩
+  · rintro ⟨b, rfl, col⟩
+    exact sep col
+  · obtain ⟨w, ev, mem, _, b, rfl, col⟩ := conns t0 conn ins outs reach key
+    exact sep w ev mem col
+
+/-! ## The published vectors -/
 
 /-- The origins of the URLs in `fixtures/refusals/relayed-challenge.json` and
 `fixtures/wire/v2/alternate-auth.json`, transcribed by hand. -/

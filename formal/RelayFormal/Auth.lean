@@ -2,8 +2,9 @@
 # The AUTH frame: WIR-4, WIR-5, WIR-6 checks 1 and 2, WIR-9
 
 SHA-256, BIP-340 and URL parsing are parameters, not axioms. Results that depend on collision
-resistance are stated as "rejected, or here is a collision", and results that depend on
-unforgeability take the set of bodies the key holder really signed as an explicit hypothesis.
+resistance are stated as "rejected, or these two bodies collide" and name the two bodies. "Some
+collision exists" would prove nothing: a hash of fixed length always has one. Results that depend
+on unforgeability take the set of bodies the key holder really signed as an explicit hypothesis.
 -/
 
 namespace RelayFormal.Auth
@@ -44,9 +45,9 @@ structure Crypto (Key Id Sig : Type) where
   verify : Key → Id → Sig → Bool
   originOf : String → Option Origin
 
-/-- Two different bodies with one id. -/
-def Collision {Key Id Sig : Type} (C : Crypto Key Id Sig) : Prop :=
-  ∃ a b : Body Key, a ≠ b ∧ C.hash a = C.hash b
+/-- These two bodies are different and have one id. -/
+def Collides {Key Id Sig : Type} (C : Crypto Key Id Sig) (a b : Body Key) : Prop :=
+  a ≠ b ∧ C.hash a = C.hash b
 
 /-- What the relay fixed for one connection before AUTH arrives. -/
 structure Ctx where
@@ -90,7 +91,7 @@ def namesServed {Key Id Sig : Type} (C : Crypto Key Id Sig) (c : Ctx) : Tag → 
 
 /-- `WIR-6` check 1. `/v2/` demands exactly one `relay` tag, equal to the connection's own URL.
 `/v1/` accepts any origin the relay serves and states no count, so the model takes the weakest
-relay that satisfies the text: some `relay` tag names a served origin. -/
+reading of that tag: some `relay` tag names a served origin. -/
 def shapeOk {Key Id Sig : Type} (C : Crypto Key Id Sig) (c : Ctx) (now : Nat) (b : Body Key) :
     Bool :=
   decide (b.kind = 22242) &&
@@ -212,35 +213,36 @@ theorem no_cross_session_replay (C : Crypto Key Id Sig) (session : Nat → Ctx)
   exact fresh i j (by simpa [Ctx.challengeTag] using h2)
 
 /-- **Tamper evidence.** Reusing the id of an accepted AUTH with any changed field (tags,
-timestamp, key, kind, content) is rejected, or exhibits a hash collision. -/
+timestamp, key, kind, content) is rejected, or the changed body collides with the accepted one. -/
 theorem altered_event_rejected_or_collision (C : Crypto Key Id Sig) (c c' : Ctx) (now now' : Nat)
     (ev ev' : Event Key Id Sig) (accepted : authOk C c now ev = true)
     (same_id : ev'.id = ev.id) (altered : ev'.body ≠ ev.body) :
-    authOk C c' now' ev' = false ∨ Collision C := by
+    authOk C c' now' ev' = false ∨ Collides C ev'.body ev.body := by
   cases h : authOk C c' now' ev' with
   | false => exact .inl rfl
   | true =>
     have h1 := (accepted_auth_binds C c now ev accepted).2.2.2.2.2.2.1
     have h2 := (accepted_auth_binds C c' now' ev' h).2.2.2.2.2.2.1
-    exact .inr ⟨ev'.body, ev.body, altered, by rw [← h2, ← h1, same_id]⟩
+    exact .inr ⟨altered, by rw [← h2, ← h1, same_id]⟩
 
-/-- **Key binding.** If signatures verify only for ids of bodies in `signed`, an accepted AUTH was
-signed by the holder for this challenge and this destination, or exhibits a collision. -/
+/-- **Key binding.** If signatures verify only for ids of bodies in `signed`, the holder signed the
+accepted body itself, for this relay, challenge and destination, or signed one that collides with
+it. -/
 theorem accepted_auth_was_signed_by_holder (C : Crypto Key Id Sig) (signed : Key → Body Key → Prop)
     (unforgeable : ∀ k i s, C.verify k i s = true → ∃ b, signed k b ∧ C.hash b = i)
     (c : Ctx) (now : Nat) (ev : Event Key Id Sig) (h : authOk C c now ev = true) :
-    (∃ b, signed ev.body.pubkey b ∧ c.challengeTag ∈ b.tags ∧ c.destinationTag ∈ b.tags ∧
-      RelayNamed C c b.tags) ∨ Collision C := by
+    (signed ev.body.pubkey ev.body ∧ c.challengeTag ∈ ev.body.tags ∧
+      c.destinationTag ∈ ev.body.tags ∧ RelayNamed C c ev.body.tags) ∨
+    ∃ b, signed ev.body.pubkey b ∧ Collides C b ev.body := by
   obtain ⟨_, hr, hc, hd, _, _, _, hv⟩ := accepted_auth_binds C c now ev h
   obtain ⟨b, hs, hb⟩ := unforgeable _ _ _ hv
   by_cases he : b = ev.body
-  · subst he
-    refine .inl ⟨_, hs, ?_, ?_, hr⟩
+  · refine .inl ⟨he ▸ hs, ?_, ?_, hr⟩
     · have : c.challengeTag ∈ named "challenge" ev.body.tags := by simp [hc]
       exact (List.mem_filter.mp this).1
     · have : c.destinationTag ∈ named "destination" ev.body.tags := by simp [hd]
       exact (List.mem_filter.mp this).1
-  · exact .inr ⟨b, ev.body, he, hb⟩
+  · exact .inr ⟨b, hs, he, hb⟩
 
 /-! ## The honest client -/
 

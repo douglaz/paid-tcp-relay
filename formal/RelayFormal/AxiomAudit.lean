@@ -61,6 +61,7 @@ end RelayFormal.AxiomAudit
 #print axioms RelayFormal.Destination.embedding_prefix_refused_outright
 #print axioms RelayFormal.Destination.admitted_address_sound
 #print axioms RelayFormal.Destination.stale_inventory_fails_closed
+#print axioms RelayFormal.Destination.options_only_refuse
 #print axioms RelayFormal.Destination.environment_exclusion_covers_every_port
 #print axioms RelayFormal.Destination.uncovered_port_refused
 #print axioms RelayFormal.Destination.dns_any_forbidden_answer_refused
@@ -134,11 +135,15 @@ end RelayFormal.AxiomAudit
 #print axioms RelayFormal.Session.closed_is_terminal
 #print axioms RelayFormal.Session.refusal_closes_with_code
 #print axioms RelayFormal.Session.early_client_data_closes_1002
+#print axioms RelayFormal.Session.dialed_address_meets_dst4
+#print axioms RelayFormal.Session.v2_dial_respects_options
+#print axioms RelayFormal.Session.v1_step_ignores_options
 #print axioms RelayFormal.Session.v2_no_effect_without_live_pass
 #print axioms RelayFormal.Session.v2_expiry_terminates
 #print axioms RelayFormal.Session.revocation_terminates
 #print axioms RelayFormal.Session.v2_deadlines_enforced
 #print axioms RelayFormal.Session.open_is_reachable
+#print axioms RelayFormal.Session.options_refuse_under_v2_only
 #print axioms RelayFormal.Session.v1_forwards_after_expiry
 #print axioms RelayFormal.Session.v1_unauthenticated_occupancy_unbounded
 #print axioms RelayFormal.Session.pass_does_not_bound_bytes
@@ -150,7 +155,11 @@ end RelayFormal.AxiomAudit
 #print axioms RelayFormal.OriginBinding.accepted_auth_came_from_holders_connection
 #print axioms RelayFormal.OriginBinding.v1_no_cross_relay_theft
 #print axioms RelayFormal.OriginBinding.v1_legacy_client_remains_vulnerable
-#print axioms RelayFormal.OriginBinding.compliant_holder_can_connect
+#print axioms RelayFormal.OriginBinding.checksum_holder_compliant
+#print axioms RelayFormal.OriginBinding.checksum_has_collisions
+#print axioms RelayFormal.OriginBinding.altered_event_rejected_under_checksum
+#print axioms RelayFormal.OriginBinding.accepted_auth_is_holders_under_checksum
+#print axioms RelayFormal.OriginBinding.no_cross_relay_theft_under_checksum
 #print axioms RelayFormal.OriginBinding.relayed_challenge_fixture
 #print axioms RelayFormal.Credit.inv_step
 #print axioms RelayFormal.Credit.run_inv
