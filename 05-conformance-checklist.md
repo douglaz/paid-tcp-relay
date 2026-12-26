@@ -110,7 +110,7 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       keys. (`PAS-1`, `PAS-2`)
 - [ ] **CNF-8** Recording a destination against a pass requires that pass's key's signature:
       verified by submitting a destination without one and with another key's, both refused.
-      (`PAS-4`)
+      (`PAS-4`, `WIR-16`)
 - [ ] **CNF-9** A revoked pass stops working immediately, including on a connection already
       open: verified by revoking — a message signed by the pass's key — while a session is live
       and confirming the socket closes, under `/v1/` with 1008, and a reconnect is refused. Under `/v2/`, also retire
@@ -203,3 +203,25 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       offers it. (`OPR-9`, `OVR-1`, `OVR-3`, `OVR-4`)
 
 - [ ] **CNF-21** Where OPR-10 discovery is offered, fetch and verify its public WIR-14 event anonymously, including from the independently hosted mirror; demonstrate a domain move or concurrent aliases preserving pass, destination, expiry, retirement and pacing state. Verify that each replacement withdrawal and expiration renewal advances `created_at` without future-dating, that no successor expires before a superseded announcement, and that a withdrawal is publicly retrievable. Exercise the consumer's expiration refusal without claiming a permanent remote tombstone. (`WIR-14`, `OPR-10`)
+
+## The control exchange
+
+- [ ] **CNF-22** At `https://<authority>/pass` of each public base, a browser page on another origin reads the
+      offer and posts each operation with no preflight. Every answer, refusals included, carries the
+      headers `WIR-15` names. With the relay's clock at their `created_at`, the four events in
+      `fixtures/control/` pass `WIR-16`; each event in `fixtures/refusals/control/` is answered 403 and
+      `refused` with no `reason`, and changes nothing. So are a body over `relay.control_max_bytes`, a
+      fourth tag, an eighth member and a tag with one element too many. Every answer the relay gives
+      matches a row of `WIR-18` and the shapes in `fixtures/control/answers.json`. The offer's
+      `limits`, where published, matches what the relay enforces and stands outside `terms`. Send each
+      `fixtures/control/` event as an AUTH, and `fixtures/wire/auth.json` to `/pass`: both are refused.
+      A client given a `pending` answer with other terms, another amount or another payment hash does
+      not offer it for payment. (`WIR-15`, `WIR-16`, `WIR-17`, `WIR-18`, `WIR-19`, `WIR-20`)
+- [ ] **CNF-23** One key's purchase, driven through each row of `PAS-11`: a repeated `buy` returns the same invoice
+      while it is unpaid, across a restart and under concurrent requests; one settlement credits one
+      key; `expires` is the settlement time plus the quoted length, also when the price changed or
+      sales closed before payment; an expired and a revoked key get no invoice and never become active
+      again; a lapsed invoice leaves the key able to buy. Every control event is sent twice, and the
+      second changes nothing. Recording an already recorded host on a full pass succeeds and a further
+      host is refused. After the operator removes a host, the `record` event that added it is refused
+      until the operator allows the host again. (`PAS-4`, `PAS-5`, `PAS-11`, `WIR-20`)

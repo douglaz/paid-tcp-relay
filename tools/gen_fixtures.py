@@ -8,7 +8,7 @@ secp256k1 -- slow and only for fixtures, never for a relay.
 Deterministic: the key is SHA-256 of a fixed string, the aux randomness is zero, so a re-run
 reproduces the committed bytes exactly. Run: python3 tools/gen_fixtures.py
 """
-import hashlib, json, os
+import functools, hashlib, json, os
 
 P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
 N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
@@ -41,6 +41,7 @@ def tagged(tag, *parts):
     return hashlib.sha256(t + t + b"".join(parts)).digest()
 
 
+@functools.cache
 def sign(d, msg):
     Pt = mul(d, G)
     if Pt[1] % 2: d = N - d
@@ -96,6 +97,53 @@ def event(d, created_at, kind, tags, content=""):
             "kind": kind, "tags": tags, "content": content, "sig": sig}
 
 
+OPERATOR = 'Exämple "Relay"'  # a quote and a non-ASCII letter: both spellings the terms text must get right
+TERMS = {"length_secs": 2592000, "max_destinations": 4, "operator": OPERATOR, "price_sat": 250000}
+LIMITS = {"ports": [[22, 22], [443, 443]], "families": ["ipv4"], "sessions_per_pass": 8,
+          "bytes_per_second": 524288,
+          "dial_pace": {"min_spacing_secs": 1, "window_secs": 900, "window_cap": 200}}
+# The 250000 sat example of BOLT 11, "a cup of coffee", with its payment hash. It lapsed in 2017.
+INVOICE = ("lnbc2500u1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwzqfqqqsyqcyq5"
+           "rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpu9qrsgquk0rl77nj30yxdy8j9vdx85fkpmdla2087ne0xh8"
+           "nhedh8w27kyke0lp53ut353s06fv3qfegext0eh0ymjpf39tuven09sam30g4vgpfna3rh")
+PAYMENT_HASH = "0001020304050607080900010203040506070809000102030405060708090102"
+
+
+def terms_text(terms):
+    """The offer's terms as a `buy` signs them (WIR-17). RFC 8785 for members of these kinds."""
+    return json.dumps(terms, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def control(*operation, relay=PRIMARY, challenge="pass-control-v1", created_at=CREATED_AT):
+    return event(HOLDER, created_at, 22242,
+                 [["relay", relay], ["challenge", challenge], ["pass", *operation]])
+
+
+def answers():
+    """Every answer of WIR-18, in its order: what was asked, the HTTP code and the body."""
+    ask = ["GET", "status"]
+    held = ["status", "buy"]
+    period = {"expires": CREATED_AT + TERMS["length_secs"], "remaining": 3}
+    rows = [(["GET"], 200, {"status": "none", "terms": TERMS, "limits": LIMITS}),
+            (ask, 200, {"status": "none", "terms": TERMS})]
+    rows += [(ask + ["buy"], 200, {"status": "unavailable", "reason": r}) for r in ("sales-off", "sales-paused")]
+    rows += [(["buy"], 200, {"status": "unavailable", "reason": r}) for r in ("purchase-limit", "invoice-unconfirmed")]
+    rows += [(held, 200, {"status": "unavailable", "reason": r})
+             for r in ("payment-check-in-progress", "payment-unavailable")]
+    rows += [(held, 402, {"status": "pending", "id": PAYMENT_HASH, "invoice": INVOICE, "terms": TERMS}),
+             (held, 200, {"status": "active", **period}),
+             (held, 200, {"status": "expired", **period}),
+             (["buy"], 200, {"status": "expired", "expires": 0, "remaining": 4}),  # lapsed unpaid (PAS-11)
+             (held, 200, {"status": "revoked", **period}),
+             (["revoke"], 200, {"status": "revoked"}),
+             (["record"], 200, {"status": "recorded"})]
+    rows += [(["record"], 403, {"status": "refused", "reason": r})
+             for r in ("address", "ipv6-unavailable", "lookup-failed", "dnssec-failed",
+                       "resolver-unavailable", "resolver-timeout")]
+    rows += [(["status", "buy", "record", "revoke"], 403, {"status": "refused"})]
+    return [{"to": to, "code": code, "body": body} for to, code, body in rows]
+
+
 def auth(relay, challenge=CHALLENGE):
     return event(HOLDER, CREATED_AT, 22242, [["relay", relay], ["challenge", challenge],
                                              ["destination", "203.0.113.10", "22"]])
@@ -111,7 +159,20 @@ def announcement(offset, relays):
 def fixtures():
     """Every committed fixture: repository path -> exact file text."""
     primary = auth(PRIMARY)
+    buy = control("buy", terms_text(TERMS))
     frames = {
+        "control/status.json": control("status"),
+        "control/buy.json": buy,
+        "control/record.json": control("record", "203.0.113.10"),
+        "control/revoke.json": control("revoke"),
+        "control/answers.json": answers(),
+        # Each is one step from an event above that is accepted; WIR-16 or WIR-17 refuses it.
+        "refusals/control/altered.json": {**control("record", "203.0.113.10"),
+                                          "tags": control("record", "203.0.113.11")["tags"]},
+        "refusals/control/wrong-relay.json": control("status", relay=ALTERNATE),
+        "refusals/control/wrong-challenge.json": control("status", challenge=CHALLENGE),
+        "refusals/control/wrong-terms.json": control("buy", terms_text({**TERMS, "price_sat": 249999})),
+        "refusals/control/stale.json": control("status", created_at=CREATED_AT - 601),
         "wire/challenge.json": {"challenge": CHALLENGE, "relay": PRIMARY},
         "wire/auth.json": primary,
         "wire/ok.json": {"ok": True},

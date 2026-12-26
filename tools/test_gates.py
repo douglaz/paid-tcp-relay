@@ -169,12 +169,12 @@ class Gates(unittest.TestCase):
 
     def test_identifier_gate_rejects_losing_the_highest_requirement(self):
         self.assertPasses("check_ids")
-        self.edit("05-conformance-checklist.md", lambda t: t.partition("- [ ] **CNF-21**")[0])
-        self.assertRejects("check_ids", "NUMBER GAPS: {'CNF': [21]}")
+        self.edit("05-conformance-checklist.md", lambda t: t.partition("- [ ] **CNF-23**")[0])
+        self.assertRejects("check_ids", "NUMBER GAPS: {'CNF': [23]}")
 
     def test_identifier_gate_makes_a_new_requirement_raise_the_high_water_mark(self):
-        self.edit("05-conformance-checklist.md", lambda t: t + "\n- [ ] **CNF-22** New. (`OVR-1`)\n")
-        self.assertRejects("check_ids", "ABOVE HIGH_WATER: {'CNF': 22}")
+        self.edit("05-conformance-checklist.md", lambda t: t + "\n- [ ] **CNF-24** New. (`OVR-1`)\n")
+        self.assertRejects("check_ids", "ABOVE HIGH_WATER: {'CNF': 24}")
 
     def test_identifier_gate_rejects_a_withdrawn_id_still_defined(self):
         self.replace("README.md", "| Identifier | Was | Why it went |\n|---|---|---|\n",
@@ -320,14 +320,52 @@ class Rules(unittest.TestCase):
         signed = {name: fixture(name) for name in (
             "wire/auth.json", "wire/v2/primary-auth.json", "wire/v2/alternate-auth.json",
             "discovery/listed.json", "discovery/renewed.json", "discovery/withdrawn.json",
-            "refusals/altered-auth.json")}
+            "control/status.json", "control/buy.json", "control/record.json", "control/revoke.json",
+            "refusals/control/wrong-relay.json", "refusals/control/wrong-challenge.json",
+            "refusals/control/wrong-terms.json", "refusals/control/stale.json",
+            "refusals/control/altered.json", "refusals/altered-auth.json")}
         names = [path.removeprefix("fixtures/") for path in gen_fixtures.fixtures()]
         self.assertEqual({name for name in names if "sig" in fixture(name)}, signed.keys())
         for name, event in signed.items():
             with self.subTest(name):
                 self.assertTrue(bip340_verifies(event["pubkey"], bytes.fromhex(event["id"]), event["sig"]))
                 self.assertFalse(bip340_verifies(event["pubkey"], bytes(32), event["sig"]))
-                self.assertEqual(event_id(event) == event["id"], name != "refusals/altered-auth.json")
+                self.assertEqual(event_id(event) == event["id"], "altered" not in name)
+
+    def test_control_vectors_follow_the_wire_rules(self):
+        skew = 600  # relay.auth_skew, in seconds
+        self.assertRegex(read(os.path.join(ROOT, "bundle/timing.toml")), r'(?m)^auth_skew = "10m"')
+        answers = fixture("control/answers.json")
+        terms = answers[0]["body"]["terms"]
+        # WIR-17's terms text, spelled out by hand so that no serializer is trusted to be right.
+        text = ('{"length_secs":2592000,"max_destinations":4,'
+                '"operator":"Exämple \\"Relay\\"","price_sat":250000}')
+        self.assertEqual(json.loads(text), terms)
+        base, challenge = fixture("wire/challenge.json")["relay"], fixture("wire/challenge.json")["challenge"]
+        self.assertNotEqual(len(challenge), len("pass-control-v1"))
+
+        def faults(event):
+            relay, chal, (_, op, *rest) = event["tags"]
+            return [name for name, bad in (
+                ("altered", event_id(event) != event["id"]), ("wrong-relay", relay != ["relay", base]),
+                ("wrong-challenge", chal != ["challenge", "pass-control-v1"]),
+                ("wrong-terms", op == "buy" and rest != [text]),
+                ("stale", abs(event["created_at"] - gen_fixtures.CREATED_AT) > skew)) if bad]
+        for op in ("status", "buy", "record", "revoke"):
+            event = fixture(f"control/{op}.json")
+            self.assertEqual((event["tags"][2][1], faults(event)), (op, []))
+        for name in ("altered", "wrong-relay", "wrong-challenge", "wrong-terms", "stale"):
+            self.assertEqual(faults(fixture(f"refusals/control/{name}.json")), [name])
+
+    def test_answer_examples_and_the_rule_name_the_same_statuses_and_reasons(self):
+        rule = load()["WIR-18"][1]
+        rows = re.findall(r"^\| ([^|]+) \| (\d+) \| `(\w+)` \|", rule, re.M)
+        listed = {(to, code, status) for tos, code, status in rows
+                  for to in re.findall(r"`(\w+)`", tos.replace("any `POST`", "`status` `buy` `record` `revoke`"))}
+        bodies = fixture("control/answers.json")
+        self.assertEqual({(to, str(a["code"]), a["body"]["status"]) for a in bodies for to in a["to"]}, listed)
+        self.assertEqual({a["body"]["reason"] for a in bodies if "reason" in a["body"]},
+                         set(re.findall(r"^- `([a-z0-9-]+)`:", rule, re.M)))
 
     def test_altered_auth_is_caught_only_by_recomputing_the_id(self):
         self.assertRule("WIR-6", "event id the relay recomputes from the received event's own fields",

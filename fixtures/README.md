@@ -24,7 +24,17 @@ arrives on a connection opened under one of the `dialed` bases. Signing it as re
 `wire/auth.json`, which passes checks 1 and 2 of WIR-6 at the named relay, so the client must send no
 AUTH (WIR-5). Its destination is a documentation address, which a later check refuses (DST-4).
 
+`control/` holds the control exchange (WIR-15 to WIR-20): one signed event for each operation at the
+base in `wire/challenge.json`, and `answers.json`, every answer with what it answers, its HTTP code and
+its body. The `buy` event's third `pass` element is the terms text of the offer there. The invoice is
+the published BOLT 11 example for that price and hash; it is mainnet-shaped and lapsed in 2017.
+`refusals/control/` holds events that a relay at that base, offering those terms and with its clock at
+the accepted events' `created_at`, answers with 403 and `{"status": "refused"}`: `altered.json` had its
+host replaced after signing, `wrong-terms.json` names another price, and `stale.json` is one second
+older than `relay.auth_skew` allows. The signatures of all but `altered.json` are sound. The `record`
+event passes WIR-16, but its documentation address is then refused as `address`.
+
 `python3 tools/gen_fixtures.py` reproduces these files, and the fixture gate fails when a
 committed one is missing or differs. Conformance demonstrations under
-CNF-3, CNF-5 and CNF-21 supply the refusal, timing, transport and deployment observations;
+CNF-3, CNF-5, CNF-21, CNF-22 and CNF-23 supply the refusal, timing, transport and deployment observations;
 these static vectors alone do not demonstrate those behaviors.

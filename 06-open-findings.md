@@ -21,11 +21,9 @@ the Buyer buys a pass and the operator records the endpoint against it. Both req
 recording message of `F2`. lnrent's `PRV-37` states what lnrent supplies — the Buyer's key, the
 unit, and when the grant ends — and waits on this.
 
-**F2. OPEN — the purchase, recording and revocation messages.** (`PAS-1`, `PAS-4`, `PAS-5`,
-`WIR-11`.) v1 carries the handshake only. The `402` exchange, the signed recording message and
-the signed revocation message have a described shape and no wire: no paths, no bodies, no
-error answers, no fixtures. Until they land, every pass is hand-recorded (`PAS-6`) and the purchase, recording and revocation items of `05-conformance-checklist.md` cannot be
-demonstrated end to end.
+**F2. CLOSED — the purchase, recording and revocation messages.** (`PAS-1`, `PAS-4`, `PAS-5`,
+`WIR-11`.) These had a described shape and no wire. `WIR-15` to `WIR-20` are the wire, `PAS-11` settles
+what a key can buy, `fixtures/control/` holds the vectors, and `ADR-0006` records what was rejected.
 
 **F3. OPEN — multiplexing.** (`WIR-11`.) One WebSocket carries one TCP stream. A consumer that
 opens several sessions to one destination opens several sockets, each paying the handshake and

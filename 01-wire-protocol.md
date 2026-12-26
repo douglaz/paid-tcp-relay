@@ -1,6 +1,6 @@
 # 01 — The wire protocol
 
-Three messages, then bytes. Moved from tau-web's `docs/design/relay-protocol-v1.md` on
+Three messages, then bytes; and beside them the HTTPS exchange that buys a pass. The handshake was moved from tau-web's `docs/design/relay-protocol-v1.md` on
 2026-09-24, where it was the normative companion to `CHN-15`, `CHN-16`, `CHN-16a` and its conformance item 87.
 The frames under `fixtures/wire/` are the byte-level contract.
 
@@ -8,8 +8,8 @@ The frames under `fixtures/wire/` are the byte-level contract.
 
 The original `/v1/` profile is preserved. The `/v2/` profile uses the unchanged rules below
 except where a requirement explicitly selects `/v2/` behavior. WIR-12 applies only to `/v2/`, and
-WIR-13 binds only a `/v2/` relay; WIR-14 defines optional public discovery independently of the wire
-revision.
+WIR-13 binds only a `/v2/` relay; WIR-14 defines optional public discovery, and WIR-15 to WIR-20 the
+control exchange, independently of the wire revision.
 A client chooses its revision explicitly; there is no automatic revision downgrade.
 
 ## The destination
@@ -125,7 +125,8 @@ re-derives it.
 **WIR-11** v1 does not carry: multiplexing several TCP streams over one socket (`F3`); a DNS
 destination resolving to more than one address — v1 dials the first admitted answer and
 refuses if any answer is forbidden (`DST-5`); the purchase, recording and revocation messages
-of `PAS-1`, `PAS-4` and `PAS-5` (`F2`); and any destination kind but public unicast (`F1`).
+of `PAS-1`, `PAS-4` and `PAS-5`, which travel over HTTPS (`WIR-15`) and never on a connection; and any
+destination kind but public unicast (`F1`).
 
 The same exclusions apply to `/v2/`: it does not add purchase, destination-recording or signed
 revocation messages, multiplexing, additional address kinds or multiple-address dialing.
@@ -178,6 +179,137 @@ adds no payload-idle deadline or periodic ping requirement.
 A `/v1/` relay MAY enforce the same two deadlines, with the same figures and the same answers, so that
 a silent connection does not hold its resources without end. A `/v1/` client MUST expect either
 answer.
+
+## The control exchange
+
+How a holder buys a pass, records a destination and revokes, over ordinary HTTPS. It belongs to neither
+wire prefix and adds no frame to either; its version is its `challenge` text (`WIR-20`). What the
+operations do to a pass is `PAS-1`, `PAS-4`, `PAS-5` and `PAS-11`'s to state.
+
+**WIR-15** **The endpoint.** A relay that sells passes MUST serve `GET /pass` and `POST /pass` at the
+origin of its public base URL: for base `wss://<authority>/` the URL is `https://<authority>/pass`,
+with no query. A relay with several bases serves it at each. One that sells none MAY serve it. `GET` answers with the offer. `POST`
+carries one signed event (`WIR-16`) as its whole body, UTF-8 JSON of at most `relay.control_max_bytes`
+bytes, with exactly one `Content-Length` header and no transfer coding. The relay MUST serve this over
+HTTP/1.1, MUST ignore the request's `Content-Type`, and MUST NOT redirect.
+
+Every answer, a refusal included, MUST carry one JSON object as `Content-Type: application/json`, with
+`Content-Length`, `Access-Control-Allow-Origin: *` and `Cache-Control: no-store`, and MUST be at most
+`relay.control_answer_max_bytes` bytes. A browser client MUST send the body as text with no header of
+its own, `Content-Type: application/json` included, and without credentials. The request then needs no
+CORS preflight, and a relay need not answer `OPTIONS`.
+
+**WIR-16** **The control event.** Every `POST` carries an event of the same NIP-01 shape as the AUTH
+(`WIR-5`), signed by the relay key: exactly the members `id`, `pubkey`, `created_at`, `kind`, `tags`,
+`content` and `sig`; `kind` 22242; `content` empty; and exactly three tags, in any order:
+`["relay", "<public base URL>"]`, `["challenge", "pass-control-v1"]` and one `pass` tag (`WIR-17`).
+The hex values are lowercase.
+
+The relay MUST refuse the event, and change nothing, unless all of this holds: it has that shape;
+its `relay` tag equals, byte for byte, the public base URL in `WIR-14`'s form at whose origin the
+request arrived; `created_at` is within `relay.auth_skew` of the relay's clock on either side; and
+`id` and `sig` pass as in `WIR-6` check 2, over the event id the relay recomputes from the received
+fields. The event's `pubkey` names the pass; no other identifier is sent.
+
+**WIR-17** **The operations.** The `pass` tag is one of these, with no further element:
+
+| Tag | Asks the relay to |
+|---|---|
+| `["pass", "status"]` | report the state of this key |
+| `["pass", "buy", "<terms text>"]` | sell this key a pass on those terms |
+| `["pass", "record", "<host>"]` | add one host to this key's destination record |
+| `["pass", "revoke"]` | revoke this key's pass |
+
+The **terms text** is the offer's `terms` object (`WIR-19`) as RFC 8785 serializes it: its members in
+the order `length_secs`, `max_destinations`, `operator`, `price_sat`, no whitespace, plain decimal
+integers, and in the string only `"` and `\` escaped, each by a backslash, with every other character
+as itself. The relay MUST compare it byte for byte with the terms it offers at that moment and refuse a
+`buy` that differs, so a holder never buys at a price they did not sign. `<host>` has `WIR-1`'s host
+grammar and names no port, because the record is read at the host (`DST-2`).
+
+**WIR-18** **The answers.** These are all the answers there are. `status` is a member of every one.
+
+| To | HTTP code | `status` | Other members |
+|---|---|---|---|
+| `GET`, `status` | 200 | `none` | `terms`; `limits` may stand beside it (`WIR-19`) |
+| `GET`, `status`, `buy` | 200 | `unavailable` | `reason` |
+| `status`, `buy` | 402 | `pending` | `id`, `invoice`, `terms` |
+| `status`, `buy` | 200 | `active` | `expires`, `remaining` |
+| `status`, `buy` | 200 | `expired` | `expires`, `remaining` |
+| `status`, `buy`, `revoke` | 200 | `revoked` | `expires` and `remaining` may be present |
+| `record` | 200 | `recorded` | none |
+| `record` | 403 | `refused` | `reason`, when the host was refused for its address or name |
+| any `POST` | 403 | `refused` | none |
+
+`expires` is Unix seconds, `remaining` is how many more hosts the pass can record, `invoice` is a BOLT 11
+invoice, `id` is its payment hash as 64 lowercase hex characters, and `terms` in a `pending` answer are
+the ones that invoice was issued under. `reason` with `unavailable` is one of:
+
+- `sales-off`: the operator is not selling;
+- `sales-paused`: the relay sells but cannot do so now;
+- `purchase-limit`: the requester's network address has asked for too many new invoices lately;
+- `payment-check-in-progress`: an invoice for this key is being issued;
+- `invoice-unconfirmed`: the relay could not confirm a new invoice, and shows none;
+- `payment-unavailable`: this key has an invoice and the relay cannot read whether it was paid. The
+  invoice stands.
+
+A `GET` is answered with the first two only. `reason` with `refused` is one of:
+
+- `address`: the host does not parse, or `DST-4` refuses an address of it;
+- `ipv6-unavailable`: the host has only IPv6 addresses and the relay does not carry IPv6;
+- `lookup-failed`: the name does not exist, has no address, or its answer is unusable;
+- `dnssec-failed`: the name fails DNSSEC validation;
+- `resolver-unavailable`: the relay's resolver cannot be reached;
+- `resolver-timeout`: the resolver did not answer within `relay.dns_timeout`.
+
+`refused` without `reason` covers everything else: an event `WIR-16` refuses, terms that differ, a key
+without the pass the operation needs, a full record, a host the operator removed, and a relay that
+cannot store the change. The relay does not say which. These reasons are not `WIR-7`'s, and never
+appear on a connection.
+
+A client MUST ignore a member it does not know. An answer that never arrives, or that is not in the
+table for what it asked, proves nothing; the client asks again (`WIR-20`). A client MUST NOT pay a
+`pending` invoice unless its `terms` equal the ones it signed, the invoice's amount is `price_sat`
+and the invoice's payment hash is `id`.
+
+**WIR-19** **Terms and limits.** `terms` is what a `buy` signs and holds exactly four members:
+`operator`, a string of 1 to 120 UTF-8 bytes, not blank and with no control character; `price_sat`, 1 to
+2100000000000000; `length_secs`, how long the pass runs from settlement, 1 to 4294967295; and
+`max_destinations`, 1 to 4294967295. A client signs the whole object, so a fifth member would break
+every client that knows four. Anything new about an offer goes beside `terms`.
+
+The answer to `GET /pass` SHOULD also carry `limits` beside `terms`, never inside it: what the
+operator applies on this relay, in a form a client can read. Its members are:
+
+- `ports`: the covered ports (`DST-2`), as an ascending array of `[first, last]` ranges, both ends
+  included. Every port is `[[1, 65535]]`;
+- `families`: the address families carried, `"ipv4"`, `"ipv6"` or both;
+- `sessions_per_pass`: connections one pass may hold at once;
+- `bytes_per_second`: the rate of one connection, both directions together;
+- `dial_pace`: `min_spacing_secs`, `window_secs` and `window_cap`, the figures `DST-3` applies.
+
+A `limits` object MUST carry `ports`, `families` and `dial_pace`, and MUST leave out either of the
+other two that the relay does not bound. It is a statement and not a term of sale: nobody signs it,
+and it may change.
+
+**WIR-20** **Repetition and separation.** A control event is not single use: nothing in it is fresh but
+`created_at`, and the relay keeps no list of events seen. An event may therefore arrive again while
+`relay.auth_skew` allows it, and each operation MUST be safe to repeat:
+
+- `status` asks for nothing to change;
+- `buy` leaves a key with at most one payable invoice and one pass (`PAS-11`), so a repeat returns
+  what exists, and a new invoice costs nothing until its holder pays it;
+- `record` adds a host to a set, and a host already there is answered `recorded` even when the record
+  is full. The holder has no message that removes a host, so an old event undoes nothing of theirs,
+  and it cannot restore a host the operator removed (`PAS-4`);
+- `revoke` is final, and a repeat is answered `revoked`.
+
+A control event and an AUTH share a `kind` and a key, and neither works as the other. A `WIR-4`
+challenge is 43 characters long and `pass-control-v1` is not, so the two can never be equal; besides, a
+control event has no `destination` tag, which `WIR-6` check 1 demands, and an AUTH has no `pass` tag,
+which `WIR-16` demands. A control format that changes an event, an operation, the terms or an answer
+takes a new `challenge` text, which MUST NOT have a `WIR-4` challenge's length. New members in an answer
+outside `terms` do not need one.
 
 ## Publisher discovery
 

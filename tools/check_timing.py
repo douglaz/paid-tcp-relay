@@ -35,6 +35,8 @@ KINDS = {
     "dial_timeout": DURATION,
     "dns_timeout": DURATION,
     "auth_max_bytes": COUNT,
+    "control_max_bytes": COUNT,
+    "control_answer_max_bytes": COUNT,
 }
 
 # Where formal/ copies figures, in seconds: file -> (pattern, the names it captures in order).

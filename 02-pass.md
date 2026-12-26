@@ -8,12 +8,13 @@ What is bought, what the key proves, what the relay remembers. Moved from tau-we
 naming a relay key's public half; the relay answers `402` with a Lightning invoice over ordinary
 HTTPS; the holder's own wallet pays it; the relay observes its own invoice settle and binds a
 **pass** to that key. No email, no password, no reset flow, no identity: obtaining a pass MUST
-require nothing the holder supplies beyond the key. The wire of the purchase is not in v1
-(`F2`).
+require nothing the holder supplies beyond the key. `WIR-15` to `WIR-20` own the wire, and `PAS-11`
+what a key can buy.
 
 **PAS-2** A **relay key** is a secp256k1 keypair the holder chose or derived, one per purchase.
-Its public half is what the relay binds a pass to; its private half signs the AUTH (`WIR-5`), a
-destination record (`PAS-4`) and a revocation (`PAS-5`). The relay MUST NOT link two passes by
+Its public half is what the relay binds a pass to; its private half signs the AUTH (`WIR-5`) and
+every control event (`WIR-16`): a purchase, a status request, a destination record (`PAS-4`) and a
+revocation (`PAS-5`). The relay MUST NOT link two passes by
 their keys, and MUST hold nothing that could. What it can link is the destination set
 (`OPR-6`).
 
@@ -26,8 +27,10 @@ an expired pass, or a revoked pass with reason `pass` (`WIR-7`).
 **PAS-4** A pass's **destination record is the authorization**, not a separate system. A pass
 is bought before the destinations exist, so its record grows as the holder adds them; each
 addition MUST carry the relay key's signature, so nobody but the key holder can widen a pass.
-The record is read at the host and not at the port (`DST-2`). The recording message's wire is
-not in v1 (`F2`); an operator MAY record by hand (`PAS-6`).
+The record is read at the host and not at the port (`DST-2`). The message is `WIR-17`'s `record`; an
+operator MAY record by hand (`PAS-6`). A host the operator removed from a pass MUST stay refused for
+`record` under that pass until the operator allows it again, so an event signed before the removal
+cannot restore it.
 
 **PAS-5** Revocation is a message signed by the pass's key. A revoked pass MUST close its live
 connections and refuse new ones immediately. Under `/v1/` those connections close with code 1008,
@@ -37,7 +40,7 @@ after the refusal JSON with reason `pass` when `OK` has not been sent and with n
 that forwards only port 22 makes every machine behind it show exactly one open port to a consumer
 that probes which ports answer, which is a check that cannot fail and is worse than no check."
 A pass in the wrong hands reaches nothing the public internet does not; it uses up the
-holder's dial pace (`DST-3`) and gets the holder's pass blamed for the traffic. The revocation message's wire is not in v1 (`F2`).
+holder's dial pace (`DST-3`) and gets the holder's pass blamed for the traffic. The message is `WIR-17`'s `revoke`.
 
 **PAS-6** A relay operator MAY record a pass by hand — a key's public half, its destination set
 and **an expiry** — for a holder enrolled out of band. A hand-recorded pass MUST NOT be
@@ -71,3 +74,25 @@ pass does uses `/v2/`.
 relay reports its inclusion in authoritative state. Writing a configuration store or receiving deployment-tool apply success is insufficient;
 a failed reload MUST NOT acknowledge success. No particular reload transport or administrative
 protocol is selected here.
+
+**PAS-11** **One key buys one pass.** The first `buy` a relay accepts from a key makes a quote: one
+invoice and the terms it was issued under. The relay MUST store the quote before it shows the
+invoice, MUST NOT hold two payable invoices for one key, and MUST NOT credit one settled invoice to two
+keys. Once it sees that invoice settled the key has an active pass, and the pass expires `length_secs`
+of the quoted terms after the time of settlement, even if sales have closed or the offer has changed
+since. After that:
+
+| State of the key | A repeated `buy` | `status` |
+|---|---|---|
+| invoice unpaid | the same invoice | the same invoice |
+| active, expired or revoked | that state, and no invoice | that state |
+| invoice lapsed unpaid | `expired` with `expires` 0 if this `buy` finds the lapse; otherwise a new invoice | `none` |
+
+`expires` 0 says that no pass ever began, so the key can still buy one. A `buy` is judged against the
+terms on offer now and only while the relay sells: with sales off, or after the terms changed, it can be
+answered `unavailable` or `refused` whatever the key holds. `status` is how a holder learns the state.
+
+A revoked or expired key MUST NOT become active again, whatever it signs or pays. A holder who wants
+access again buys it with a new key (`PAS-2`), which also keeps an old event from meaning anything for
+the new pass. A key with no pass yet has nothing to revoke: a `revoke` is refused while the invoice is
+unpaid, and accepted for an expired pass.

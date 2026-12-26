@@ -21,7 +21,7 @@ reading order. Then, in order:
 
 | | |
 |---|---|
-| [`01-wire-protocol.md`](./01-wire-protocol.md) | The URL, the three frames, the check order, the two invariants |
+| [`01-wire-protocol.md`](./01-wire-protocol.md) | The URL, the three frames, the check order, the two invariants, the control exchange |
 | [`02-pass.md`](./02-pass.md) | What is bought, what the key proves, what the relay remembers |
 | [`03-destination-policy.md`](./03-destination-policy.md) | What a pass may reach, and what no pass ever reaches |
 | [`04-operation.md`](./04-operation.md) | Who runs it, what it retains, what it learns, its timing |
@@ -30,7 +30,8 @@ reading order. Then, in order:
 
 [`CONTEXT.md`](./CONTEXT.md) is the glossary. [`docs/adr/`](./docs/adr/) holds the decisions
 and what was rejected to reach them. [`fixtures/wire/`](./fixtures/wire/) holds the handshake
-frames every implementation loads, and
+frames every implementation loads, [`fixtures/control/`](./fixtures/control/) the control events and
+answers, and
 [`fixtures/refusals/`](./fixtures/refusals/) the inputs a relay or client must refuse.
 [`bundle/timing.toml`](./bundle/timing.toml) holds every decided cadence and cap by name.
 [`formal/`](./formal/) holds a Lean 4 model of the AUTH check, the connection state machine, the
@@ -45,6 +46,7 @@ destination policy and pacing; the prose here is authoritative.
 | `0003` | Eligible recorded destinations have any-port reachability; per-destination pacing replaces the port restriction |
 | `0004` | `/v2/` defines connection binding and termination; `/v1/` is preserved |
 | `0005` | Operated-path privacy, explicit environment exclusions and bound conformance evidence |
+| `0006` | One HTTPS endpoint and one signed event shape buy, record and revoke |
 
 ## Where this came from
 
