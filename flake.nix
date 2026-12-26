@@ -1,5 +1,5 @@
 {
-  # Dev shell for this specification set: the Python the document gates need.
+  # Dev shell for this specification set: the Rust toolchain and the Python the document gates need.
   # The Lean companion in formal/ is not built here: its toolchain is formal/lean-toolchain's, which
   # elan installs, and the workflow's `formal` job builds and checks it.
   description = "paid-tcp-relay specification gates";
@@ -13,7 +13,7 @@
     in {
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
-          packages = [ pkgs.python3 pkgs.git ];
+          packages = [ pkgs.cargo pkgs.rustc pkgs.clippy pkgs.rustfmt pkgs.python3 pkgs.git ];
         };
       });
 

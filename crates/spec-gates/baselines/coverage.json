@@ -1,0 +1,8 @@
+{
+  "uncovered_ratcheted": [
+    "DST-8",
+    "WIR-11"
+  ],
+  "recorded": "2026-12-26",
+  "note": "May shrink. Add only deliberately, with a reason."
+}

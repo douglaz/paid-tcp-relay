@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/spec-gates"]
+resolver = "3"
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# The gates run unoptimised, which is fast enough; no debug info keeps a cold build short.
+[profile.dev]
+debug = false
