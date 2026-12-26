@@ -55,8 +55,9 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
-/// A fresh copy of what the gates read.
+/// A fresh copy of what the gates read, apart from any other test process's.
 fn scratch(name: &str) -> PathBuf {
+    let name = format!("{name}-{}", std::process::id());
     let (from, to) = (Path::new(REPOSITORY), Path::new(env!("CARGO_TARGET_TMPDIR")).join(name));
     if to.exists() {
         fs::remove_dir_all(&to).unwrap();
@@ -372,6 +373,7 @@ fn empty_input_fails() {
         assert_eq!(code, Some(1), "{gate}");
         assert!(output.contains("no requirement is defined"), "{gate}:\n{output}");
     }
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -386,6 +388,7 @@ fn a_checklist_alone_covers_nothing() {
     fs::write(root.join(COVERAGE), r#"{"uncovered_ratcheted": []}"#).unwrap();
     let (code, output) = run(&root, &["coverage"]);
     assert!(code == Some(1) && output.contains("nothing to cover"), "{output}");
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -399,6 +402,7 @@ fn all_runs_every_gate_past_a_failure() {
         let status = if ["ids", "timing"].contains(&gate) { "FAIL" } else { "PASS" };
         assert!(output.contains(&format!("\n{status}  {gate}\n")), "{output}");
     }
+    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
