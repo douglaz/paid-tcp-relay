@@ -22,6 +22,10 @@ file under fixtures/:
   * signature fields are exactly 128 lowercase hex characters
   * `listing_id` fields are a 30402 coordinate over a 64-hex pubkey
 
+Every file tools/gen_fixtures.py produces must also exist with exactly those bytes. A
+well-formed AUTH with one altered tag no longer matches its signature, and no shape
+check can see that.
+
 It also structurally checks every ```mermaid block: a declared diagram type,
 balanced brackets, balanced quotes. Mermaid renders on GitHub but there is no
 offline parser here, so a broken diagram would look fine in source and fail in
@@ -38,6 +42,8 @@ import json
 import os
 import re
 import sys
+
+import gen_fixtures
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MAX_INT = 2 ** 53 - 1
@@ -141,10 +147,23 @@ def check_json(body, where):
     return len(problems), doc
 
 
+def check_generated():
+    problems = 0
+    for path, text in gen_fixtures.fixtures().items():
+        if not os.path.isfile(path):
+            print(f"FAIL {path}: missing")
+        elif open(path, newline="").read() != text:
+            print(f"FAIL {path}: differs from tools/gen_fixtures.py's output")
+        else:
+            continue
+        problems += 1
+    return problems
+
+
 def main():
     os.chdir(ROOT)
     mermaid_failures = check_mermaid()
-    failures = 0
+    failures = check_generated()
     blocks = 0
     standalone_types = set()
 

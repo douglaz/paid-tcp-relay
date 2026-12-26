@@ -52,8 +52,10 @@ For `/v2/`, the AUTH `relay` tag MUST equal the challenge's `relay` byte for byt
    `kind` is 22242, exactly one `relay` tag is present and its value equals this connection's
    configured public base URL R byte for byte, `created_at` is within skew, exactly one
    `destination` tag and it equals the path;
-2. **signature** — the signature verifies for the event's `pubkey`, and the `challenge` tag
-   equals this connection's challenge;
+2. **signature** — `id` equals the NIP-01 event id the relay recomputes from the received
+   event's own fields, `sig` verifies over that recomputed id for the event's `pubkey`, and the
+   `challenge` tag equals this connection's challenge. A signature checked against the `id` as
+   received binds none of the tags;
 3. **pass** — that key holds a pass that is unexpired and not revoked (`PAS-3`, `PAS-5`);
 4. **destination** — the destination is in that pass's recorded set (`PAS-4`: the record is
    the authorization);

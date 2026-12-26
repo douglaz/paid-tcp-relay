@@ -181,16 +181,9 @@ def main():
     print(f"quoted attributions verified: clean")
 
     sigs = sorted({f"{f}:{rid}" for f, rid, _ in unquoted})
-    try:
-        base = set(json.load(open(BASELINE))["unquoted_attributions"])
-    except Exception:
-        base = set(sigs)
-        json.dump({"unquoted_attributions": sigs,
-                   "note": "Sentences reporting what a requirement SAYS with no quote to "
-                           "check, as file:id signatures rather than a count -- a count "
-                           "cannot name which one is new. Ratchet: may shrink, never grow."},
-                  open(BASELINE, "w"), indent=2)
-        print(f"baseline written: {len(sigs)} signature(s)")
+    # A missing or unreadable baseline must fail: rewriting it here would accept
+    # every standing violation.
+    base = set(json.load(open(BASELINE))["unquoted_attributions"])
     new = [x for x in sigs if x not in base]
     if new:
         for sig in new:

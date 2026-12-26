@@ -30,7 +30,8 @@ reading order. Then, in order:
 
 [`CONTEXT.md`](./CONTEXT.md) is the glossary. [`docs/adr/`](./docs/adr/) holds the decisions
 and what was rejected to reach them. [`fixtures/wire/`](./fixtures/wire/) holds the handshake
-frames every implementation loads. [`bundle/timing.toml`](./bundle/timing.toml) holds every
+frames every implementation loads, and
+[`fixtures/refusals/`](./fixtures/refusals/) inputs every relay refuses. [`bundle/timing.toml`](./bundle/timing.toml) holds every
 cadence and cap by name.
 
 ## Decisions
@@ -62,9 +63,11 @@ identifier for what the relay does.
 ## Gates
 
 `nix develop --command bash tools/check-all.sh` runs every gate: identifiers (append-only,
-dangling, gaps, ADR references), fixtures (JSON profile, hex ids), obligations (a duty
+dangling, gaps, ADR references), fixtures (JSON profile, hex ids, identical to
+`tools/gen_fixtures.py`'s output), obligations (a duty
 assigned to another requirement), coverage (requirements exercised by `CNF` items),
-citations (a quoted claim about what another requirement says). Run it unpiped.
+citations (a quoted claim about what another requirement says), and the regression tests in
+`tools/test_gates.py`. Run it unpiped.
 `.github/workflows/gates.yml` runs the same script and then breaks a document on purpose, once
 per gate, to prove each gate can fail.
 

@@ -13,6 +13,13 @@ currently valid announcements or bundle defaults. Consumer tests control their c
 Use the complete signed events for ordering and recovery checks; an empty URL array is a
 withdrawal, not a fallback instruction.
 
-`python3 tools/gen_fixtures.py` reproduces these files. Conformance demonstrations under
+`refusals/` contains inputs a relay must refuse. `altered-auth.json` answers
+`wire/challenge.json`: its `sig` is genuine for its `id`, but its `challenge` tag was replaced
+after signing, so only a relay that recomputes the id refuses it (WIR-6, reason `auth`).
+`addresses.json` lists addresses that a registry-only classifier can take for global unicast
+(DST-4, DST-6, reason `address`); classify them as parsed addresses, not as URL spellings.
+
+`python3 tools/gen_fixtures.py` reproduces these files, and the fixture gate fails when a
+committed one is missing or differs. Conformance demonstrations under
 CNF-3, CNF-5 and CNF-21 supply the refusal, timing, transport and deployment observations;
 these static vectors alone do not demonstrate those behaviors.

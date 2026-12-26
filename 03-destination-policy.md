@@ -26,7 +26,9 @@ rule, see `ADR-0003`.
 
 **DST-3** Dials to a recorded destination MUST be **paced**: at least `relay.min_spacing`
 between dials to one destination, and at most `relay.window_cap` dials to one destination per
-`relay.window` (`bundle/timing.toml`, `OPR-7`). A dial the pace does not allow is refused with
+`relay.window` (`bundle/timing.toml`, `OPR-7`). Both bounds are kept per recorded host, as the
+record is: dials to different ports of one host MUST share one spacing and one window, so changing
+the port never buys another dial. A dial the pace does not allow is refused with
 reason `pace` (`WIR-7`). Under `/v2/`, consume the spacing and window slot atomically when
 the dial starts, not when check 6 admits an unstarted reservation. Serialize concurrent
 attempts at initiation so they cannot exceed either bound. Failed or cancelled initiated
@@ -47,6 +49,10 @@ multicast, broadcast, documentation, reserved and every other non-global address
 IPv6, including metadata endpoints, IPv4-mapped IPv6 and alternate numeric spellings after
 normalization, and MUST refuse every address belonging to the relay host itself, including its
 public ones. Unknown address forms fail closed. The refusal is reason `address` (`WIR-7`).
+An IPv6 address that stands for an IPv4 one is judged by the IPv4 address it reaches: the relay
+MUST refuse an address under `64:ff9b::/96`, or under any other NAT64 prefix its network
+translates, unless this rule admits the embedded IPv4 address too, and MUST refuse
+IPv4-compatible (`::/96`), 6to4 (`2002::/16`) and Teredo (`2001::/32`) addresses outright.
 Destination authorization never grants access to the relay's private network, and a
 hand-recorded pass (`PAS-6`) obeys the same rule.
 
@@ -77,7 +83,9 @@ authorization and the same check. v1 dials the first admitted answer (`WIR-11`).
 
 **DST-6** The address tables the relay classifies by MUST be the IANA special-purpose address
 registries, pinned at a stated revision; an update to them is a reviewed policy change, never
-an unattended refresh.
+an unattended refresh. The registries only add refusals. An address they omit, or mark globally
+reachable, is not thereby admitted: multicast, deprecated site-local (`fec0::/10`) and NAT64
+addresses are still refused as `DST-4` directs.
 
 **DST-7** The relay host SHOULD deny non-global, self and adopted profile-environment routes
 at its egress firewall as defence in depth. For application destination checks, see DST-4.

@@ -1,0 +1,23 @@
+{
+  "id": "e1f1193914d73a3e9fa0b7f700a4d63d6d81f8bbef852000db8a694b740a2094",
+  "pubkey": "f82ad82d44745e7d22c682f75220ce72bc7a0ec0b0398ef48c166dc0c6036a2c",
+  "created_at": 1758672000,
+  "kind": 22242,
+  "tags": [
+    [
+      "relay",
+      "wss://relay.example.net/"
+    ],
+    [
+      "challenge",
+      "c2VydmVyLWNoYWxsZW5nZS0zMi1ieXRlcy0wMDAwMDE"
+    ],
+    [
+      "destination",
+      "203.0.113.10",
+      "22"
+    ]
+  ],
+  "content": "",
+  "sig": "df462527e31914456735313e8685b60cc220669dcc89df0652dba6cbfac554b34190ef33092bfaed5724e1dc9e7161d093880c61e7c836ad946225d20b2cd663"
+}

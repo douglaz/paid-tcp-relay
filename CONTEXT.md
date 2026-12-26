@@ -45,8 +45,8 @@ The set of hosts recorded against a pass, each added under the relay key's signa
 _Avoid_: allowlist, ACL
 
 **Pacing**:
-The per-destination rate bound on dials: a minimum spacing and a windowed cap (`DST-3`), named
-in `bundle/timing.toml`. The anti-abuse control that replaced a port restriction (`ADR-0003`).
+The rate bound on dials to one recorded host, shared by all its ports: a minimum spacing and a
+windowed cap (`DST-3`), named in `bundle/timing.toml`. The anti-abuse control that replaced a port restriction (`ADR-0003`).
 
 **Relay operator**:
 Whoever runs a relay: a consumer's publisher by default, a holder for themselves, or a third
