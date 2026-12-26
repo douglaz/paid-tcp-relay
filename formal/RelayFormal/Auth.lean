@@ -89,22 +89,23 @@ def namesServed {Key Id Sig : Type} (C : Crypto Key Id Sig) (c : Ctx) : Tag → 
   | name :: u :: _ => name == "relay" && originIn C c.served u
   | _ => false
 
-/-- `WIR-6` check 1. `/v2/` demands exactly one `relay` tag, equal to the connection's own URL.
-`/v1/` accepts any origin the relay serves and states no count, so the model takes the weakest
-reading of that tag: some `relay` tag names a served origin. -/
+/-- `WIR-6` check 1. Exactly one `relay` tag: under `/v2/` it equals the connection's own URL, under
+`/v1/` it names any origin the relay serves. -/
 def shapeOk {Key Id Sig : Type} (C : Crypto Key Id Sig) (c : Ctx) (now : Nat) (b : Body Key) :
     Bool :=
   decide (b.kind = 22242) &&
   (match c.profile with
-    | .v1 => b.tags.any (namesServed C c)
+    | .v1 => match named "relay" b.tags with
+      | [t] => namesServed C c t
+      | _ => false
     | .v2 => named "relay" b.tags == [c.relayTag]) &&
   withinSkew c.authSkew now b.createdAt &&
   (named "destination" b.tags == [c.destinationTag])
 
 variable {Key Id Sig : Type} [DecidableEq Id]
 
-/-- `WIR-6` check 2: the id is recomputed from the received fields (finding A-07) and the signature
-verifies over it. Exactly one `challenge` tag is this model's reading (finding A-09). -/
+/-- `WIR-6` check 2: the id is recomputed from the received fields (finding A-07), the signature
+verifies over it, and there is exactly one `challenge` tag (finding A-09). -/
 def signatureOk (C : Crypto Key Id Sig) (c : Ctx) (ev : Event Key Id Sig) : Bool :=
   decide (ev.id = C.hash ev.body) && C.verify ev.body.pubkey ev.id ev.sig &&
   (named "challenge" ev.body.tags == [c.challengeTag])
@@ -118,8 +119,14 @@ def authOk (C : Crypto Key Id Sig) (c : Ctx) (now : Nat) (ev : Event Key Id Sig)
 /-- How the accepted tags name the relay, per profile. -/
 def RelayNamed (C : Crypto Key Id Sig) (c : Ctx) (tags : List Tag) : Prop :=
   match c.profile with
-  | .v1 => ∃ u rest, ("relay" :: u :: rest) ∈ tags ∧ originIn C c.served u = true
+  | .v1 => ∃ u rest, named "relay" tags = ["relay" :: u :: rest] ∧ originIn C c.served u = true
   | .v2 => named "relay" tags = [c.relayTag]
+
+/-- The only tag of a name is one of the tags. -/
+theorem mem_of_named {name : String} {tags : List Tag} {t : Tag} (h : named name tags = [t]) :
+    t ∈ tags := by
+  have : t ∈ named name tags := by simp [h]
+  exact (List.mem_filter.mp this).1
 
 omit [DecidableEq Id] in
 theorem namesServed_iff (C : Crypto Key Id Sig) (c : Ctx) (t : Tag) :
@@ -152,9 +159,11 @@ theorem accepted_auth_binds (C : Crypto Key Id Sig) (c : Ctx) (now : Nat)
   cases hp : c.profile with
   | v1 =>
     simp only [hp] at hr
-    obtain ⟨t, ht, hn⟩ := List.any_eq_true.mp hr
-    obtain ⟨u, rest, rfl, ho⟩ := (namesServed_iff C c t).mp hn
-    exact ⟨u, rest, ht, ho⟩
+    split at hr
+    · next t ht =>
+      obtain ⟨u, rest, rfl, ho⟩ := (namesServed_iff C c t).mp hr
+      exact ⟨u, rest, ht, ho⟩
+    · cases hr
   | v2 => simpa [hp] using hr
 
 /-- An AUTH carrying any other challenge value is rejected. -/
@@ -357,15 +366,15 @@ theorem trusting_supplied_id_is_universal_forgery (C : Crypto Key Id Sig) (k : K
     simp [authOkTrustingId, shapeOk, withinSkew, named, clientBody, Ctx.relayTag,
       Ctx.challengeTag, Ctx.destinationTag, observed, hp, namesServed, self]
 
-/-- Check 2 with "some `challenge` tag matches", which `WIR-6` does not exclude: it requires exactly
-one `destination` (and in `/v2/` one `relay`) tag but gives no count for `challenge`. -/
+/-- Check 2 with "some `challenge` tag matches", which `WIR-6` now forbids: "there is exactly one
+`challenge` tag and it equals this connection's challenge". -/
 def authOkAnyChallenge (C : Crypto Key Id Sig) (c : Ctx) (now : Nat) (ev : Event Key Id Sig) :
     Bool :=
   shapeOk C c now ev.body && decide (ev.id = C.hash ev.body) &&
     C.verify ev.body.pubkey ev.id ev.sig && ev.body.tags.contains c.challengeTag
 
-/-- Finding A-09: under that reading a single event is accepted on two connections with different
-challenges, so `WIR-9` does not follow from `WIR-6`. -/
+/-- Finding A-09, why the rule is needed: without the count a single event is accepted on two
+connections with different challenges, and `WIR-9` would not follow from `WIR-6`. -/
 theorem repeated_challenge_tag_replays (C : Crypto Key Id Sig) (sign : Key → Id → Sig)
     (correct : ∀ k i, C.verify k i (sign k i) = true) (c : Ctx) (self : c.NamesItself C)
     (other : String) (k : Key) (now : Nat) :

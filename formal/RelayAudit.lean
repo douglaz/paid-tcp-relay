@@ -99,6 +99,7 @@ end RelayAudit
 #print axioms RelayFormal.Pacing.fixed_window_admits_double_cap
 #print axioms RelayFormal.Pacing.fixed_window_admits_400_dials_in_900s
 #print axioms RelayFormal.Auth.namesServed_iff
+#print axioms RelayFormal.Auth.mem_of_named
 #print axioms RelayFormal.Auth.accepted_auth_binds
 #print axioms RelayFormal.Auth.mismatched_challenge_rejected
 #print axioms RelayFormal.Auth.mismatched_destination_rejected
@@ -112,6 +113,14 @@ end RelayAudit
 #print axioms RelayFormal.Auth.v2_client_answer_useless_elsewhere
 #print axioms RelayFormal.Auth.trusting_supplied_id_is_universal_forgery
 #print axioms RelayFormal.Auth.repeated_challenge_tag_replays
+#print axioms RelayFormal.Auth.controlBody_isControl
+#print axioms RelayFormal.Auth.four_names_fit
+#print axioms RelayFormal.Auth.accepted_control_binds
+#print axioms RelayFormal.Auth.control_event_never_authenticates
+#print axioms RelayFormal.Auth.control_text_never_authenticates
+#print axioms RelayFormal.Auth.auth_never_controls
+#print axioms RelayFormal.Auth.control_event_useless_elsewhere
+#print axioms RelayFormal.Auth.honest_control_accepted
 #print axioms RelayFormal.Session.check_ok_iff
 #print axioms RelayFormal.Session.auth_failure_reveals_nothing
 #print axioms RelayFormal.Session.Accepted.mono

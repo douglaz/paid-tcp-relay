@@ -34,7 +34,7 @@ frames every implementation loads, [`fixtures/control/`](./fixtures/control/) th
 answers, and
 [`fixtures/refusals/`](./fixtures/refusals/) the inputs a relay or client must refuse.
 [`bundle/timing.toml`](./bundle/timing.toml) holds every decided cadence and cap by name.
-[`formal/`](./formal/) holds a Lean 4 model of the AUTH check, the connection state machine, the
+[`formal/`](./formal/) holds a Lean 4 model of the signed events, the connection state machine, the
 destination policy and pacing; the prose here is authoritative.
 
 ## Decisions
