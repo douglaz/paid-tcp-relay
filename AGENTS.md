@@ -70,5 +70,5 @@ Single-context: `CONTEXT.md` and `docs/adr/` at the root. See `docs/agents/domai
 - Decisions and what was rejected to reach them → `docs/adr/`.
 - What an implementation must demonstrate → `05-conformance-checklist.md`.
 - What is still undecided → `06-open-findings.md`.
-- The wire fixtures every implementation loads → `fixtures/wire/`.
+- The wire fixtures every implementation loads → `fixtures/wire/` and `fixtures/control/`.
 - Every cadence and cap, by name → `bundle/timing.toml`.

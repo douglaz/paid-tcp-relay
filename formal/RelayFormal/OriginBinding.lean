@@ -1,3 +1,4 @@
+import RelayFormal.Control
 import RelayFormal.Session
 
 /-!
@@ -75,15 +76,15 @@ theorem v1_updated_client_never_signs_cross_relay (C : Crypto Key Id Sig) (sign 
 
 /-! ## The honest relay -/
 
-/-- **`WIR-6` check 1 under `/v1/`.** An AUTH none of whose `relay` tags has an origin the relay
-serves fails as `auth`, whatever the pass, and the connection closes with 1008 and no dial. -/
+/-- **`WIR-6` check 1 under `/v1/`.** An AUTH with no `relay` tag for an origin the relay serves fails
+as `auth`, whatever the pass, and the connection closes with 1008 and no dial. -/
 theorem v1_honest_relay_rejects_foreign_origin (C : Crypto Key Id Sig) (c : Ctx)
     (hv : c.profile = .v1) (ev : Event Key Id Sig)
     (foreign : ∀ u rest, ("relay" :: u :: rest) ∈ ev.body.tags →
       ∀ o ∈ c.served, C.originOf u ≠ some o) :
     (∀ now, authOk C c now ev = false) ∧
     ∀ w : World Key, check C w c ev = .error .auth ∧
-      handle C c w .awaiting (.auth ev) = (.closed, [.refuse .auth, .close 1008]) := by
+      handle C c w (.checking ev) .checked = (.closed, [.refuse .auth, .close 1008]) := by
   have key : ∀ now, authOk C c now ev = false := by
     intro now
     cases h : authOk C c now ev with
@@ -93,7 +94,7 @@ theorem v1_honest_relay_rejects_foreign_origin (C : Crypto Key Id Sig) (c : Ctx)
       simp only [RelayNamed, hv] at hr
       obtain ⟨u, rest, ht, hu⟩ := hr
       obtain ⟨o, ho, hu⟩ := (originIn_iff C _ _).mp hu
-      exact absurd hu (foreign u rest ht o ho)
+      exact absurd hu (foreign u rest (mem_of_named ht) o ho)
   refine ⟨key, fun w => ?_⟩
   have hc := auth_failure_reveals_nothing C w c ev (key w.now)
   exact ⟨hc, by simp [handle, hc, Reason.code]⟩
@@ -111,11 +112,13 @@ theorem accepted_body_was_for_this_relay (C : Crypto Key Id Sig) (c : Ctx)
   have ⟨u, rest, ht, hu⟩ : ∃ u rest, ("relay" :: u :: rest) ∈ ev.body.tags ∧
       originIn C c.served u = true := by
     cases hp : c.profile with
-    | v1 => simpa only [RelayNamed, hp] using hr
+    | v1 =>
+      simp only [RelayNamed, hp] at hr
+      obtain ⟨u, rest, ht, hu⟩ := hr
+      exact ⟨u, rest, mem_of_named ht, hu⟩
     | v2 =>
       simp only [RelayNamed, hp] at hr
-      have : c.relayTag ∈ named "relay" ev.body.tags := by simp [hr]
-      exact ⟨c.relayUrl, [], (List.mem_filter.mp this).1, self hp⟩
+      exact ⟨c.relayUrl, [], mem_of_named hr, self hp⟩
   obtain ⟨u', he, hn⟩ := f.relayTag _ ht rfl
   obtain rfl : u = u' := (List.cons.inj (List.cons.inj he).2).1
   have hcmp := f.compared
@@ -133,15 +136,16 @@ theorem accepted_body_was_for_this_relay (C : Crypto Key Id Sig) (c : Ctx)
 
 /-! ## Both together -/
 
-/-- A key used only as `WIR-5` allows. `signed` is the set of bodies the holder really signed, and
+/-- A key used only as `WIR-5` and `WIR-16` allow. `signed` is the set of bodies the holder really signed, and
 `ran p dialed ch` says a client holding `k` dialed `dialed` and was shown `ch`. -/
 structure CompliantHolder (C : Crypto Key Id Sig) (k : Key) (signed : Body Key → Prop)
     (ran : Profile → String → Challenge → Prop) : Prop where
   /-- A signature that verifies for `k` is over the id of a body in `signed`. -/
   unforgeable : ∀ i s, C.verify k i s = true → ∃ b, signed b ∧ C.hash b = i
-  /-- Every AUTH (`kind` 22242) in `signed` came from one of the runs. This constrains the signed
-  bodies, not merely some body with the same id. -/
-  wir5 : ∀ b, signed b → b.kind = 22242 → ∃ p dialed ch, ran p dialed ch ∧ FollowsWir5 C p dialed ch b
+  /-- Everything of `kind` 22242 in `signed` is an AUTH from one of the runs or a control event. This
+  constrains the signed bodies, not merely some body with the same id. -/
+  wir5 : ∀ b, signed b → b.kind = 22242 →
+    (∃ p dialed ch, ran p dialed ch ∧ FollowsWir5 C p dialed ch b) ∨ IsControl b
 
 /-- An AUTH that an honest relay accepts for a compliant holder's key answers a connection which
 that holder's own client opened to this relay, or a body the holder signed collides with it. -/
@@ -157,9 +161,11 @@ theorem accepted_auth_came_from_holders_connection (C : Crypto Key Id Sig) (k : 
   obtain ⟨b, hs, hb⟩ := holder.unforgeable _ _ hv
   by_cases he : b = ev.body
   · subst he
-    obtain ⟨p, dialed, ch, hran, f⟩ := holder.wir5 _ hs hk
-    have ⟨h1, h2⟩ := accepted_body_was_for_this_relay C c self now ev h p dialed ch f
-    exact .inl ⟨p, dialed, ch, hran, h1, h2⟩
+    rcases holder.wir5 _ hs hk with ⟨p, dialed, ch, hran, f⟩ | control
+    · have ⟨h1, h2⟩ := accepted_body_was_for_this_relay C c self now ev h p dialed ch f
+      exact .inl ⟨p, dialed, ch, hran, h1, h2⟩
+    · rw [control_event_never_authenticates C c now ev control] at h
+      cases h
   · exact .inr ⟨b, hs, he, hb⟩
 
 /-- **No cross-relay theft under `/v1/`.** Suppose this connection's challenge was shown to the
@@ -196,8 +202,8 @@ theorem v1_no_cross_relay_theft (C : Crypto Key Id Sig) (k : Key) (signed : Body
       subst hkey
       simp only [hp, Session.Inv] at inv
       exact ⟨_, inv.1⟩
-  obtain ⟨a, w, ev, hm, hc, key⟩ := this
-  refine ⟨w, ev, hm, key, (reject w.now ev key).resolve_left ?_⟩
+  obtain ⟨a, w, ev, _, ⟨w0, hm⟩, hc, key⟩ := this
+  refine ⟨w0, ev, hm, key, (reject w.now ev key).resolve_left ?_⟩
   simp [((check_ok_iff C w c ev a).mp hc).1]
 
 /-! ## The client that does not compare -/
@@ -285,7 +291,7 @@ theorem checksum_holder_compliant :
     exact ⟨_, rfl, this.symm⟩
   wir5 b hb _ := by
     subst hb
-    exact ⟨.v1, _, _, ⟨rfl, rfl, rfl⟩, clientAnswer_follows_wir5 checksum (fun _ _ => ()) .v1
+    exact .inl ⟨.v1, _, _, ⟨rfl, rfl, rfl⟩, clientAnswer_follows_wir5 checksum (fun _ _ => ()) .v1
       (toyCtx .v1).relayUrl 7 0 ⟨"d", (toyCtx .v1).relayUrl⟩ "h" 22 ⟨checksumSigned, _, ()⟩ rfl⟩
 
 /-- The hash is not injective, so an "or some collision exists" clause would always hold. -/

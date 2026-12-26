@@ -1,0 +1,22 @@
+{
+  "id": "1d957e54e768dfdd89412f40835b0aa9c000c233d21c8d1446bd120d79fae5f6",
+  "pubkey": "f82ad82d44745e7d22c682f75220ce72bc7a0ec0b0398ef48c166dc0c6036a2c",
+  "created_at": 1758671399,
+  "kind": 22242,
+  "tags": [
+    [
+      "relay",
+      "wss://relay.example.net/"
+    ],
+    [
+      "challenge",
+      "pass-control-v1"
+    ],
+    [
+      "pass",
+      "status"
+    ]
+  ],
+  "content": "",
+  "sig": "5b0e7c885f069149e4f914dca7e4874fbbf0c3b39f51d6f72b4a3ab031ac002f0d714fa568d60ee71a4e22c334a6f8621605499927fe3efdca320775a6efc2eb"
+}

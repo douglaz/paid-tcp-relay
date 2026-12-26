@@ -1,0 +1,23 @@
+{
+  "id": "360294af9496c4a74f7b56aad79ed1e6edea684183d443072710556f24023282",
+  "pubkey": "f82ad82d44745e7d22c682f75220ce72bc7a0ec0b0398ef48c166dc0c6036a2c",
+  "created_at": 1758672000,
+  "kind": 22242,
+  "tags": [
+    [
+      "relay",
+      "wss://relay.example.net/"
+    ],
+    [
+      "challenge",
+      "pass-control-v1"
+    ],
+    [
+      "pass",
+      "buy",
+      "{\"length_secs\":2592000,\"max_destinations\":4,\"operator\":\"Ex\u00e4mple \\\"Relay\\\"\",\"price_sat\":249999}"
+    ]
+  ],
+  "content": "",
+  "sig": "d53f5f43b00006c9e2a4da10c097e8a746b0cd816aa2cca486085b641d518fe7f308fa3d4e6038aea4006142a3cfc5c122e0bd730c8fb9d503913ac30c7a3f9f"
+}

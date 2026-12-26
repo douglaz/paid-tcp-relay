@@ -65,4 +65,4 @@ stopgap hardens into the default.
   the moment the relay learns topology (`OPR-6`).
 - Purchases are unlinkable by credential, because each pass has its own key (`PAS-2`). The
   destination set links them anyway.
-- The purchase, recording and revocation messages have a shape and no wire (`F2`).
+- The purchase, recording and revocation messages are `WIR-15` to `WIR-20`; see `ADR-0006`.

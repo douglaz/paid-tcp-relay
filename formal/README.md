@@ -1,6 +1,6 @@
 # Formal companion
 
-A Lean 4 model of the relay's AUTH check, connection state machine, destination policy and pacing,
+A Lean 4 model of the relay's AUTH and control-event checks, connection state machine, destination policy and pacing,
 with no dependency beyond the Lean toolchain named in `lean-toolchain`. The prose at the repository
 root is authoritative; this directory changes none of it.
 
@@ -11,6 +11,7 @@ root is authoritative; this directory changes none of it.
 | Module | Rules |
 |---|---|
 | `RelayFormal/Auth.lean` | `WIR-4`, `WIR-5`, `WIR-6` checks 1 and 2, `WIR-9` |
+| `RelayFormal/Control.lean` | `WIR-16`, `WIR-20`: control events and AUTHs never stand in for each other |
 | `RelayFormal/Session.lean` | `WIR-6` to `WIR-8`, `WIR-10`, `WIR-12`, `WIR-13`, `PAS-3`, `PAS-5`, `PAS-9`; `DST-2` and `DST-4` per profile |
 | `RelayFormal/OriginBinding.lean` | `WIR-4`, `WIR-5`, `WIR-6` check 1: no AUTH theft between relays |
 | `RelayFormal/Destination.lean` | `DST-2`, `DST-4`, `DST-5`, `DST-6` |

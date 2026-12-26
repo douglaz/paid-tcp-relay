@@ -74,7 +74,9 @@ otherwise pinned deployment needs. The certificate authenticates the relay's ori
 browser and nothing about the destination; the destination is authenticated inside the bytes by
 the consumer's pin.
 
-**OPR-9** Under out-of-band pinning a hostile relay is a denial of service and nothing worse.
+**OPR-9** Under out-of-band pinning a hostile relay is a denial of service to the session it carries and
+nothing worse. That bound is about the session and not the purchase: a relay's operator can take a
+payment and give no pass, and no rule here prevents it.
 A consumer whose client trusts a host key on first use has no such bound — at first contact a
 hostile relay can present its own key, have it pinned, and read the session from then on — and
 MUST say so wherever it offers first-use trust.

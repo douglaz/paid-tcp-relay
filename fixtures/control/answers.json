@@ -1,0 +1,277 @@
+[
+  {
+    "to": [
+      "GET"
+    ],
+    "code": 200,
+    "body": {
+      "status": "none",
+      "terms": {
+        "length_secs": 2592000,
+        "max_destinations": 4,
+        "operator": "Ex\u00e4mple \"Relay\"",
+        "price_sat": 250000
+      },
+      "limits": {
+        "ports": [
+          [
+            22,
+            22
+          ],
+          [
+            443,
+            443
+          ]
+        ],
+        "families": [
+          "ipv4"
+        ],
+        "sessions_per_pass": 8,
+        "bytes_per_second": 524288,
+        "dial_pace": {
+          "min_spacing_secs": 1,
+          "window_secs": 900,
+          "window_cap": 200
+        }
+      }
+    }
+  },
+  {
+    "to": [
+      "GET",
+      "status",
+      "buy"
+    ],
+    "code": 200,
+    "body": {
+      "status": "none",
+      "terms": {
+        "length_secs": 2592000,
+        "max_destinations": 4,
+        "operator": "Ex\u00e4mple \"Relay\"",
+        "price_sat": 250000
+      }
+    }
+  },
+  {
+    "to": [
+      "GET",
+      "status",
+      "buy"
+    ],
+    "code": 200,
+    "body": {
+      "status": "unavailable",
+      "reason": "sales-off"
+    }
+  },
+  {
+    "to": [
+      "GET",
+      "status",
+      "buy"
+    ],
+    "code": 200,
+    "body": {
+      "status": "unavailable",
+      "reason": "sales-paused"
+    }
+  },
+  {
+    "to": [
+      "buy"
+    ],
+    "code": 200,
+    "body": {
+      "status": "unavailable",
+      "reason": "purchase-limit"
+    }
+  },
+  {
+    "to": [
+      "buy"
+    ],
+    "code": 200,
+    "body": {
+      "status": "unavailable",
+      "reason": "invoice-unconfirmed"
+    }
+  },
+  {
+    "to": [
+      "status",
+      "buy"
+    ],
+    "code": 200,
+    "body": {
+      "status": "unavailable",
+      "reason": "payment-check-in-progress"
+    }
+  },
+  {
+    "to": [
+      "status",
+      "buy"
+    ],
+    "code": 200,
+    "body": {
+      "status": "unavailable",
+      "reason": "payment-unavailable"
+    }
+  },
+  {
+    "to": [
+      "status",
+      "buy"
+    ],
+    "code": 402,
+    "body": {
+      "status": "pending",
+      "id": "0001020304050607080900010203040506070809000102030405060708090102",
+      "invoice": "lnbc2500u1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpu9qrsgquk0rl77nj30yxdy8j9vdx85fkpmdla2087ne0xh8nhedh8w27kyke0lp53ut353s06fv3qfegext0eh0ymjpf39tuven09sam30g4vgpfna3rh",
+      "terms": {
+        "length_secs": 2592000,
+        "max_destinations": 4,
+        "operator": "Ex\u00e4mple \"Relay\"",
+        "price_sat": 250000
+      }
+    }
+  },
+  {
+    "to": [
+      "status",
+      "buy"
+    ],
+    "code": 200,
+    "body": {
+      "status": "active",
+      "expires": 1761264000,
+      "remaining": 3
+    }
+  },
+  {
+    "to": [
+      "status",
+      "buy"
+    ],
+    "code": 200,
+    "body": {
+      "status": "expired",
+      "expires": 1761264000,
+      "remaining": 3
+    }
+  },
+  {
+    "to": [
+      "buy"
+    ],
+    "code": 200,
+    "body": {
+      "status": "expired",
+      "expires": 0,
+      "remaining": 4
+    }
+  },
+  {
+    "to": [
+      "status",
+      "buy"
+    ],
+    "code": 200,
+    "body": {
+      "status": "revoked",
+      "expires": 1761264000,
+      "remaining": 3
+    }
+  },
+  {
+    "to": [
+      "revoke"
+    ],
+    "code": 200,
+    "body": {
+      "status": "revoked"
+    }
+  },
+  {
+    "to": [
+      "record"
+    ],
+    "code": 200,
+    "body": {
+      "status": "recorded"
+    }
+  },
+  {
+    "to": [
+      "record"
+    ],
+    "code": 403,
+    "body": {
+      "status": "refused",
+      "reason": "address"
+    }
+  },
+  {
+    "to": [
+      "record"
+    ],
+    "code": 403,
+    "body": {
+      "status": "refused",
+      "reason": "ipv6-unavailable"
+    }
+  },
+  {
+    "to": [
+      "record"
+    ],
+    "code": 403,
+    "body": {
+      "status": "refused",
+      "reason": "lookup-failed"
+    }
+  },
+  {
+    "to": [
+      "record"
+    ],
+    "code": 403,
+    "body": {
+      "status": "refused",
+      "reason": "dnssec-failed"
+    }
+  },
+  {
+    "to": [
+      "record"
+    ],
+    "code": 403,
+    "body": {
+      "status": "refused",
+      "reason": "resolver-unavailable"
+    }
+  },
+  {
+    "to": [
+      "record"
+    ],
+    "code": 403,
+    "body": {
+      "status": "refused",
+      "reason": "resolver-timeout"
+    }
+  },
+  {
+    "to": [
+      "status",
+      "buy",
+      "record",
+      "revoke"
+    ],
+    "code": 403,
+    "body": {
+      "status": "refused"
+    }
+  }
+]

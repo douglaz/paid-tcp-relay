@@ -4,9 +4,9 @@ import RelayFormal.Destination
 /-!
 # One connection: WIR-6 to WIR-8, WIR-10, WIR-12, WIR-13, PAS-3, PAS-5, PAS-9, DST-2, DST-4
 
-`Unauthenticated → Authenticated → Open → Closed` is `awaiting → admitted/dialing → opened →
-closed`; the middle state is split because `DST-3` charges a dial when it starts, not when it is
-admitted. Every input arrives with its own `World` (clock, pass records, policy, DNS answers,
+`Unauthenticated → Authenticated → Open → Closed` is `awaiting/checking → admitted/dialing → opened →
+closed`. The first is split because checking an AUTH takes time and data can arrive meanwhile (`WIR-8`),
+the second because `DST-3` charges a dial when it starts, not when it is admitted. Every input arrives with its own `World` (clock, pass records, policy, DNS answers,
 pacer), so the theorems hold however those change between inputs.
 -/
 
@@ -94,21 +94,25 @@ theorem auth_failure_reveals_nothing (C : Crypto Key Id Sig) (w : World Key) (c 
 
 /-! ## The machine -/
 
-inductive Phase (Key : Type) where
+inductive Phase (Key Id Sig : Type) where
   | awaiting
+  /-- The AUTH is complete and the six checks have not finished. -/
+  | checking (ev : Event Key Id Sig)
   /-- `as` holds every answer the AUTH was accepted on; `a` is the one to dial. -/
   | admitted (k : Key) (a : Addr) (as : List Addr)
   | dialing (k : Key) (a : Addr)
   | opened (k : Key) (a : Addr)
   | closed
 
-structure Conn (Key : Type) where
-  phase : Phase Key
+structure Conn (Key Id Sig : Type) where
+  phase : Phase Key Id Sig
   /-- When the current deadline began: challenge sent, then AUTH accepted (`WIR-13`). -/
   since : Nat
 
 inductive Input (Key Id Sig : Type) where
   | auth (ev : Event Key Id Sig)
+  /-- The checks finish, on the state current at this moment. -/
+  | checked
   /-- A text frame that is not an AUTH event. -/
   | text
   | binary (bytes : List UInt8)
@@ -148,7 +152,7 @@ def Action.isData : Action → Bool
   | _ => false
 
 /-- The key an accepted connection runs under. -/
-def Phase.key? : Phase Key → Option Key
+def Phase.key? : Phase Key Id Sig → Option Key
   | .admitted k _ _ => some k
   | .dialing k _ => some k
   | .opened k _ => some k
@@ -167,7 +171,7 @@ def policyFailure (ctx : Ctx) (w : World Key) (k : Key) : Option Reason :=
 
 /-- `WIR-13`, `/v2/` only. The deadline is reached at equality, so one timer set for it is enough, and
 an input that arrives at that instant is too late. -/
-def deadlineFailure (ctx : Ctx) (w : World Key) (c : Conn Key) : Option Reason :=
+def deadlineFailure (ctx : Ctx) (w : World Key) (c : Conn Key Id Sig) : Option Reason :=
   match ctx.profile, c.phase with
   | .v2, .awaiting => if c.since + ctx.authTimeout ≤ w.now then some .auth else none
   | .v2, .admitted _ _ _ => if c.since + ctx.dialTimeout ≤ w.now then some .dial else none
@@ -175,32 +179,39 @@ def deadlineFailure (ctx : Ctx) (w : World Key) (c : Conn Key) : Option Reason :
   | _, _ => none
 
 /-- `WIR-12` policy termination and `WIR-13` expiry, decided before the input is looked at. -/
-def gate (ctx : Ctx) (w : World Key) (c : Conn Key) : Option Reason :=
+def gate (ctx : Ctx) (w : World Key) (c : Conn Key Id Sig) : Option Reason :=
   match c.phase.key? with
   | some k => (policyFailure ctx w k).or (deadlineFailure ctx w c)
   | none => deadlineFailure ctx w c
 
 /-- What termination sends: refusal JSON only before OK (`WIR-12`). A dial that succeeds in the same
 step is already a TCP connection, so it is closed rather than cancelled. -/
-def terminate (p : Phase Key) (i : Input Key Id Sig) (r : Reason) : List Action :=
+def terminate (p : Phase Key Id Sig) (i : Input Key Id Sig) (r : Reason) : List Action :=
   match p, i with
   | .opened _ _, _ => [.dropTcp, .close r.code]
   | .dialing _ _, .dialUp => [.dropTcp, .refuse r, .close r.code]
   | _, _ => [.cancelDial, .refuse r, .close r.code]
 
 /-- Effect of an input on a connection the gate let through. -/
-def handle (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (p : Phase Key)
-    (i : Input Key Id Sig) : Phase Key × List Action :=
+def handle (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (p : Phase Key Id Sig)
+    (i : Input Key Id Sig) : Phase Key Id Sig × List Action :=
   match p, i with
   -- waiting for AUTH
-  | .awaiting, .auth ev =>
-    match check C w ctx ev with
-    | .error r => (.closed, [.refuse r, .close r.code])
-    | .ok a => (.admitted ev.body.pubkey a (w.answers ctx.host), [])
+  | .awaiting, .auth ev => (.checking ev, [])
   | .awaiting, .text => (.closed, [.refuse .auth, .close 1008])
   | .awaiting, .binary _ => (.closed, [.close 1002])
   | .awaiting, .clientClose => (.closed, [.close 1000])
   | .awaiting, _ => (.awaiting, [])
+  -- AUTH received: the checks run, and anything else the client sends is early (WIR-8)
+  | .checking ev, .checked =>
+    match check C w ctx ev with
+    | .error r => (.closed, [.refuse r, .close r.code])
+    | .ok a => (.admitted ev.body.pubkey a (w.answers ctx.host), [])
+  | .checking _, .auth _ => (.closed, [.close 1002])
+  | .checking _, .text => (.closed, [.close 1002])
+  | .checking _, .binary _ => (.closed, [.close 1002])
+  | .checking _, .clientClose => (.closed, [.close 1000])
+  | .checking ev, _ => (.checking ev, [])
   -- accepted, dial not started: re-check every answer and pace at initiation (DST-3 to DST-5)
   | .admitted k a as, .startDial =>
     if admitAnswers (policyFor ctx w.policy) ctx.port as = some a then
@@ -234,12 +245,12 @@ def handle (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (p : Phase Key)
   | .closed, _ => (.closed, [])
 
 /-- The deadline clock restarts when AUTH is accepted. -/
-def nextSince (now since : Nat) : Phase Key → Phase Key → Nat
-  | .awaiting, .admitted _ _ _ => now
+def nextSince (now since : Nat) : Phase Key Id Sig → Phase Key Id Sig → Nat
+  | .checking _, .admitted _ _ _ => now
   | _, _ => since
 
-def step (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (c : Conn Key)
-    (i : Input Key Id Sig) : Conn Key × List Action :=
+def step (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (c : Conn Key Id Sig)
+    (i : Input Key Id Sig) : Conn Key Id Sig × List Action :=
   match gate ctx w c with
   | some r => (⟨.closed, c.since⟩, terminate c.phase i r)
   | none =>
@@ -248,15 +259,16 @@ def step (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (c : Conn Key)
 
 /-- Reachable connections with everything received and everything done so far, newest first. -/
 inductive Reach (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) :
-    Conn Key → List (World Key × Input Key Id Sig) → List Action → Prop where
+    Conn Key Id Sig → List (World Key × Input Key Id Sig) → List Action → Prop where
   | start : Reach C ctx t0 ⟨.awaiting, t0⟩ [] [.challenge ctx.challenge]
   | step {c ins outs} (w : World Key) (i : Input Key Id Sig) : Reach C ctx t0 c ins outs →
       Reach C ctx t0 (step C ctx w c i).1 ((w, i) :: ins) ((step C ctx w c i).2 ++ outs)
 
-/-- An AUTH already received passed all six checks for key `k` and address `a`. -/
+/-- An AUTH was received, and checks finished since then that it passed for key `k` and address `a`. -/
 def Accepted (C : Crypto Key Id Sig) (ctx : Ctx) (ins : List (World Key × Input Key Id Sig))
     (k : Key) (a : Addr) : Prop :=
-  ∃ w ev, (w, Input.auth ev) ∈ ins ∧ check C w ctx ev = .ok a ∧ ev.body.pubkey = k
+  ∃ w ev, (w, Input.checked) ∈ ins ∧ (∃ w0, (w0, Input.auth ev) ∈ ins) ∧
+    check C w ctx ev = .ok a ∧ ev.body.pubkey = k
 
 def dials (outs : List Action) : Nat := outs.countP Action.isDial
 def oks (outs : List Action) : Nat := outs.countP Action.isOk
@@ -264,8 +276,9 @@ def datas (outs : List Action) : Nat := outs.countP Action.isData
 
 /-- What each phase says about the past. -/
 def Inv (C : Crypto Key Id Sig) (ctx : Ctx) (ins : List (World Key × Input Key Id Sig))
-    (outs : List Action) : Phase Key → Prop
+    (outs : List Action) : Phase Key Id Sig → Prop
   | .awaiting => dials outs = 0 ∧ oks outs = 0 ∧ datas outs = 0
+  | .checking ev => (∃ w0, (w0, Input.auth ev) ∈ ins) ∧ dials outs = 0 ∧ oks outs = 0 ∧ datas outs = 0
   | .admitted k a _ => Accepted C ctx ins k a ∧ dials outs = 0 ∧ oks outs = 0 ∧ datas outs = 0
   | .dialing k a => Accepted C ctx ins k a ∧ Action.dial a ∈ outs ∧ dials outs = 1 ∧
       oks outs = 0 ∧ datas outs = 0
@@ -276,17 +289,17 @@ theorem Accepted.mono {C : Crypto Key Id Sig} {ctx : Ctx}
     {ins : List (World Key × Input Key Id Sig)} {k : Key} {a : Addr}
     (h : Accepted C ctx ins k a) (x : World Key × Input Key Id Sig) :
     Accepted C ctx (x :: ins) k a := by
-  obtain ⟨w, ev, hm, hc, hk⟩ := h
-  exact ⟨w, ev, List.mem_cons_of_mem _ hm, hc, hk⟩
+  obtain ⟨w, ev, hm, ⟨w0, h0⟩, hc, hk⟩ := h
+  exact ⟨w, ev, List.mem_cons_of_mem _ hm, ⟨w0, List.mem_cons_of_mem _ h0⟩, hc, hk⟩
 
 /-- Every phase implies the bounds that survive closing. -/
 theorem Inv.bounds {C : Crypto Key Id Sig} {ctx : Ctx}
-    {ins : List (World Key × Input Key Id Sig)} {outs : List Action} {p : Phase Key}
+    {ins : List (World Key × Input Key Id Sig)} {outs : List Action} {p : Phase Key Id Sig}
     (h : Inv C ctx ins outs p) : dials outs ≤ 1 ∧ oks outs ≤ dials outs := by
   cases p <;> simp only [Inv] at h <;> omega
 
 omit [DecidableEq Id] in
-theorem terminate_quiet (p : Phase Key) (i : Input Key Id Sig) (r : Reason) :
+theorem terminate_quiet (p : Phase Key Id Sig) (i : Input Key Id Sig) (r : Reason) :
     dials (terminate p i r) = 0 ∧ oks (terminate p i r) = 0 ∧ datas (terminate p i r) = 0 := by
   cases p <;> cases i <;> exact ⟨rfl, rfl, rfl⟩
 
@@ -296,24 +309,32 @@ theorem oks_append (x y : List Action) : oks (x ++ y) = oks x + oks y := List.co
 theorem datas_append (x y : List Action) : datas (x ++ y) = datas x + datas y :=
   List.countP_append
 
-theorem inv_handle (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (p : Phase Key)
+theorem inv_handle (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (p : Phase Key Id Sig)
     (i : Input Key Id Sig) (ins : List (World Key × Input Key Id Sig)) (outs : List Action)
     (h : Inv C ctx ins outs p) :
     Inv C ctx ((w, i) :: ins) ((handle C ctx w p i).2 ++ outs) (handle C ctx w p i).1 := by
   cases p with
   | awaiting =>
     cases i with
-    | auth ev =>
+    | auth ev => exact ⟨⟨w, List.mem_cons_self⟩, h⟩
+    | _ =>
+      simp only [handle, Inv, dials, oks, datas] at *
+      simp [Action.isDial, Action.isOk, h]
+  | checking ev =>
+    obtain ⟨⟨w0, hm⟩, hr⟩ := h
+    have kept : ∃ w0, (w0, Input.auth ev) ∈ (w, i) :: ins := ⟨w0, List.mem_cons_of_mem _ hm⟩
+    cases i with
+    | checked =>
       simp only [handle]
       cases hc : check C w ctx ev with
       | error r =>
         simp only [Inv, dials, oks, datas] at *
-        simp [Action.isDial, Action.isOk, h]
-      | ok a =>
-        exact ⟨⟨w, ev, List.mem_cons_self, hc, rfl⟩, h⟩
-    | _ =>
+        simp [Action.isDial, Action.isOk, hr]
+      | ok a => exact ⟨⟨w, ev, List.mem_cons_self, kept, hc, rfl⟩, hr⟩
+    | auth _ | text | binary _ | clientClose =>
       simp only [handle, Inv, dials, oks, datas] at *
-      simp [Action.isDial, Action.isOk, h]
+      simp [Action.isDial, Action.isOk, hr]
+    | _ => exact ⟨kept, hr⟩
   | admitted k a as =>
     obtain ⟨ha, hr⟩ := h
     cases i with
@@ -328,6 +349,7 @@ theorem inv_handle (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (p : Phas
           simp [Action.isDial, Action.isOk, hr]
       · simp only [Inv, dials, oks, datas] at *
         simp [Action.isDial, Action.isOk, hr]
+    | checked => exact ⟨ha.mono _, hr⟩
     | dialUp => exact ⟨ha.mono _, hr⟩
     | dialFailed => exact ⟨ha.mono _, hr⟩
     | tcpData b => exact ⟨ha.mono _, hr⟩
@@ -345,6 +367,7 @@ theorem inv_handle (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (p : Phas
       simp only [handle, dials, oks, datas] at *
       simp [List.countP_cons, Action.isDial, Action.isOk, hr]
     | startDial => exact ⟨ha.mono _, hm, hr⟩
+    | checked => exact ⟨ha.mono _, hm, hr⟩
     | tcpData b => exact ⟨ha.mono _, hm, hr⟩
     | tcpEof => exact ⟨ha.mono _, hm, hr⟩
     | tcpError => exact ⟨ha.mono _, hm, hr⟩
@@ -364,6 +387,7 @@ theorem inv_handle (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (p : Phas
       simp only [handle, dials, oks] at *
       simp [Action.isDial, Action.isOk, hr]
     | startDial => exact ⟨ha.mono _, hm, hr⟩
+    | checked => exact ⟨ha.mono _, hm, hr⟩
     | dialUp => exact ⟨ha.mono _, hm, hr⟩
     | dialFailed => exact ⟨ha.mono _, hm, hr⟩
     | tick => exact ⟨ha.mono _, hm, hr⟩
@@ -374,7 +398,7 @@ theorem inv_handle (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (p : Phas
     cases i <;> simp only [handle, Inv, dials, oks] at * <;>
       simp [Action.isDial, Action.isOk, h]
 
-theorem reach_inv (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : Conn Key)
+theorem reach_inv (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : Conn Key Id Sig)
     (ins : List (World Key × Input Key Id Sig)) (outs : List Action)
     (h : Reach C ctx t0 c ins outs) : Inv C ctx ins outs c.phase := by
   induction h with
@@ -392,7 +416,7 @@ theorem reach_inv (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : Conn Key)
 /-! ## WIR-10 and the state machine -/
 
 omit [DecidableEq Id] in
-theorem mem_terminate_not_effect {p : Phase Key} {i : Input Key Id Sig} {r : Reason} {x : Action}
+theorem mem_terminate_not_effect {p : Phase Key Id Sig} {i : Input Key Id Sig} {r : Reason} {x : Action}
     (h : x ∈ terminate p i r) : x.isDial = false ∧ x.isOk = false ∧ x.isData = false := by
   cases p <;> cases i <;> simp only [terminate, List.mem_cons, List.not_mem_nil, or_false] at h <;>
     rcases h with rfl | rfl | rfl <;> exact ⟨rfl, rfl, rfl⟩
@@ -400,7 +424,7 @@ theorem mem_terminate_not_effect {p : Phase Key} {i : Input Key Id Sig} {r : Rea
 /-- **First invariant of `WIR-10`.** A dial starts only after an AUTH already received on this
 connection passed all six checks for exactly the address being dialed; at that moment every answer
 it was accepted on and the pacer are checked again, and under `/v2/` the pass is still good. -/
-theorem no_dial_before_auth_accepted (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : Conn Key)
+theorem no_dial_before_auth_accepted (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : Conn Key Id Sig)
     (ins : List (World Key × Input Key Id Sig)) (outs : List Action)
     (h : Reach C ctx t0 c ins outs) (w : World Key) (i : Input Key Id Sig) (a : Addr)
     (hd : Action.dial a ∈ (step C ctx w c i).2) :
@@ -429,7 +453,7 @@ theorem no_dial_before_auth_accepted (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : N
           exact ⟨k, as, rfl, inv.1, (dialed_address_was_checked _ _ _ _ h1).2, h2⟩
         · simp at hd
       · simp at hd
-    | awaiting =>
+    | checking ev =>
       rw [hp] at hd
       cases i <;> simp only [handle] at hd <;> try (simp at hd; done)
       split at hd <;> simp at hd
@@ -438,7 +462,7 @@ theorem no_dial_before_auth_accepted (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : N
       cases i <;> simp [handle] at hd
 
 /-- **Second invariant of `WIR-10`.** Application bytes move, either way, only after OK. -/
-theorem no_byte_before_ok (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : Conn Key)
+theorem no_byte_before_ok (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : Conn Key Id Sig)
     (ins : List (World Key × Input Key Id Sig)) (outs : List Action)
     (h : Reach C ctx t0 c ins outs) (w : World Key) (i : Input Key Id Sig) (x : Action)
     (hx : x ∈ (step C ctx w c i).2) (data : x.isData = true) :
@@ -465,8 +489,13 @@ theorem no_byte_before_ok (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : Co
       exact hy
     | awaiting =>
       rw [hp] at hx
+      cases i <;> simp [handle] at hx
+      case text => rcases hx with rfl | rfl <;> cases data
+      all_goals (subst hx; cases data)
+    | checking ev =>
+      rw [hp] at hx
       cases i <;> simp only [handle] at hx
-      case auth ev => split at hx <;> simp at hx <;> rcases hx with rfl | rfl <;> cases data
+      case checked => split at hx <;> simp at hx <;> rcases hx with rfl | rfl <;> cases data
       all_goals (simp at hx; try (rcases hx with rfl | rfl <;> cases data))
       all_goals (subst hx; cases data)
     | admitted k a as =>
@@ -495,7 +524,7 @@ would start, no dial starts and the refusal is `address`, whichever answer was g
 theorem queued_dial_rechecks_every_answer (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key)
     (k : Key) (a b : Addr) (as : List Addr) (since : Nat) (mem : b ∈ as)
     (bad : admitTarget (policyFor ctx w.policy) ctx.port b = false)
-    (ungated : gate ctx w ⟨.admitted k a as, since⟩ = none) :
+    (ungated : gate ctx w (⟨.admitted k a as, since⟩ : Conn Key Id Sig) = none) :
     step C ctx w ⟨.admitted k a as, since⟩ .startDial =
       (⟨.closed, since⟩, [.refuse .address, .close 1008]) := by
   have := dns_any_forbidden_answer_refused _ ctx.port as b mem bad
@@ -504,7 +533,7 @@ theorem queued_dial_rechecks_every_answer (C : Crypto Key Id Sig) (ctx : Ctx) (w
 /-- `WIR-12`: a dial that succeeds is either acknowledged or closed, also when it completes in the step
 that ends the connection, or after it. -/
 theorem completed_dial_opened_or_dropped (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key)
-    (c : Conn Key) (started : (∃ k a, c.phase = .dialing k a) ∨ c.phase = .closed) :
+    (c : Conn Key Id Sig) (started : (∃ k a, c.phase = .dialing k a) ∨ c.phase = .closed) :
     Action.ok ∈ (step C ctx w c .dialUp).2 ∨ Action.dropTcp ∈ (step C ctx w c .dialUp).2 := by
   rcases started with ⟨k, a, hp⟩ | hp
   · unfold step
@@ -514,13 +543,13 @@ theorem completed_dial_opened_or_dropped (C : Crypto Key Id Sig) (ctx : Ctx) (w 
       cases hv : ctx.profile <;> simp [gate, deadlineFailure, hp, hv, Phase.key?]
     simp [step, hg, hp, handle]
 
-/-- OK means "authorized and connected": it is sent only from a started dial to an address that an
-accepted AUTH obtained. -/
-theorem ok_only_after_dial (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : Conn Key)
+/-- OK means "authorized and connected": it is sent only in the step where a started dial reports that
+TCP is up, and that dial went to an address an accepted AUTH obtained. -/
+theorem ok_only_after_dial (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : Conn Key Id Sig)
     (ins : List (World Key × Input Key Id Sig)) (outs : List Action)
     (h : Reach C ctx t0 c ins outs) (w : World Key) (i : Input Key Id Sig)
     (hx : Action.ok ∈ (step C ctx w c i).2) :
-    ∃ k a, c.phase = .dialing k a ∧ Accepted C ctx ins k a ∧ Action.dial a ∈ outs := by
+    ∃ k a, c.phase = .dialing k a ∧ i = .dialUp ∧ Accepted C ctx ins k a ∧ Action.dial a ∈ outs := by
   have inv := reach_inv C ctx t0 c ins outs h
   unfold step at hx
   cases hg : gate ctx w c with
@@ -533,9 +562,10 @@ theorem ok_only_after_dial (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : C
     simp only at hx
     cases hp : c.phase with
     | dialing k a =>
-      rw [hp] at inv
-      exact ⟨k, a, rfl, inv.1, inv.2.1⟩
-    | awaiting =>
+      rw [hp] at inv hx
+      have up : i = .dialUp := by cases i <;> simp [handle] at hx ⊢
+      exact ⟨k, a, rfl, up, inv.1, inv.2.1⟩
+    | checking ev =>
       rw [hp] at hx
       cases i <;> simp only [handle] at hx <;> try (simp at hx; done)
       split at hx <;> simp at hx
@@ -549,7 +579,7 @@ theorem ok_only_after_dial (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : C
       cases i <;> simp [handle] at hx
 
 /-- One connection starts at most one dial and sends at most one OK, over its whole life. -/
-theorem at_most_one_dial_and_ok (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : Conn Key)
+theorem at_most_one_dial_and_ok (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : Conn Key Id Sig)
     (ins : List (World Key × Input Key Id Sig)) (outs : List Action)
     (h : Reach C ctx t0 c ins outs) : dials outs ≤ 1 ∧ oks outs ≤ 1 := by
   have := (reach_inv C ctx t0 c ins outs h).bounds
@@ -557,7 +587,7 @@ theorem at_most_one_dial_and_ok (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (
 
 /-- A challenge is spent by the first AUTH frame, valid or not: the connection never waits for
 AUTH again. -/
-theorem challenge_is_single_use (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (c : Conn Key)
+theorem challenge_is_single_use (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (c : Conn Key Id Sig)
     (i : Input Key Id Sig) (spent : c.phase ≠ .awaiting ∨ ∃ ev, i = .auth ev) :
     (step C ctx w c i).1.phase ≠ .awaiting := by
   unfold step
@@ -569,8 +599,10 @@ theorem challenge_is_single_use (C : Crypto Key Id Sig) (ctx : Ctx) (w : World K
     | awaiting =>
       rcases spent with h | ⟨ev, rfl⟩
       · exact absurd hp h
-      · simp only [handle]
-        split <;> simp
+      · simp [handle]
+    | checking ev =>
+      cases i <;> simp only [handle] <;> try (simp; done)
+      split <;> simp
     | admitted k a as =>
       cases i <;> simp only [handle] <;> try (simp; done)
       repeat' split
@@ -579,7 +611,7 @@ theorem challenge_is_single_use (C : Crypto Key Id Sig) (ctx : Ctx) (w : World K
 
 /-- Closed is terminal: no OK, dial, refusal or byte follows. All that can still happen is dropping
 a dial that succeeds late (`WIR-12`). -/
-theorem closed_is_terminal (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (c : Conn Key)
+theorem closed_is_terminal (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (c : Conn Key Id Sig)
     (i : Input Key Id Sig) (hc : c.phase = .closed) :
     (step C ctx w c i).1.phase = .closed ∧ ∀ x ∈ (step C ctx w c i).2, x = .dropTcp := by
   have hg : gate ctx w c = none := by
@@ -590,7 +622,7 @@ theorem closed_is_terminal (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (
   cases i <;> simp [handle]
 
 /-- `WIR-7`: every refusal closes the connection in the same step with that reason's code. -/
-theorem refusal_closes_with_code (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (c : Conn Key)
+theorem refusal_closes_with_code (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (c : Conn Key Id Sig)
     (i : Input Key Id Sig) (r : Reason) (hr : Action.refuse r ∈ (step C ctx w c i).2) :
     (step C ctx w c i).1.phase = .closed ∧ Action.close r.code ∈ (step C ctx w c i).2 := by
   unfold step at hr ⊢
@@ -605,10 +637,13 @@ theorem refusal_closes_with_code (C : Crypto Key Id Sig) (ctx : Ctx) (w : World 
     cases hp : c.phase with
     | awaiting =>
       rw [hp] at hr
+      cases i <;> simp [handle] at hr ⊢
+      subst hr; rfl
+    | checking ev =>
+      rw [hp] at hr
       cases i <;> simp only [handle] at hr ⊢ <;> try (simp at hr; done)
-      · split at hr <;> simp at hr
-        next => simp [hr]
-      · simp at hr; subst hr; simp [Reason.code]
+      split at hr <;> simp at hr
+      next => simp [hr]
     | admitted k a as =>
       rw [hp] at hr
       cases i <;> simp only [handle] at hr ⊢ <;> try (simp at hr; done)
@@ -623,24 +658,26 @@ theorem refusal_closes_with_code (C : Crypto Key Id Sig) (ctx : Ctx) (w : World 
       rw [hp] at hr
       cases i <;> simp [handle] at hr
 
-/-- `/v2/`, `WIR-12`: any client data after accepted AUTH and before OK closes with 1002, sends no
-refusal JSON, starts nothing and forwards nothing. -/
+/-- Both profiles, `WIR-8` and `WIR-12`: any client data, text included, after the AUTH message and
+before OK closes with 1002, sends no refusal JSON, starts nothing and forwards nothing, whether or not
+the checks have finished. -/
 theorem early_client_data_closes_1002 (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key)
-    (c : Conn Key) (i : Input Key Id Sig) (k : Key) (a : Addr)
-    (pending : (∃ as, c.phase = .admitted k a as) ∨ c.phase = .dialing k a) (pass_ok : gate ctx w c = none)
+    (c : Conn Key Id Sig) (i : Input Key Id Sig)
+    (pending : (∃ ev, c.phase = .checking ev) ∨ (∃ k a as, c.phase = .admitted k a as) ∨
+      ∃ k a, c.phase = .dialing k a) (pass_ok : gate ctx w c = none)
     (data : i = .text ∨ (∃ b, i = .binary b) ∨ ∃ ev, i = .auth ev) :
     (step C ctx w c i).1.phase = .closed ∧
       ((step C ctx w c i).2 = [.close 1002] ∨ (step C ctx w c i).2 = [.cancelDial, .close 1002]) := by
   unfold step
   rw [pass_ok]
-  rcases pending with ⟨as, hp⟩ | hp <;> rw [hp] <;>
+  rcases pending with ⟨_, hp⟩ | ⟨_, _, _, hp⟩ | ⟨_, _, hp⟩ <;> rw [hp] <;>
     rcases data with rfl | ⟨b, rfl⟩ | ⟨ev, rfl⟩ <;> simp [handle]
 
 /-! ## Destination policy per profile -/
 
 /-- Both profiles, `DST-4`: an address is dialed only while the self inventory is current and the
 address is public unicast and not the relay's own, with no help from any `/v2/` option. -/
-theorem dialed_address_meets_dst4 (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : Conn Key)
+theorem dialed_address_meets_dst4 (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : Conn Key Id Sig)
     (ins : List (World Key × Input Key Id Sig)) (outs : List Action)
     (h : Reach C ctx t0 c ins outs) (w : World Key) (i : Input Key Id Sig) (a : Addr)
     (hd : Action.dial a ∈ (step C ctx w c i).2) :
@@ -657,7 +694,7 @@ theorem dialed_address_meets_dst4 (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat)
 /-- `/v2/`, `DST-2` and `DST-4`: nothing is dialed outside the declared port and family coverage, in
 an excluded environment range, or while the environment inventory is not current. -/
 theorem v2_dial_respects_options (C : Crypto Key Id Sig) (ctx : Ctx) (hv : ctx.profile = .v2)
-    (t0 : Nat) (c : Conn Key) (ins : List (World Key × Input Key Id Sig)) (outs : List Action)
+    (t0 : Nat) (c : Conn Key Id Sig) (ins : List (World Key × Input Key Id Sig)) (outs : List Action)
     (h : Reach C ctx t0 c ins outs) (w : World Key) (i : Input Key Id Sig) (a : Addr)
     (hd : Action.dial a ∈ (step C ctx w c i).2) :
     w.policy.coversPort ctx.port = true ∧ w.policy.envCurrent = true ∧
@@ -682,7 +719,7 @@ theorem v2_dial_respects_options (C : Crypto Key Id Sig) (ctx : Ctx) (hv : ctx.p
 every input, so a `/v1/` connection is never refused because of one. -/
 theorem v1_step_ignores_options (C : Crypto Key Id Sig) (ctx : Ctx) (hv : ctx.profile = .v1)
     (w : World Key) (p : Policy) (same : p.withoutOptions = w.policy.withoutOptions)
-    (c : Conn Key) (i : Input Key Id Sig) :
+    (c : Conn Key Id Sig) (i : Input Key Id Sig) :
     step C ctx { w with policy := p } c i = step C ctx w c i := by
   have hp : policyFor ctx p = policyFor ctx w.policy := by simp [policyFor, hv, same]
   have hc : ∀ ev, check C { w with policy := p } ctx ev = check C w ctx ev := fun ev => by
@@ -700,7 +737,7 @@ theorem v1_step_ignores_options (C : Crypto Key Id Sig) (ctx : Ctx) (hv : ctx.pr
 missing, expired, revoked or retired, or no longer records the host. This is the set's own "no
 unpaid forwarding" rule. -/
 theorem v2_no_effect_without_live_pass (C : Crypto Key Id Sig) (ctx : Ctx) (hv : ctx.profile = .v2)
-    (t0 : Nat) (c : Conn Key) (ins : List (World Key × Input Key Id Sig)) (outs : List Action)
+    (t0 : Nat) (c : Conn Key Id Sig) (ins : List (World Key × Input Key Id Sig)) (outs : List Action)
     (h : Reach C ctx t0 c ins outs) (w : World Key) (i : Input Key Id Sig) (x : Action)
     (hx : x ∈ (step C ctx w c i).2) (eff : x.isDial = true ∨ x.isOk = true ∨ x.isData = true) :
     ∃ k p, c.phase.key? = some k ∧ w.passes k = some p ∧ p.liveAt w.now = true ∧
@@ -739,7 +776,7 @@ theorem v2_no_effect_without_live_pass (C : Crypto Key Id Sig) (ctx : Ctx) (hv :
 
 /-- `/v2/`: the first input at or after expiry closes the connection. -/
 theorem v2_expiry_terminates (C : Crypto Key Id Sig) (ctx : Ctx) (hv : ctx.profile = .v2)
-    (c : Conn Key) (k : Key) (hk : c.phase.key? = some k) (w : World Key) (p : Pass)
+    (c : Conn Key Id Sig) (k : Key) (hk : c.phase.key? = some k) (w : World Key) (p : Pass)
     (hp : w.passes k = some p) (expired : p.expiry ≤ w.now) (i : Input Key Id Sig) :
     (step C ctx w c i).1.phase = .closed ∧ Action.close 1008 ∈ (step C ctx w c i).2 := by
   have hl : p.liveAt w.now = false := by
@@ -750,20 +787,21 @@ theorem v2_expiry_terminates (C : Crypto Key Id Sig) (ctx : Ctx) (hv : ctx.profi
   rw [hg]
   cases c.phase <;> cases i <;> simp [terminate, Reason.code]
 
-/-- Both profiles, `PAS-5`: the first input after revocation closes the connection. -/
-theorem revocation_terminates (C : Crypto Key Id Sig) (ctx : Ctx) (c : Conn Key) (k : Key)
+/-- Both profiles, `PAS-5`: the first input after revocation closes the connection with 1008. -/
+theorem revocation_terminates (C : Crypto Key Id Sig) (ctx : Ctx) (c : Conn Key Id Sig) (k : Key)
     (hk : c.phase.key? = some k) (w : World Key) (p : Pass) (hp : w.passes k = some p)
     (revoked : p.revoked = true) (i : Input Key Id Sig) :
-    (step C ctx w c i).1.phase = .closed := by
+    (step C ctx w c i).1.phase = .closed ∧ Action.close 1008 ∈ (step C ctx w c i).2 := by
   have hg : gate ctx w c = some .pass := by
     cases hv : ctx.profile <;> simp [gate, hk, policyFailure, hv, hp, revoked, Pass.liveAt]
   unfold step
   rw [hg]
+  cases c.phase <;> cases i <;> simp [terminate, Reason.code]
 
 /-- `/v2/`, `WIR-13`: neither an unauthenticated connection nor a pending dial outlives its
 deadline. The first input at the deadline, a timer tick included, closes it. -/
 theorem v2_deadlines_enforced (C : Crypto Key Id Sig) (ctx : Ctx) (hv : ctx.profile = .v2)
-    (c : Conn Key) (w : World Key) (i : Input Key Id Sig)
+    (c : Conn Key Id Sig) (w : World Key) (i : Input Key Id Sig)
     (late : (c.phase = .awaiting ∧ c.since + ctx.authTimeout ≤ w.now) ∨
       ((∃ k a, (∃ as, c.phase = .admitted k a as) ∨ c.phase = .dialing k a) ∧
         c.since + ctx.dialTimeout ≤ w.now)) :
@@ -816,14 +854,18 @@ def toyEvent (v : Profile) : Event Nat (Body Nat) (Nat × Body Nat) :=
 /-- AUTH, dial, OK all complete in both profiles, so the safety theorems are not vacuous. -/
 theorem open_is_reachable (v : Profile) :
     ∃ ins outs, Reach toy (toyCtx v) 0 ⟨.opened 7 toyAddr, 0⟩ ins outs := by
-  have e1 : step toy (toyCtx v) (toyWorld 0) ⟨.awaiting, 0⟩ (.auth (toyEvent v)) =
+  have e0 : step toy (toyCtx v) (toyWorld 0) ⟨.awaiting, 0⟩ (.auth (toyEvent v)) =
+      (⟨.checking (toyEvent v), 0⟩, []) := by cases v <;> rfl
+  have e1 : step toy (toyCtx v) (toyWorld 0) ⟨.checking (toyEvent v), 0⟩ .checked =
       (⟨.admitted 7 toyAddr [toyAddr], 0⟩, []) := by cases v <;> rfl
   have e2 : step toy (toyCtx v) (toyWorld 0) ⟨.admitted 7 toyAddr [toyAddr], 0⟩ .startDial =
       (⟨.dialing 7 toyAddr, 0⟩, [.dial toyAddr]) := by cases v <;> rfl
   have e3 : step toy (toyCtx v) (toyWorld 0) ⟨.dialing 7 toyAddr, 0⟩ .dialUp =
       (⟨.opened 7 toyAddr, 0⟩, [.ok]) := by cases v <;> rfl
-  have r1 := Reach.step (toyWorld 0) (.auth (toyEvent v)) (Reach.start (C := toy)
+  have r0 := Reach.step (toyWorld 0) (.auth (toyEvent v)) (Reach.start (C := toy)
     (ctx := toyCtx v) (t0 := 0))
+  rw [e0] at r0
+  have r1 := Reach.step (toyWorld 0) .checked r0
   rw [e1] at r1
   have r2 := Reach.step (toyWorld 0) .startDial r1
   rw [e2] at r2
@@ -844,7 +886,7 @@ theorem options_refuse_under_v2_only :
   rcases hp with rfl | rfl | rfl | rfl <;> exact ⟨rfl, rfl⟩
 
 /-- Finding A-11: under `/v1/` a connection opened before expiry forwards bytes at every later time,
-however long ago the pass ran out. -/
+however long ago the pass ran out, as `PAS-9` now says it may. -/
 theorem v1_forwards_after_expiry (bytes : List UInt8) (later : Nat) (_past : 1000 ≤ later) :
     ∃ c ins outs, Reach toy (toyCtx .v1) 0 c ins outs ∧
       Action.toTcp bytes ∈ (step toy (toyCtx .v1) (toyWorld later) c (.binary bytes)).2 := by
@@ -855,8 +897,8 @@ theorem v1_forwards_after_expiry (bytes : List UInt8) (later : Nat) (_past : 100
   rw [this]
   exact List.mem_singleton.mpr rfl
 
-/-- Finding A-15: `/v1/` has no AUTH deadline, so a silent connection is held at every later
-time. -/
+/-- Finding A-15: `/v1/` demands no AUTH deadline, so a relay that does not use `WIR-13`'s allowance
+holds a silent connection at every later time. -/
 theorem v1_unauthenticated_occupancy_unbounded (later : Nat) :
     (step toy (toyCtx .v1) (toyWorld later) ⟨.awaiting, 0⟩ .tick).1.phase = .awaiting := rfl
 

@@ -3,9 +3,8 @@ import RelayFormal.Pacing
 /-!
 # Aligned windows are not enough (DST-3)
 
-`DST-3` says "at most `relay.window_cap` dials to one destination per `relay.window`" without saying
-whether windows slide. `Pacing.lean` proves the sliding reading. This module shows what the other
-common implementation, one counter per aligned bucket, lets through.
+`DST-3` says "The window slides", which `Pacing.lean` proves of its pacer. This module is the reason:
+it shows what the other common implementation, one counter per aligned bucket, lets through.
 -/
 
 namespace RelayFormal.Pacing

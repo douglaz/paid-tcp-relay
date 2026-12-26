@@ -27,7 +27,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # The highest number ever minted per namespace. Without it, deleting the last requirement
 # leaves no gap. Raise it in the commit that mints an id; never lower it.
-HIGH_WATER = {"OVR": 6, "WIR": 14, "PAS": 10, "DST": 8, "OPR": 10, "CNF": 21}
+HIGH_WATER = {"OVR": 6, "WIR": 20, "PAS": 11, "DST": 8, "OPR": 10, "CNF": 23}
 NAMESPACES = list(HIGH_WATER)
 NS = "|".join(NAMESPACES)
 

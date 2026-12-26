@@ -9,8 +9,20 @@ auth_skew = "10m"          # AUTH event created_at must be within this of the re
 min_spacing = "1s"         # per recorded host, all ports: minimum interval between dials (DST-3)
 window = "15m"             # per recorded host, all ports: the pacing window (DST-3)
 window_cap = 200           # per recorded host, all ports: dials allowed per window (DST-3)
-# max_destinations         # per pass, recorded destinations allowed: undecided (F5, PAS-8)
-# pass_expiry              # per pass, default lifetime from purchase: undecided (F5, PAS-8)
 
-auth_timeout = "30s"      # placeholder; challenge to complete AUTH, /v2/ only (WIR-13)
-dial_timeout = "15s"      # placeholder; accepted AUTH through OK, /v2/ only (WIR-13)
+# Decided defaults for what a pass is sold with, not placeholders. An operator may set others and
+# publishes the ones in force before purchase (PAS-8, WIR-19).
+# Four hosts cover one holder's own few machines, with room to replace one without buying again. More
+# would sell a wider view of other people's hosts for the same price (DST-8, ADR-0003).
+max_destinations = 4       # per pass, recorded hosts allowed (PAS-8)
+# A month keeps purchases rare for a holder and ends a forgotten or leaked key's access without anyone
+# acting. Nothing renews a pass, so this is also how often a holder pays and records again (PAS-11).
+pass_expiry = "30d"        # per pass, lifetime from settlement (PAS-8)
+
+auth_timeout = "30s"      # placeholder; challenge to complete AUTH, required under /v2/ (WIR-13)
+dial_timeout = "15s"      # placeholder; accepted AUTH through OK, required under /v2/ (WIR-13)
+dns_timeout = "3s"        # placeholder; one DNS destination's lookup, before any dial (DST-5)
+auth_max_bytes = 65536    # one AUTH message, all fragments; an honest one is far smaller (WIR-5)
+
+control_max_bytes = 8192          # one control event, the whole POST body (WIR-15)
+control_answer_max_bytes = 16384  # one answer; a client may stop reading there (WIR-15)

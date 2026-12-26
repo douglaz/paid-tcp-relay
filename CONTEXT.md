@@ -25,7 +25,7 @@ _Avoid_: user, account, operator (which of two)
 
 **Relay key**:
 A secp256k1 keypair, one per purchase, whose public half the relay binds a pass to and whose
-private half signs the AUTH, a destination record and a revocation (`PAS-2`). How the holder
+private half signs the AUTH and every control event (`PAS-2`). How the holder
 derives it is the holder's; tau-web derives one per pass from its seed.
 _Avoid_: credential, token, "the npub"
 
@@ -34,6 +34,19 @@ The relay's record for one relay key: recorded destinations, expiry, pacing (`PA
 is bought (`PAS-1`) or hand-recorded (`PAS-6`). The relay remembers it; the holder never
 holds it. Nothing bearer.
 _Avoid_: token, ticket, session, subscription (lnrent's word for something else)
+
+**Control event**:
+A signed event that buys a pass, asks for its state, records a host or revokes, sent to `/pass`
+over HTTPS and never on a connection (`WIR-16`).
+_Avoid_: API call, request token
+
+**Terms**:
+The four things a purchase signs: operator, price, length and destination cap (`WIR-19`). What else a
+relay publishes about itself is its limits, which nobody signs.
+
+**Quote**:
+One invoice and the terms it was issued under, held for one key until it is paid or lapses
+(`PAS-11`).
 
 **Destination**:
 A host and a port a connection asks for, in the URL path (`WIR-1`). For destination recording,
@@ -77,7 +90,8 @@ refuse service (`OVR-2`, `OPR-9`). The relay never holds or checks a pin.
 
 **Reason**:
 The one-word member of a refusal frame: `auth`, `pass`, `destination`, `address`, `pace`, or
-`dial` (`WIR-7`). Closed set; a new reason is a new protocol revision (`WIR-3`).
+`dial` (`WIR-7`). Closed set; a new reason is a new protocol revision (`WIR-3`). The control exchange
+has its own reasons (`WIR-18`), which never appear in a refusal frame.
 
 **Publisher discovery key**:
 The publisher's long-lived public signing identity for public relay announcements, separate from every holder's relay key (`WIR-14`, `OPR-10`).

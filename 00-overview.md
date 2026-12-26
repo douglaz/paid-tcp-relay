@@ -39,7 +39,8 @@ defects are recorded in that implementation's repository against the identifiers
 requirement no implementation satisfies is still a requirement.
 
 **OVR-6** Every surface a second implementation must match — the WebSocket URL grammar, the
-three handshake frames, the refusal reasons and close codes, and what a pass records — MUST be
+three handshake frames, the refusal reasons and close codes, the control exchange, and what a pass
+records — MUST be
 reproducible from `01-wire-protocol.md`, `02-pass.md` and `fixtures/` alone. Interoperability
 between a relay, a client library and a consumer rests on those; nothing else here is required
 for two implementations to interoperate.
@@ -48,7 +49,7 @@ for two implementations to interoperate.
 
 | | |
 |---|---|
-| [`01-wire-protocol.md`](./01-wire-protocol.md) | The URL, the three frames, the check order, the two invariants |
+| [`01-wire-protocol.md`](./01-wire-protocol.md) | The URL, the three frames, the check order, the two invariants, the control exchange |
 | [`02-pass.md`](./02-pass.md) | What is bought, what the key proves, what the relay remembers |
 | [`03-destination-policy.md`](./03-destination-policy.md) | What a pass may reach, and what no pass ever reaches |
 | [`04-operation.md`](./04-operation.md) | Who runs it, what it retains, what it learns, and its timing |

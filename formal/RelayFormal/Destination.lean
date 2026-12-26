@@ -84,8 +84,9 @@ def v4Table : List Cidr :=
   , ⟨ip 224 0 0 0, 28⟩      -- multicast
   , ⟨ip 240 0 0 0, 28⟩ ]    -- reserved, limited broadcast
 
-/-- Metadata endpoints refused by exact address. The last one is globally routable by every
-address table, so only an explicit entry refuses it (finding A-03). -/
+/-- `DST-4`'s explicit list of metadata endpoints, IPv4 only, with four known ones standing in for the entries an
+operator maintains. The last one is globally routable by every address table, so only an explicit entry
+refuses it (finding A-03). -/
 def metadata4 : List Nat :=
   [ip 169 254 169 254, ip 100 100 100 200, ip 192 0 0 192, ip 168 63 129 16]
 
@@ -476,8 +477,8 @@ theorem uncovered_port_refused (p : Policy) (port : Nat) (a : Addr)
 
 /-! ## DNS answers (`DST-5`, `WIR-11`) -/
 
-/-- All answers must be admitted; the first is dialed. An empty answer is refused here, which is
-this model's reading of a case the set leaves open (finding A-12). -/
+/-- All answers must be admitted; the first is dialed. A name that yields no answer is the empty list,
+which `DST-5` refuses as `address` (finding A-12). -/
 def admitAnswers (p : Policy) (port : Nat) : List Addr → Option Addr
   | [] => none
   | a :: rest => if (a :: rest).all (admitTarget p port) then some a else none
@@ -607,7 +608,8 @@ theorem registry_only_admits_forbidden_classes :
     registryAdmits registry6 (hex2 0xfec0 0 + 1) = true := by
   decide
 
-/-- Finding A-03: a cloud metadata endpoint at a public address passes every address table. -/
+/-- Finding A-03, why the rule is needed: a cloud metadata endpoint at a public address passes every
+address table. -/
 theorem registry_only_admits_public_metadata_endpoint :
     registryAdmits registry4 (ip 168 63 129 16) = true ∧
     v4Table.any (·.has (ip 168 63 129 16)) = false := by

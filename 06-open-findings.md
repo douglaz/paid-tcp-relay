@@ -21,11 +21,9 @@ the Buyer buys a pass and the operator records the endpoint against it. Both req
 recording message of `F2`. lnrent's `PRV-37` states what lnrent supplies — the Buyer's key, the
 unit, and when the grant ends — and waits on this.
 
-**F2. OPEN — the purchase, recording and revocation messages.** (`PAS-1`, `PAS-4`, `PAS-5`,
-`WIR-11`.) v1 carries the handshake only. The `402` exchange, the signed recording message and
-the signed revocation message have a described shape and no wire: no paths, no bodies, no
-error answers, no fixtures. Until they land, every pass is hand-recorded (`PAS-6`) and the purchase, recording and revocation items of `05-conformance-checklist.md` cannot be
-demonstrated end to end.
+**F2. CLOSED — the purchase, recording and revocation messages.** (`PAS-1`, `PAS-4`, `PAS-5`,
+`WIR-11`.) These had a described shape and no wire. `WIR-15` to `WIR-20` are the wire, `PAS-11` settles
+what a key can buy, `fixtures/control/` holds the vectors, and `ADR-0006` records what was rejected.
 
 **F3. OPEN — multiplexing.** (`WIR-11`.) One WebSocket carries one TCP stream. A consumer that
 opens several sessions to one destination opens several sockets, each paying the handshake and
@@ -42,12 +40,9 @@ formal layer in `formal/`, which proves these properties against the identifiers
 `AUDIT_VS_SPEC.md` lists what the proofs leave out, and this set's prose is authoritative. What
 stays open is whether tau-web retires its module, which is tau-web's to decide.
 
-**F5. OPEN — a pass's default bounds: its destination cap and its expiry.** (`PAS-8`, `DST-3`.)
-A pass's recorded destinations are "capped in number" and a pass runs "until it expires", and no
-default figure is named for either. The cap is an anti-abuse bound of the same family as pacing;
-the expiry is what a purchase buys. Both belong in `bundle/timing.toml` with a rationale, where
-`max_destinations` and `pass_expiry` stand commented out until the relay's owner decides them. An
-implementation picks neither figure on this set's behalf.
+**F5. CLOSED — a pass's default bounds: its destination cap and its expiry.** (`PAS-8`, `DST-3`.)
+Neither had a figure. `relay.max_destinations` and `relay.pass_expiry` in `bundle/timing.toml` now
+carry them with their rationale, as defaults an operator may change and must publish.
 
 **F6. OPEN — a rentable relay.** (`OPR-3`, `PAS-7`.) tau-web's ADR 0019 kept "a rentable relay
 remains a candidate lnrent tenant for later": a relay sold as a service through lnrent's
