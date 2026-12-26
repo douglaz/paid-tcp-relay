@@ -155,6 +155,14 @@ class Gates(unittest.TestCase):
         self.edit("00-overview.md", lambda t: t + f'\n`OVR-1` says "{quote}".\n')
         self.assertRejects("check_citations", "attributes to OVR-1 a phrase OVR-1 does not contain")
 
+    def test_citation_gate_ignores_an_adr_named_only_inside_a_quote(self):
+        own = "reachable on **any port**, never on one port alone (`ADR-0003`)"  # DST-2's words
+        other = "the port restriction made it **smaller**"  # ADR-0003's
+        self.edit("00-overview.md", lambda t: t + f'\n`DST-2` says "{own}".\n')
+        self.assertPasses("check_citations")
+        self.edit("00-overview.md", lambda t: t + f'\n`DST-2` says "{own}" and "{other}".\n')
+        self.assertRejects("check_citations", '"the port restriction made it smaller"')
+
     def test_citation_gate_checks_a_quote_containing_a_historical_word(self):
         self.edit("00-overview.md", lambda t: t + '\n`OVR-1` says "a retired pass is still good".\n')
         self.assertRejects("check_citations", '"a retired pass is still good"')
@@ -180,9 +188,15 @@ class Gates(unittest.TestCase):
     def test_coverage_gate_rejects_trading_one_uncovered_requirement_for_another(self):
         item = "- [ ] **CNF-1** The implementation"
         self.replace("05-conformance-checklist.md", item, "- [ ] **CNF-1** (`WIR-11`) The implementation")
-        self.assertPasses("check_coverage")  # a listed requirement may gain its item
         self.edit("00-overview.md", lambda t: t + "\n**OVR-7** Cited by nothing.\n")
         self.assertRejects("check_coverage", "FAIL: newly uncovered: OVR-7")
+
+    def test_coverage_gate_makes_new_coverage_shrink_the_baseline(self):
+        self.assertPasses("check_coverage")
+        self.replace("05-conformance-checklist.md", "- [ ] **CNF-1** ", "- [ ] **CNF-1** (`WIR-11`) ")
+        self.assertRejects("check_coverage", "FAIL: no longer uncovered, drop from the baseline: WIR-11")
+        self.replace("tools/coverage-baseline.json", '"DST-8",\n    "WIR-11"', '"DST-8"')
+        self.assertPasses("check_coverage")
 
     def test_timing_gate_rejects_a_figure_no_document_cites_and_a_citation_with_no_figure(self):
         self.assertPasses("check_timing")
@@ -197,6 +211,31 @@ class Gates(unittest.TestCase):
                 self.assertRejects("check_timing", "is not a positive integer or duration")
                 self.replace("bundle/timing.toml", new, old)
 
+    def test_timing_gate_rejects_a_figure_of_the_wrong_kind(self):
+        for name, old, new, kind in (("window_cap", "200", '"200s"', "an integer count"),
+                                     ("window", '"15m"', "900", "a duration string"),
+                                     ("auth_timeout", '"30s"', "30", "a duration string")):
+            with self.subTest(name):
+                self.replace("bundle/timing.toml", f"\n{name} = {old}", f"\n{name} = {new}")
+                shown = new.replace('"', "'")
+                self.assertRejects("check_timing", f"FAIL relay.{name} = {shown} is not {kind}")
+                self.replace("bundle/timing.toml", f"\n{name} = {new}", f"\n{name} = {old}")
+
+    def test_timing_gate_reads_only_the_one_live_lean_definition(self):
+        path = "formal/RelayFormal/Pacing.lean"
+        good = "def specParams : Params := ⟨1, 900, 200, by decide⟩"
+        drifted = "def specParams : Params := { spacing := 1, window := 900, cap := 201, spacing_le := by decide }"
+        for stale in (f"-- {good}", f"/- old /- nested -/ {good} -/", f'def note := "/-"\n-- {good}',
+                      f'def note := "{good}"'):
+            with self.subTest(stale):
+                self.replace(path, good, f"{stale}\n{drifted}")
+                self.assertRejects("check_timing", f"FAIL {path} copies min_spacing, window, window_cap as []")
+                self.replace(path, f"{stale}\n{drifted}", f"{stale}\n{good}")
+                self.assertPasses("check_timing")
+                self.replace(path, f"{stale}\n{good}", good)
+        self.replace(path, good, f"{good}\n{good}")
+        self.assertRejects("check_timing", f"FAIL {path} copies")
+
     def test_timing_gate_rejects_a_lean_copy_that_drifts(self):
         for path, old, new in (("Pacing", "⟨1, 900, 200,", "⟨1, 900, 201,"),
                                ("Session", "dialTimeout := 15", "dialTimeout := 16")):
@@ -209,6 +248,16 @@ class Gates(unittest.TestCase):
     def test_obligation_gate_reads_past_a_dot_inside_a_name(self):
         self.edit("00-overview.md", lambda t: t + "\n**OVR-7** `OPR-1` MUST apply `relay.no_such_cap`.\n")
         self.assertRejects("check_obligations", "mentions none of: no_such_cap")
+
+    def test_obligation_gate_wants_the_whole_name_in_the_target(self):
+        duty = "\n**OVR-7** `OVR-8` MUST apply `relay.window_cap`.\n\n**OVR-8** Apply `%s`.\n"
+        for name in ("global_window_cap", "relay.window_cap_max"):
+            with self.subTest(name):
+                self.edit("00-overview.md", lambda t: t + duty % name)
+                self.assertRejects("check_obligations", "mentions none of: window_cap")
+                self.replace("00-overview.md", duty % name, "")
+        self.edit("00-overview.md", lambda t: t + duty % "relay.window_cap")
+        self.assertPasses("check_obligations")
 
     def test_obligation_gate_tracks_four_letter_names(self):
         self.edit("00-overview.md", lambda t: t + "\n**OVR-7** `OPR-8` MUST check the `dial`.\n")

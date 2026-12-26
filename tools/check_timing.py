@@ -5,8 +5,9 @@ Rules cite a cadence or cap by name and `bundle/timing.toml` alone holds the num
 so nothing else notices when the two part. This gate checks that:
 
   * the `[relay]` keys are exactly the `relay.<name>` figures the root documents cite
+  * every figure is of its key's kind: `200` and `"200s"` are one number and two different rules
   * every figure is positive: a zero cap or timeout parses, and turns the relay or the bound off
-  * the figures copied into the Lean companion are the bundle's
+  * the figures copied into the Lean companion are the bundle's, in one live definition each
 
 Conflict markers in `bundle/` are check_ids.py's.
 
@@ -23,6 +24,17 @@ BUNDLE = "bundle/timing.toml"
 CITED_RE = re.compile(r"`relay\.([a-z_0-9]+)`")
 SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
+# What each figure is. A new key is added here in the commit that defines it.
+COUNT, DURATION = "an integer count", 'a duration string such as "30s"'
+KINDS = {
+    "auth_skew": DURATION,
+    "min_spacing": DURATION,
+    "window": DURATION,
+    "window_cap": COUNT,
+    "auth_timeout": DURATION,
+    "dial_timeout": DURATION,
+}
+
 # Where formal/ copies figures, in seconds: file -> (pattern, the names it captures in order).
 LEAN = {
     "formal/RelayFormal/Pacing.lean": (
@@ -32,6 +44,21 @@ LEAN = {
         r"authSkew := (\d+)\s+authTimeout := (\d+)\s+dialTimeout := (\d+)",
         ("auth_skew", "auth_timeout", "dial_timeout")),
 }
+# What can start a comment in Lean code, and the literals that can hide one. Inside a block
+# comment only the block markers count, and they nest.
+LEAN_CODE_RE = re.compile(r'''"(?:\\.|[^"\\])*"|'\\?"'|--[^\n]*|/-''', re.S)
+LEAN_BLOCK_RE = re.compile(r"/-|-/")
+
+
+def live(source):
+    """Lean source with each comment and string blanked: neither defines anything."""
+    out, at, depth = [], 0, 0
+    while m := (LEAN_BLOCK_RE if depth else LEAN_CODE_RE).search(source, at):
+        if not depth:
+            out.append(source[at:m.start()])
+        depth += {"/-": 1, "-/": -1}.get(m[0], 0)
+        at = m.end()
+    return " ".join(out + ([] if depth else [source[at:]]))
 
 
 def figure(value):
@@ -48,11 +75,16 @@ def problems(table, cited, lean):
     for name in sorted(table.keys() - cited):
         yield f"relay.{name} is defined but no root document cites it"
     for name, value in table.items():
-        if figure(value) <= 0:
+        kind = KINDS.get(name)
+        if kind is None:
+            yield f"relay.{name} has no kind in tools/check_timing.py"
+        elif type(value) is not (int if kind is COUNT else str):
+            yield f"relay.{name} = {value!r} is not {kind}"
+        elif figure(value) <= 0:
             yield f"relay.{name} = {value!r} is not a positive integer or duration"
     for path, (pattern, names) in LEAN.items():
         want = tuple(str(figure(table.get(name))) for name in names)
-        found = re.findall(pattern, lean[path])
+        found = re.findall(pattern, live(lean[path]))
         if found != [want]:
             yield f"{path} copies {', '.join(names)} as {found}, not {want}"
 

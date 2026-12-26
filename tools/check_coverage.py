@@ -10,14 +10,15 @@ walks straight past it.
 This gate measures it. A requirement is COVERED when at least one CNF item
 cites it. `coverage-baseline.json` names the requirements allowed to be uncovered; any other
 uncovered requirement fails. It holds names, not a count: a count lets one requirement lose
-its item while another gains one.
+its item while another gains one. A name leaves the baseline in the commit that covers it: left
+behind, it would excuse losing that coverage again.
 
 The baseline exists because the sibling provisiond specification recorded this
 failure twice: a session adding requirements faster than conformance items,
 noticed only when somebody counted. A specification that grows faster than its
 checklist is getting less testable, not more finished.
 
-Exit status 0 = nothing newly uncovered, 1 = regression.
+Exit status 0 = the uncovered requirements are exactly the baseline's, 1 = they are not.
 """
 
 import json
@@ -87,14 +88,16 @@ def main():
 
     base = baseline(BASELINE, "uncovered_ratcheted")
     new = [rid for rid in uncovered if rid not in base]
+    resolved = sorted(base - set(uncovered))
     if new:
         print(f"\nFAIL: newly uncovered: {' '.join(new)}. A requirement needs a conformance "
               f"item, or add it to the baseline deliberately and say why.")
+    if resolved:
+        print(f"\nFAIL: no longer uncovered, drop from the baseline: {' '.join(resolved)}")
+    if new or resolved:
         return 1
 
-    print("\nOK: nothing uncovered outside the baseline")
-    if base - set(uncovered):
-        print(f"no longer uncovered, drop from the baseline: {' '.join(sorted(base - set(uncovered)))}")
+    print("\nOK: the uncovered requirements are exactly the baseline's")
     return 0
 
 

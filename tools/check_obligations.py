@@ -58,6 +58,11 @@ NOISE = {
 }
 
 
+def mentions(body, name):
+    """`name` as a whole identifier: `global_window_cap` is not `window_cap`."""
+    return re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", body)
+
+
 def bodies(text):
     out, cur, buf = {}, None, []
     for line in text.splitlines(True):
@@ -94,7 +99,7 @@ def find(all_bodies):
             toks -= NOISE
             toks = {t for t in toks if not re.match(r"^(?:%s)-" % NS.lower(), t)}
             tf, tbody = all_bodies[target]
-            if toks and not any(t in tbody for t in toks):
+            if toks and not any(mentions(tbody, t) for t in toks):
                 hits.append((rid, f, target, tf, sorted(toks),
                              " ".join(clause.split())[:120]))
     return hits

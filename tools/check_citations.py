@@ -81,6 +81,9 @@ SPLIT = re.compile(r"(?<=[.!?])\s+|\n\s*[-*]\s+|\n\s*\n|\n(?=\|)")
 # of them look like a quotation, which reports the prose BETWEEN two real
 # quotes as a failed one.
 QUOTE = re.compile(r'“([^”]{8,400})”|"((?:[^"\n]|\n(?!\s*\n)){8,400})"')
+# Quotation spans of any length, one cut off by SPLIT included: what they name is quoted text,
+# not a source the sentence offers.
+QUOTED = re.compile(r'“[^”]*(?:”|\Z)|"[^"]*(?:"|\Z)')
 DOC = re.compile(r"`(\d\d-[a-z-]+\.md|README\.md|CONTEXT\.md|AGENTS\.md|executive-summary\.md)`")
 
 # A quotation of wording that was deliberately removed cannot be found in the
@@ -135,7 +138,7 @@ def find(texts, adrs, reqs):
             # instead, which is where that confusion actually came from.
             pool = [norm(reqs[rid][1])] if rid in reqs else []
             pool += [norm(texts[d]) for d in DOC.findall(sent) if d in texts]
-            pool += [norm(adrs[n]) for n in ADR_RE.findall(sent) if n in adrs]
+            pool += [norm(adrs[n]) for n in ADR_RE.findall(QUOTED.sub(" ", sent)) if n in adrs]
             for q in quotes:
                 frags = [p.strip() for p in re.split(r"\.\.\.|…", q)]
                 if not any(all(fr in p for fr in frags) for p in pool):
