@@ -263,6 +263,8 @@ These follow from the rules as written and are not defects.
   (`OPR-5`) and firewalling (`DST-7`) are out of scope.
 - The IPv4 address inside a translated prefix comes from a parameter (`Translated.embedded`). The A-01
   theorems hold for the address it returns; that it is the one the network reaches is assumed.
+- `Session.lean` answers every client Close with 1000. `WIR-12`'s answer under `/v2/`, the client's own
+  code or an empty Close, is not modelled.
 - `Session.lean` decides pass expiry and deadlines when an input arrives, a timer tick included. That
   an implementation wakes up in time is not proved.
 - `Session.lean` asks an abstract pacer; `Pacing.lean` proves a pacer. The two are not composed.

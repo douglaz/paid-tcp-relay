@@ -7,8 +7,8 @@ the set does promise about unpaid traffic is proved in `Session.lean`
 (`v2_no_effect_without_live_pass`).
 
 This module is a design an operator or a later revision could adopt: prepaid balance, prices per
-byte, frame, second and dial, any number of streams on one account, idempotent top-ups, and close
-on exhaustion. Amounts are integers of either sign so that non-negativity is a theorem about the
+byte, frame, second and dial, any number of streams on one account, idempotent top-ups, and every
+stream closed when a charge is refused. Amounts are integers of either sign so that non-negativity is a theorem about the
 guards and not a property of the number type.
 -/
 

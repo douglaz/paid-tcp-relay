@@ -21,7 +21,8 @@ the relay's clock at its `created_at`; outside the allowed skew, the skew check 
 (DST-4, DST-6, reason `address`); classify them as parsed addresses, not as URL spellings.
 `relayed-challenge.json` is a client's input: its `challenge` frame, equal to `wire/challenge.json`,
 arrives on a connection opened under one of the `dialed` bases. Signing it as received reproduces
-`wire/auth.json`, which the named relay accepts, so the client must send no AUTH (WIR-5).
+`wire/auth.json`, which passes checks 1 and 2 of WIR-6 at the named relay, so the client must send no
+AUTH (WIR-5). Its destination is a documentation address, which a later check refuses (DST-4).
 
 `python3 tools/gen_fixtures.py` reproduces these files, and the fixture gate fails when a
 committed one is missing or differs. Conformance demonstrations under

@@ -240,6 +240,8 @@ class Gates(unittest.TestCase):
 
     def test_timing_gate_rejects_a_lean_copy_that_drifts(self):
         for path, old, new in (("Pacing", "cap := 200", "cap := 201"),
+                               ("Pacing", "cap := 200", "cap := 200 + 1"),
+                               ("Session", "dialTimeout := 15", "dialTimeout := 15 * 100"),
                                ("Session", "dialTimeout := 15", "dialTimeout := 16")):
             with self.subTest(path):
                 path = f"formal/RelayFormal/{path}.lean"
