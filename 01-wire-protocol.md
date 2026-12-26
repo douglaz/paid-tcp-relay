@@ -7,8 +7,9 @@ The frames under `fixtures/wire/` are the byte-level contract.
 ## Profiles
 
 The original `/v1/` profile is preserved. The `/v2/` profile uses the unchanged rules below
-except where a requirement explicitly selects `/v2/` behavior. WIR-12 and WIR-13 apply only
-to `/v2/`; WIR-14 defines optional public discovery independently of the wire revision.
+except where a requirement explicitly selects `/v2/` behavior. WIR-12 applies only to `/v2/`, and
+WIR-13 binds only a `/v2/` relay; WIR-14 defines optional public discovery independently of the wire
+revision.
 A client chooses its revision explicitly; there is no automatic revision downgrade.
 
 ## The destination
@@ -24,10 +25,12 @@ Its public base URL has WIR-14's form, including a non-default public port where
 **WIR-2** A path that does not parse under `WIR-1` MUST be refused before any other check, with
 close code 1008. There is one grammar, so the authorization check and the dialer cannot parse
 the same string differently; after parsing, `DST-4`'s normalization and refusal rules run on the
-result.
+result. The relay completes the WebSocket upgrade, sends neither a challenge nor refusal JSON, and
+closes: none of `WIR-7`'s reasons describes a path.
 
 **WIR-3** The path prefix `/v1/` is the protocol revision. A relay MUST refuse a prefix it does
-not serve with close code 1008 before any other check. A revision that changes a frame, a
+not serve with close code 1008 before any other check, in the way `WIR-2` gives for a path that does
+not parse. A revision that changes a frame, a
 reason string, a close code or the check order is a new prefix, never a mutation of `/v1/`.
 The `/v2/` prefix selects this set's second profile; serving it does not mutate or remove `/v1/`.
 
@@ -43,6 +46,11 @@ signed by the relay key (`PAS-2`): `kind` 22242; tags `["relay", "<relay URL>"]`
 `relay.auth_skew` (`bundle/timing.toml`) of the relay's clock; `id` the NIP-01 event id;
 `sig` a BIP-340 signature over it. The destination tag MUST equal the URL path.
 
+The AUTH message, all its fragments together, MUST be at most `relay.auth_max_bytes` bytes. The
+relay MUST NOT check a larger one or dial for it, and ends the connection without refusal JSON. It
+SHOULD close with code 1009, and MAY drop the connection without a Close, because many WebSocket
+libraries enforce such a bound themselves and leave the relay no message to answer.
+
 For `/v2/`, the AUTH `relay` tag MUST equal the challenge's `relay` byte for byte. Before sending AUTH, a client MUST require the challenge's `relay` to equal the public base URL it dialed. On mismatch it MUST send no AUTH and terminate; a browser application client uses close code 4002.
 
 For `/v1/`, before sending AUTH a client MUST require the challenge's `relay` to have the origin it
@@ -52,15 +60,16 @@ a hostile relay pass on another relay's challenge and open a connection there on
 
 **WIR-6** The relay MUST run these checks, in this order, and stop at the first failure:
 
-1. **shape** — `kind` is 22242, the `relay` tag names this relay (under `/v1/`, by an origin it serves),
+1. **shape** — `kind` is 22242, there is exactly one `relay` tag and the `relay` tag names this relay (under `/v1/`, by an origin it serves),
    `created_at` is within skew, exactly one `destination` tag and it equals the path. For `/v2/`, the shape check is:
    `kind` is 22242, exactly one `relay` tag is present and its value equals this connection's
    configured public base URL R byte for byte, `created_at` is within skew, exactly one
    `destination` tag and it equals the path;
 2. **signature** — `id` equals the NIP-01 event id the relay recomputes from the received
-   event's own fields, `sig` verifies over that recomputed id for the event's `pubkey`, and the
-   `challenge` tag equals this connection's challenge. A signature checked against the `id` as
-   received binds none of the tags;
+   event's own fields, `sig` verifies over that recomputed id for the event's `pubkey`, and there
+   is exactly one `challenge` tag and it equals this connection's challenge. A signature checked
+   against the `id` as received binds none of the tags, and a relay that looks for *some* matching
+   `challenge` tag accepts one event on two connections;
 3. **pass** — that key holds a pass that is unexpired and not revoked (`PAS-3`, `PAS-5`);
 4. **destination** — the destination is in that pass's recorded set (`PAS-4`: the record is
    the authorization);
@@ -74,9 +83,21 @@ connection is up sends one text frame `{"ok": true}`. A dial that fails after th
 MUST produce `{"ok": false, "reason": "dial"}` and close code 1011. `OK` therefore means
 "authorized and connected".
 
+`DST-3` and `DST-4` are applied again when the dial starts, which can be later than checks 5 and 6.
+A failure there is a failed check and not a failed dial: under both profiles the relay MUST refuse
+at once, before `OK`, with reason `pace` or `address` and close code 1008.
+
 **WIR-8** For `/v1/`: after `OK`, every frame in both directions MUST be a binary frame carrying raw TCP. A
 text frame after `OK`, or a binary frame before it, MUST close the connection with code 1002.
-Either side closing the WebSocket closes the TCP connection.
+A text frame that follows the AUTH and arrives before `OK` MUST do the same: the relay starts no
+dial for that connection and cancels one already started. The rule binds the client too. A client
+that receives a text frame after `OK` MUST discard it, MUST NOT pass it to whatever reads the
+stream, and MUST terminate the connection, with code 1002 where its API permits that code; a
+browser application client uses 4002. Either side closing the WebSocket closes the TCP connection.
+
+Under both profiles the relay's early-data rule begins when the AUTH message is complete, not when
+it is accepted. Data that arrives while the relay is still checking the AUTH closes with 1002, without
+refusal JSON and without a dial. A check that has already failed keeps its own refusal.
 
 For `/v2/`, after OK application data in both directions MUST be binary WebSocket messages
 containing raw TCP. Control frames remain permitted and are not TCP payload. A receiver MUST
@@ -114,7 +135,8 @@ revocation messages, multiplexing, additional address kinds or multiple-address 
 **WIR-12** Under `/v2/`, additional client application data received after accepted AUTH and
 before OK MUST be discarded and close the WebSocket with code 1002, without a JSON refusal.
 The relay MUST NOT send OK for that connection. It MUST cancel a pending dial and close a
-late successful TCP connection without forwarding application bytes. An initiated dial
+late successful TCP connection without forwarding application bytes. `WIR-8` extends this to data
+that arrives before the AUTH is accepted. An initiated dial
 continues to count under DST-3 even if cancelled or failed; an unstarted dial consumes no slot.
 This rule does not prohibit WebSocket control frames.
 Every terminal outcome, including a client Close during dialing, cancels pending work and
@@ -148,10 +170,14 @@ of complete AUTH. If that deadline expires, send the WIR-7 `auth` refusal JSON a
 1008 without dialing. Enforce `relay.dial_timeout` from accepted AUTH through OK transmission;
 on expiry send the WIR-7 `dial` refusal JSON and close with 1011 without OK. Cancel a pending
 dial and close a late successful connection without forwarding bytes. These bounds cover
-unauthenticated occupancy and accepted-AUTH pending connection resources respectively; they
-do not specify a DNS-admission deadline or an additional closing-handshake deadline.
+unauthenticated occupancy and accepted-AUTH pending connection resources respectively; the DNS
+deadline is `DST-5`'s, and there is no additional closing-handshake deadline.
 The relay MUST NOT evict a connection merely for having no application payload; this profile
 adds no payload-idle deadline or periodic ping requirement.
+
+A `/v1/` relay MAY enforce the same two deadlines, with the same figures and the same answers, so that
+a silent connection does not hold its resources without end. A `/v1/` client MUST expect either
+answer.
 
 ## Publisher discovery
 

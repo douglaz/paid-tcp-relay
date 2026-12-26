@@ -38,12 +38,21 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
 
 ## The handshake
 
-- [ ] **CNF-3** Under `/v1/`, a connection receives a fresh challenge; an unknown key, a replayed signature, a
-      mismatched destination tag, an unparseable path and an unserved prefix are each refused
-      with the stated reason and close code before any dial; the order challenge, AUTH, OK holds;
-      a binary frame before OK or a text frame after it closes the socket with 1002; a failed
+- [ ] **CNF-3** Under `/v1/`, a connection receives a fresh challenge; an unknown key, a replayed signature and a
+      mismatched destination tag are each refused with the stated reason and close code before any
+      dial; the order challenge, AUTH, OK holds; a binary frame before OK, a text frame between AUTH
+      and OK, or a text frame after OK closes the socket with 1002; a failed
       dial answers `dial` with 1011 and no OK. (`WIR-1`, `WIR-2`, `WIR-3`, `WIR-4`, `WIR-5`,
       `WIR-6`, `WIR-7`, `WIR-8`, `WIR-9`)
+
+      Under both profiles, an unparseable path and an unserved prefix close with 1008 and send neither
+      a challenge nor JSON. An AUTH with a second `relay` tag, or a second `challenge` tag, is refused
+      as auth/1008 whichever of the two matches. An AUTH message larger than `relay.auth_max_bytes`
+      ends the connection with no JSON and no dial. Data sent while a slow DNS answer holds up the
+      AUTH check closes with 1002, no JSON and no dial. Pace, or an address, that fails only when the
+      dial starts is refused then as pace/1008 or address/1008. A client that receives text after OK
+      passes none of it on and terminates. A `/v1/` client handles both `WIR-13` answers.
+      (`WIR-2`, `WIR-3`, `WIR-5`, `WIR-6`, `WIR-7`, `WIR-8`, `WIR-13`)
 
       Under both profiles, answer the challenge in `fixtures/wire/challenge.json` with
       `fixtures/refusals/altered-auth.json`, whose `challenge` tag was replaced under a retained
@@ -104,7 +113,7 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       (`PAS-4`)
 - [ ] **CNF-9** A revoked pass stops working immediately, including on a connection already
       open: verified by revoking — a message signed by the pass's key — while a session is live
-      and confirming the socket closes and a reconnect is refused. Under `/v2/`, also retire
+      and confirming the socket closes, under `/v1/` with 1008, and a reconnect is refused. Under `/v2/`, also retire
       a pass by hand and remove a destination while dialing and after OK, including a quiet
       connection and late dial success. Observe immediate terminal state, no further bytes or
       OK, 1008 with `pass` or `destination`, pre-OK refusal JSON and no post-OK JSON. Removal of
@@ -135,7 +144,7 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       on one port and then across many ports of that host,
       and measuring the rate the relay actually allows against
       `relay.min_spacing`, `relay.window` and `relay.window_cap`, including clock/window
-      boundaries. Under `/v2/`, cover initiation accounting, concurrent attempts and
+      boundaries: a full cap just before any boundary and another just after it must fail. Under `/v2/`, cover initiation accounting, concurrent attempts and
       failed/cancelled initiated dials. For every served profile, test restart, concurrent
       replicas, aliases and domain moves against both bounds. Lose in-memory counters and
       verify conservative refusal until safe. Inspect expiration of old state and backups;
@@ -151,7 +160,9 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       unrelated public positive controls. Check reporting against DST-2: "A DST-4 exclusion
       MUST be reported as unavailable coverage, never as closed ports or a successful outside-in
       verification." Refuse a public DNS name changing to a private address, mixed public and
-      private answers, and retries; observe numeric dialer targets and successful public controls on
+      private answers, and retries. Refuse as address/1008, with no dial, a name that does not exist,
+      one with an empty answer, a failing resolver and one slower than `relay.dns_timeout`. Refuse
+      every address on the operator's metadata list, one of them globally unicast. Observe numeric dialer targets and successful public controls on
       SSH and another port, or on the covered ports where a narrower tunnel coverage is declared.
       Application-policy demonstrations are unconditional. Separately demonstrate independent
       firewall enforcement where adopted or required by a consumer; explicitly record omissions otherwise. In an

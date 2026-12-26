@@ -33,6 +33,8 @@ KINDS = {
     "window_cap": COUNT,
     "auth_timeout": DURATION,
     "dial_timeout": DURATION,
+    "dns_timeout": DURATION,
+    "auth_max_bytes": COUNT,
 }
 
 # Where formal/ copies figures, in seconds: file -> (pattern, the names it captures in order).

@@ -30,7 +30,9 @@ The record is read at the host and not at the port (`DST-2`). The recording mess
 not in v1 (`F2`); an operator MAY record by hand (`PAS-6`).
 
 **PAS-5** Revocation is a message signed by the pass's key. A revoked pass MUST close its live
-connections and refuse new ones immediately. What revocation protects is money and attribution:
+connections and refuse new ones immediately. Under `/v1/` those connections close with code 1008,
+after the refusal JSON with reason `pass` when `OK` has not been sent and with no JSON after it;
+`WIR-12` owns the `/v2/` close. What revocation protects is money and attribution:
 `DST-2` says "For those eligible destinations, the relay's view MUST equal the world's: a relay
 that forwards only port 22 makes every machine behind it show exactly one open port to a consumer
 that probes which ports answer, which is a check that cannot fail and is worse than no check."
@@ -59,6 +61,11 @@ MUST terminate all affected pending and live connections immediately under WIR-1
 a destination from a pass MUST do the same for that host on every port. There is no grace
 period or wait for the next payload or handshake. New attempts are refused by WIR-6's pass
 or destination check. Hand removal does not demonstrate the signed revocation exchange.
+
+**A `/v1/` connection may outlive its pass.** There, revocation alone ends a live connection
+(`PAS-5`). One opened before the pass expired, was retired or lost that host goes on forwarding until
+one side closes it; only a new connection is refused. A consumer that needs access to end when the
+pass does uses `/v2/`.
 
 **PAS-10** **/v2/ edit acknowledgment.** An edit MUST be acknowledged only when the running
 relay reports its inclusion in authoritative state. Writing a configuration store or receiving deployment-tool apply success is insufficient;
