@@ -1,0 +1,6 @@
+name = "relay-formal"
+version = "0.1.0"
+defaultTargets = ["RelayFormal"]
+
+[[lean_lib]]
+name = "RelayFormal"

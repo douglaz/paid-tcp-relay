@@ -1,0 +1,245 @@
+# Audit: the Lean model against the specification text
+
+Specification revision: `95ef2ab`. Line numbers refer to that revision; the findings were first
+raised against `a32fe8d`. Theorem names are relative to `RelayFormal`. Severity runs from P0 (loss or
+compromise) to P3 (no change in behaviour); none is a P0, because this repository holds text and no
+running relay.
+
+"Proved" means the Lean theorem holds of the model. "Reading" means a judgement about the prose.
+"Closed" means the specification now states a rule and the model, following that rule, has the
+property. It says nothing about any implementation.
+
+## Summary
+
+No P1 is open.
+
+| Id | Severity | Status | Finding | Evidence |
+|---|---|---|---|---|
+| A-01 | P1 | **closed** | NAT64 wrappings of private and metadata addresses | proved |
+| A-04 | P1 | **closed** | Pacing per host and port allowed an instant port sweep | proved |
+| A-07 | P1 | **closed** | The relay was not told to recompute the event id | proved |
+| A-08 | P1 | **closed** for updated clients | `/v1/`: a hostile relay could obtain an AUTH an honest relay accepts | proved |
+| A-10 | P2 | **closed** | "Paid quota" and "billed" had no definition | proved, in part reading |
+| A-02 | P2 | **closed** | The registries lack multicast, IPv4-compatible and site-local rows | proved |
+| A-03 | P2 | open | One cloud metadata endpoint is at a public address, outside every address table | proved |
+| A-05 | P2 | open | Pacing scope across passes and across DNS names is unstated | proved |
+| A-06 | P2 | open | Sliding or aligned window is unstated; aligned gives twice the cap | proved |
+| A-09 | P2 | open | No count is given for the `challenge` tag, so `WIR-9` does not follow from `WIR-6` | proved |
+| A-11 | P2 | open | `/v1/`: a live connection outlives its pass | proved |
+| A-12 | P2 | open | Empty or failed DNS answers have no stated outcome, and check 5 has no deadline | reading |
+| A-13 | P2 | open | `CNF-3` demands a "stated reason" for path refusals that have none | reading |
+| A-14 | P2 | open | No stated outcome when pace or address fails at dial start, after AUTH was accepted | reading |
+| A-15 | P2 | open | Handshake data and occupancy cases with no stated outcome | proved in part |
+| A-17 | P2 | open | Not knowing the network's own NAT64 prefixes does not fail closed | proved |
+| A-16 | P3 | open | The registry revision `DST-6` requires to be stated is not stated | reading |
+
+## Closed
+
+### A-01. IPv4 behind IPv6 (`03-destination-policy.md:52`, `03-destination-policy.md:86`)
+
+`DST-4` now judges an IPv6 address that stands for an IPv4 one "by the IPv4 address it reaches", and
+`DST-6` says "The registries only add refusals".
+
+- `Destination.no_forbidden_ipv4_behind_ipv6`: for every IPv4 address in a class `DST-4` names
+  (loopback, link-local, RFC 1918, unspecified and the rest), every listed metadata endpoint and
+  every address of the relay's own, no mapped, compatible, NAT64, 6to4 or Teredo form is admitted on
+  any port under any policy, and one such DNS answer refuses the connection.
+- `Destination.nat64_judged_by_embedded_ipv4`, `Destination.translated_prefix_judged_by_embedded_ipv4`:
+  the rule for `64:ff9b::/96` and for any listed prefix of the relay's own network, whether the relay
+  refuses `64:ff9b::/96` or decodes it.
+- `Destination.embedding_prefix_refused_outright`: `::ffff:0:0/96`, `::/96`, `2002::/16` and
+  `2001::/32` are refused whole.
+- `Destination.registry_refusals_kept`: nothing the registries refuse is admitted.
+- `Destination.refusal_fixture_refused`: the addresses in `fixtures/refusals/addresses.json`.
+
+`Destination.registry_only_admits_every_nat64_wrapping` stays as the reason for the rule: a classifier
+that uses the registry alone, as a standard library may, admits all 2^32. What is left is A-17.
+
+### A-02. Classes the registries omit (`03-destination-policy.md:86`)
+
+The same text closes this: `DST-6` refuses multicast and `fec0::/10` although no registry row does,
+and `DST-4` refuses `::/96`. `Destination.forbidden_ipv4_class_refused` and
+`Destination.forbidden_ipv6_class_refused` prove it for every class;
+`Destination.registry_only_admits_forbidden_classes` shows why it had to be said.
+
+### A-04. One budget per host (`03-destination-policy.md:29`)
+
+`DST-3` now says both bounds "are kept per recorded host".
+
+- `Pacing.port_choice_is_irrelevant`: aim every attempt of any schedule at one fixed port instead of
+  the ports it chose, and the same attempts are admitted at the same times.
+- `Pacing.port_sweep_bound`, `Pacing.port_sweep_takes_time`: `k` distinct ports of a host need
+  `k <= m * window_cap` over `m` windows, and more than `k - 1` spacings.
+- `Pacing.port_sweep_cap_exact`, `Pacing.published_port_sweep_cap`: the cap is attained and never
+  exceeded. With the published figures a window reaches 200 distinct ports and never 201.
+
+`Pacing.port_keyed_pacing_admits_instant_sweep` stays as the reason for the rule.
+
+### A-07. The event id (`01-wire-protocol.md:60`)
+
+Check 2 now has the relay recompute the NIP-01 id, and `CNF-3` has an altered-event case.
+`Auth.altered_event_rejected_or_collision` and `Auth.accepted_auth_was_signed_by_holder` prove that a
+changed event, or one the holder never signed, needs a hash collision.
+`Auth.trusting_supplied_id_is_universal_forgery` stays as the reason for the rule.
+
+### A-08. Hostile relay in the middle, `/v1/` (`01-wire-protocol.md:48`, `01-wire-protocol.md:55`)
+
+`WIR-5` now has a `/v1/` client compare origins before it signs, and check 1 names the relay by an
+origin it serves.
+
+- `OriginBinding.v1_updated_client_never_signs_cross_relay`: shown a frame for any other origin, the
+  client sends no AUTH; what it does sign names only the origin it dialed.
+- `OriginBinding.v1_honest_relay_rejects_foreign_origin`: an AUTH that names no origin the relay
+  serves is refused as `auth` with 1008 and no dial.
+- `OriginBinding.v1_no_cross_relay_theft`: if a connection's challenge reached the holder's clients
+  only through other origins, no event anyone can build authenticates as the holder there, or here is
+  a hash collision. `OriginBinding.accepted_auth_came_from_holders_connection` is the general form and
+  covers a holder and a relay in different profiles.
+- `OriginBinding.relayed_challenge_fixture`: the bases in `fixtures/refusals/relayed-challenge.json`.
+
+**Legacy clients stay exposed.** `OriginBinding.v1_legacy_client_remains_vulnerable` is the exact
+attack on a client that does not compare. The stolen event is identical to the one an updated client
+sends when it dials the honest relay, so no check a relay makes on the event can close this;
+`ADR-0004` says the same (`docs/adr/0004-v2-preserves-v1-and-defines-termination.md:27`). Only
+updating the client, or `/v2/` with its own comparison (`Auth.v2_client_answer_useless_elsewhere`),
+does.
+
+The proofs take the weakest relay the text allows, one that accepts any `relay` tag naming a served
+origin, because `/v1/` still gives no count for that tag.
+
+### A-10. What a pass buys (`02-pass.md:38`, `02-pass.md:52`, `03-destination-policy.md:105`)
+
+"Paid quota" and "billed" are gone, and `PAS-8` says "no rule here meters or caps the bytes it carries
+or the connections it holds open". The model agrees: `Session.pass_does_not_bound_bytes` for bytes,
+and `Session.quiet_open_connection_kept` for one open connection. That no rule counts connections
+together is a reading. Whether to add a quota is a product question, `F7`, and not a defect.
+
+`Credit.lean` is a separate reference design, **not** a model of this set. It is there in case a
+quota is adopted, and shows what one needs: an atomic check and debit
+(`Credit.check_then_debit_overdraws`), a guard against negative prices
+(`Credit.negative_cost_refused`), checked multiplication (`Credit.wrapping_cost_allows_free_traffic`)
+and idempotent settlement (`Credit.settlement_is_idempotent`).
+
+## Open: address policy
+
+### A-03. A metadata endpoint at a public address (`03-destination-policy.md:49`)
+
+`DST-4` refuses "every other non-global address [...] including metadata endpoints". Azure's
+`168.63.129.16` is a metadata and platform endpoint and is globally unicast, so no address class
+catches it (`Destination.registry_only_admits_public_metadata_endpoint`). The model lists endpoints
+by exact address (`Destination.metadata_endpoint_refused`).
+
+*Suggested text:* metadata endpoints are refused by an explicit list, whether or not they are global.
+
+### A-12. DNS outcomes (`03-destination-policy.md:78`, `01-wire-protocol.md:152`)
+
+`DST-5` covers a forbidden answer. It says nothing about an empty answer, `NXDOMAIN` or a resolver
+timeout, which could be `address`/1008 or `dial`/1011. The model answers `address`. `WIR-13` states
+that its bounds "do not specify a DNS-admission deadline".
+
+### A-16. No pinned revision (`03-destination-policy.md:85`)
+
+`DST-6` wants the registries "pinned at a stated revision". No file in the set states one.
+
+### A-17. The network's own NAT64 prefixes (`03-destination-policy.md:53`)
+
+What A-01 leaves behind. `DST-4` covers "any other NAT64 prefix its network translates", but such a
+prefix can be ordinary global unicast space and nothing in the address shows it. The self-address
+inventory "MUST be complete and current" or the relay fails closed; the text says no such thing about
+these prefixes. A relay that has not been told of one admits a private IPv4 address behind it
+(`Destination.unlisted_nat64_prefix_admits_private`). Only a relay on such a network is affected.
+
+*Suggested text:* the relay's translated prefixes are part of the inventory `DST-4` requires to be
+complete and current.
+
+## Open: pacing
+
+### A-05. Whose budget? (`01-wire-protocol.md:68`, `03-destination-policy.md:29`)
+
+`WIR-6` speaks of "the pass's pacing and window cap"; `DST-3` counts "per recorded host, as the record
+is", and `OPR-1` says "paced per recorded host". Whether pacing counts per pass or per host is open,
+and so is the same question for several DNS names that resolve to one address
+(`Pacing.pass_keyed_pacing_multiplies`, `Pacing.name_keyed_pacing_multiplies`). The A-04 theorems hold
+for either choice.
+
+### A-06. What kind of window? (`03-destination-policy.md:28`)
+
+"At most `relay.window_cap` dials to one destination per `relay.window`" fits a sliding window and
+an aligned counter. The aligned one starts 400 dials within 900 seconds
+(`Pacing.fixed_window_admits_400_dials_in_900s`). The sliding one holds in every interval
+(`Pacing.paced_window`), across restarts and pruning, and is what A-04's exact cap assumes. `CNF-13`
+tests "clock/window boundaries" without saying which result passes.
+
+### A-14. Failure at dial start (`03-destination-policy.md:33`, `03-destination-policy.md:63`)
+
+`/v2/` charges pace "when the dial starts, not when check 6 admits an unstarted reservation", and
+`DST-4` re-checks inventory before a queued dial. So a connection can pass all six checks and then
+fail one. The set does not say whether it is refused at once with `pace` or `address` and 1008, or
+waits and ends as `dial`/1011. The model refuses at once.
+
+## Open: handshake and session
+
+### A-09. Tag counts (`01-wire-protocol.md:55`, `01-wire-protocol.md:60`)
+
+Check 1 asks for "exactly one `destination` tag", and under `/v2/` one `relay` tag. Check 2 says only
+"the `challenge` tag equals this connection's challenge". An implementation that looks for *some*
+matching tag accepts one event on two connections (`Auth.repeated_challenge_tag_replays`), although
+`WIR-9` says a replay fails. Only the key holder can produce such an event, which limits the harm.
+With exactly one tag, `Auth.no_cross_session_replay` holds.
+
+### A-11. `/v1/` connections outlive the pass (`02-pass.md:20`, `02-pass.md:56`)
+
+`PAS-3` refuses an expired pass at AUTH. Closing live connections at expiry is `PAS-9`, `/v2/` only.
+A `/v1/` connection opened a second before expiry forwards for ever
+(`Session.v1_forwards_after_expiry`). `PAS-5` does close `/v1/` connections on revocation
+(`Session.revocation_terminates`) but states no close code for that. Under `/v2/`,
+`Session.v2_no_effect_without_live_pass` holds.
+
+### A-13. Path refusals (`05-conformance-checklist.md:42`, `01-wire-protocol.md:24`)
+
+`CNF-3` wants "an unparseable path and an unserved prefix" to be refused "with the stated reason and
+close code". `WIR-2` and `WIR-3` state only the code, 1008, and `WIR-7`'s closed list has no reason
+that fits. It is also unstated whether `WIR-4`'s challenge is sent first on such a connection.
+
+### A-15. Unstated cases (`01-wire-protocol.md:77`, `01-wire-protocol.md:114`)
+
+- `/v1/`, text frame after AUTH and before OK: `WIR-8` covers text after OK and binary before it.
+- `/v2/`, second text frame after AUTH arrives and before it is accepted: `WIR-12` starts at
+  "accepted AUTH", and checks can take as long as DNS does (A-12).
+- `/v1/` has no AUTH deadline, so a silent unauthenticated connection may be held for ever
+  (`Session.v1_unauthenticated_occupancy_unbounded`). `WIR-13` bounds this for `/v2/`
+  (`Session.v2_deadlines_enforced`).
+
+## Consequences worth knowing
+
+These follow from the rules as written and are not defects.
+
+- **A full port scan takes over 81 hours.** All 65535 ports of one host cannot be dialed inside 327
+  windows of 15 minutes (`Pacing.full_port_sweep_exceeds_327_windows`). `ADR-0003` opened all ports
+  for an outside-in scan; a consumer planning one needs this number.
+- **A restart can stop dialing for a window.** The conservative refusal `DST-3` asks for is sound if
+  the relay waits one `relay.window` after losing its state, 15 minutes at the published figure. The
+  theorems do not claim that a shorter wait is unsound.
+
+## What the proofs do not cover
+
+- SHA-256 and BIP-340 are parameters. Results are "or here is a collision" and "given that signatures
+  verify only for bodies the holder signed". No axiom is assumed.
+- URL parsing is a parameter too (`Crypto.originOf`), shared by client and relay. If the two disagree
+  about a URL's origin, the A-08 theorems do not apply. That a hostile relay cannot answer for the
+  honest relay's origin is TLS's job and is not modelled.
+- A-08 assumes the key signs an event of `kind` 22242 only as `WIR-5` says. The wires of `PAS-2`'s
+  other signatures, a destination record and a revocation, are undecided (`F2`); they must not use
+  that kind.
+- Challenge freshness is a hypothesis (`WIR-4` demands it); randomness is not modelled.
+- JSON parsing, IDNA, canonical address text, certificates, discovery (`WIR-14`), logging
+  (`OPR-5`) and firewalling (`DST-7`) are out of scope.
+- `Session.lean` decides pass expiry and deadlines when an input arrives, a timer tick included. That
+  an implementation wakes up in time is not proved.
+- `Session.lean` asks an abstract pacer; `Pacing.lean` proves a pacer. The two are not composed.
+- Pacing assumes a monotone clock and one serialized pacer, as `DST-3` requires across replicas.
+- The two `fixtures/refusals/` vectors named under A-01 and A-08 were transcribed by hand; a change to
+  those files does not fail this build.
+- The registry rows behind A-01 to A-03 were transcribed offline and cross-checked with CPython 3.14.
+  Check them against the live registries before editing `DST-6`.
+- No implementation was examined.
