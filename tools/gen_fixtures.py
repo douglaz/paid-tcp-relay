@@ -125,7 +125,7 @@ def answers():
     held = ["status", "buy"]
     period = {"expires": CREATED_AT + TERMS["length_secs"], "remaining": 3}
     rows = [(["GET"], 200, {"status": "none", "terms": TERMS, "limits": LIMITS}),
-            (ask, 200, {"status": "none", "terms": TERMS})]
+            (ask + ["buy"], 200, {"status": "none", "terms": TERMS})]
     rows += [(ask + ["buy"], 200, {"status": "unavailable", "reason": r}) for r in ("sales-off", "sales-paused")]
     rows += [(["buy"], 200, {"status": "unavailable", "reason": r}) for r in ("purchase-limit", "invoice-unconfirmed")]
     rows += [(held, 200, {"status": "unavailable", "reason": r})

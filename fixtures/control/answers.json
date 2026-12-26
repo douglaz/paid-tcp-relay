@@ -39,7 +39,8 @@
   {
     "to": [
       "GET",
-      "status"
+      "status",
+      "buy"
     ],
     "code": 200,
     "body": {

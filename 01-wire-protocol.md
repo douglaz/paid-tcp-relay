@@ -1,7 +1,7 @@
 # 01 — The wire protocol
 
-Three messages, then bytes; and beside them the HTTPS exchange that buys a pass. The handshake was moved from tau-web's `docs/design/relay-protocol-v1.md` on
-2026-09-24, where it was the normative companion to `CHN-15`, `CHN-16`, `CHN-16a` and its conformance item 87.
+Three messages, then bytes; and beside them the HTTPS exchange that buys a pass. The handshake was
+moved from tau-web's `docs/design/relay-protocol-v1.md` on 2026-09-24, where it was the normative companion to `CHN-15`, `CHN-16`, `CHN-16a` and its conformance item 87.
 The frames under `fixtures/wire/` are the byte-level contract.
 
 ## Profiles
@@ -231,7 +231,7 @@ grammar and names no port, because the record is read at the host (`DST-2`).
 
 | To | HTTP code | `status` | Other members |
 |---|---|---|---|
-| `GET`, `status` | 200 | `none` | `terms`; `limits` may stand beside it (`WIR-19`) |
+| `GET`, `status`, `buy` | 200 | `none` | `terms`; `limits` may stand beside it (`WIR-19`) |
 | `GET`, `status`, `buy` | 200 | `unavailable` | `reason` |
 | `status`, `buy` | 402 | `pending` | `id`, `invoice`, `terms` |
 | `status`, `buy` | 200 | `active` | `expires`, `remaining` |
@@ -243,7 +243,8 @@ grammar and names no port, because the record is read at the host (`DST-2`).
 
 `expires` is Unix seconds, `remaining` is how many more hosts the pass can record, `invoice` is a BOLT 11
 invoice, `id` is its payment hash as 64 lowercase hex characters, and `terms` in a `pending` answer are
-the ones that invoice was issued under. `reason` with `unavailable` is one of:
+the ones that invoice was issued under. `none` in answer to a `buy` means that sales opened while it was
+being judged: no invoice was made, and the client asks again. `reason` with `unavailable` is one of:
 
 - `sales-off`: the operator is not selling;
 - `sales-paused`: the relay sells but cannot do so now;
@@ -255,7 +256,8 @@ the ones that invoice was issued under. `reason` with `unavailable` is one of:
 
 A `GET` is answered with the first two only. `reason` with `refused` is one of:
 
-- `address`: the host does not parse, or `DST-4` refuses an address of it;
+- `address`: the host does not parse, or the relay's address policy refuses the name or an address of
+  it (`DST-4`);
 - `ipv6-unavailable`: the host has only IPv6 addresses and the relay does not carry IPv6;
 - `lookup-failed`: the name does not exist, has no address, or its answer is unusable;
 - `dnssec-failed`: the name fails DNSSEC validation;

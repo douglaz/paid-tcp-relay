@@ -41,7 +41,7 @@ over HTTPS and never on a connection (`WIR-16`).
 _Avoid_: API call, request token
 
 **Terms**:
-The four figures a purchase signs: operator, price, length and destination cap (`WIR-19`). What else a
+The four things a purchase signs: operator, price, length and destination cap (`WIR-19`). What else a
 relay publishes about itself is its limits, which nobody signs.
 
 **Quote**:
