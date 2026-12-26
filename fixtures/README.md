@@ -34,7 +34,7 @@ host replaced after signing, `wrong-terms.json` names another price, and `stale.
 older than `relay.auth_skew` allows. The signatures of all but `altered.json` are sound. The `record`
 event passes WIR-16, but its documentation address is then refused as `address`.
 
-`python3 tools/gen_fixtures.py` reproduces these files, and the fixture gate fails when a
-committed one is missing or differs. Conformance demonstrations under
+`cargo run --locked -p spec-gates -- gen-fixtures` reproduces these files, and the fixture gate fails
+when a committed one is missing or differs. Conformance demonstrations under
 CNF-3, CNF-5, CNF-21, CNF-22 and CNF-23 supply the refusal, timing, transport and deployment observations;
 these static vectors alone do not demonstrate those behaviors.

@@ -4,7 +4,7 @@ name: gates
 # a CI leg that tested the same configuration as the leg beside it and reported both green). So
 # every gate that can be broken on purpose is broken on purpose here, on a
 # scratch copy, and the run fails unless the gate says why it refused
-# (`tools/expect-fail.sh`): a gate that crashes also exits 1.
+# (`spec-gates expect-fail`): a gate that crashes also fails.
 
 on:
   push:
@@ -17,8 +17,9 @@ concurrency:
   group: gates-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
+# Each control runs the program built from the checkout, on a copy of the tracked files.
 env:
-  SHELL_CMD: nix develop ${{ github.workspace }} --command
+  SPEC_GATES: ${{ github.workspace }}/target/debug/spec-gates
 
 permissions:
   contents: read
@@ -36,71 +37,80 @@ jobs:
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
       - name: Run all gates
-        run: nix develop --command bash tools/check-all.sh
+        run: nix develop --command cargo run --locked -p spec-gates -- all
+
+      - name: Check the format
+        run: nix develop --command cargo fmt --all --check
+
+      - name: Check the lints
+        run: nix develop --command cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Test the gates and the fixtures
+        run: nix develop --command cargo test --locked --workspace
 
       - name: Prove the identifier gate can fail
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-          cp -r . "$tmp/repo"
+          git archive --prefix=repo/ HEAD | tar -x -C "$tmp"
           cd "$tmp/repo"
           printf '\nA citation to `WIR-9999`, which does not exist.\n' >> 00-overview.md
-          $SHELL_CMD bash tools/expect-fail.sh "DANGLING: ['WIR-9999']" \
-            python3 tools/check_ids.py
+          "$SPEC_GATES" expect-fail "dangling citation of WIR-9999" \
+            "$SPEC_GATES" ids
 
       - name: Prove the obligation gate can fail
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-          cp -r . "$tmp/repo"
+          git archive --prefix=repo/ HEAD | tar -x -C "$tmp"
           cd "$tmp/repo"
           printf '\n**OVR-9998** The relay `OPR-1` MUST record `a_column_opr1_never_mentions`.\n' \
             >> 00-overview.md
-          $SHELL_CMD bash tools/expect-fail.sh "mentions none of: a_column_opr1_never_mentions" \
-            python3 tools/check_obligations.py
+          "$SPEC_GATES" expect-fail "mentions none of: a_column_opr1_never_mentions" \
+            "$SPEC_GATES" obligations
 
       - name: Prove the citation gate can fail
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-          cp -r . "$tmp/repo"
+          git archive --prefix=repo/ HEAD | tar -x -C "$tmp"
           cd "$tmp/repo"
           printf '\n`OVR-1` says "a phrase OVR-1 has never contained anywhere".\n' \
             >> 00-overview.md
-          $SHELL_CMD bash tools/expect-fail.sh "attributes to OVR-1 a phrase OVR-1 does not contain" \
-            python3 tools/check_citations.py
+          "$SPEC_GATES" expect-fail "attributes to OVR-1 a phrase OVR-1 does not contain" \
+            "$SPEC_GATES" citations
 
       - name: Prove the fixture gate can fail
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-          cp -r . "$tmp/repo"
+          git archive --prefix=repo/ HEAD | tar -x -C "$tmp"
           cd "$tmp/repo"
           # A generated fixture, so that being an unexpected file cannot be what fails it.
           sed -i 's/1758672000/1758672000.5/' fixtures/wire/auth.json
-          $SHELL_CMD bash tools/expect-fail.sh "FAIL fixtures/wire/auth.json: \$.created_at: non-integer number 1758672000.5" \
-            python3 tools/check_fixtures.py
+          "$SPEC_GATES" expect-fail "FAIL fixtures/wire/auth.json: \$.created_at: non-integer number 1758672000.5" \
+            "$SPEC_GATES" fixtures
 
       - name: Prove the coverage gate can fail
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-          cp -r . "$tmp/repo"
+          git archive --prefix=repo/ HEAD | tar -x -C "$tmp"
           cd "$tmp/repo"
           # 9997 would be an outlier for the identifier gate; the coverage gate does not care.
           printf '\n**OVR-9997** A requirement no conformance item cites.\n' >> 00-overview.md
-          $SHELL_CMD bash tools/expect-fail.sh "FAIL: newly uncovered: OVR-9997" \
-            python3 tools/check_coverage.py
+          "$SPEC_GATES" expect-fail "newly uncovered: OVR-9997" \
+            "$SPEC_GATES" coverage
 
       - name: Prove the timing gate can fail
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-          cp -r . "$tmp/repo"
+          git archive --prefix=repo/ HEAD | tar -x -C "$tmp"
           cd "$tmp/repo"
           sed -i 's/^window_cap = 200/window_cap = 0/' bundle/timing.toml
-          $SHELL_CMD bash tools/expect-fail.sh "FAIL relay.window_cap = 0 is not a positive integer or duration" \
-            python3 tools/check_timing.py
+          "$SPEC_GATES" expect-fail "relay.window_cap = 0 is not a positive integer or duration" \
+            "$SPEC_GATES" timing
 
   formal:
     name: Lean companion
@@ -116,6 +126,9 @@ jobs:
       - name: Build the proofs and replay them in the kernel
         run: nix shell --inputs-from . nixpkgs#elan --command bash -c 'cd formal && lake build && lake env leanchecker RelayFormal'
 
+      - name: Build the control runner
+        run: nix develop --command cargo build --locked -p spec-gates
+
       - name: Prove the axiom audit can fail
         run: |
           set -euo pipefail
@@ -125,4 +138,4 @@ jobs:
           # The root module: an audit compiled inside the library would not see it.
           printf '\ntheorem ci_false : False := sorry\n' >> RelayFormal.lean
           nix shell --inputs-from "$GITHUB_WORKSPACE" nixpkgs#elan --command \
-            bash ../tools/expect-fail.sh "ci_false depends on the axiom sorryAx" lake build
+            "$SPEC_GATES" expect-fail "ci_false depends on the axiom sorryAx" lake build

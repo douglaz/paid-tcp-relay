@@ -1,5 +1,5 @@
 {
-  # Dev shell for this specification set: the Python the document gates need.
+  # Dev shell for this specification set: the Rust toolchain that builds the document gates.
   # The Lean companion in formal/ is not built here: its toolchain is formal/lean-toolchain's, which
   # elan installs, and the workflow's `formal` job builds and checks it.
   description = "paid-tcp-relay specification gates";
@@ -13,18 +13,19 @@
     in {
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
-          packages = [ pkgs.python3 pkgs.git ];
+          packages = [ pkgs.cargo pkgs.rustc pkgs.clippy pkgs.rustfmt pkgs.git ];
         };
       });
 
-      # `nix flake check` runs the same gates CI does.
+      # `nix flake check` runs the same gates and tests CI does.
       checks = forAll (pkgs: {
-        gates = pkgs.runCommand "paid-tcp-relay-gates"
-          { nativeBuildInputs = [ pkgs.python3 pkgs.bash ]; } ''
-          cp -r ${self} src && chmod -R u+w src && cd src
-          bash tools/check-all.sh
-          touch $out
-        '';
+        gates = pkgs.rustPlatform.buildRustPackage {
+          pname = "spec-gates";
+          version = "0.0.0";
+          src = self;
+          cargoLock.lockFile = ./Cargo.lock;
+          postCheck = "cargo run --offline --locked -p spec-gates -- all";
+        };
       });
     };
 }
