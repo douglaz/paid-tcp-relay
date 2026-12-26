@@ -1,17 +1,21 @@
 # AGENTS.md
 
-Specifications only. `tools/` holds the gates that check them; `.github/workflows/` runs the same
-script. Nothing that implements the relay belongs here. This set is written so that a relay, a
+Specifications only. `crates/spec-gates/` holds the gates that check them; `.github/workflows/` runs
+the same program. Nothing that implements the relay belongs here. This set is written so that a relay, a
 client library or a consumer's integration in any language can be checked against it without
 reading any other repository; an implementation records its own status, roadmap and defects in
 its own repository, against the identifiers here (`OVR-5`).
 
 ## Gates
 
-`nix develop --command bash tools/check-all.sh`, before you start and again before you report
-done. Run it unpiped — a pipe reports the pipeline's status, not the gate's, which is why
-`check-all.sh` captures each exit code directly. Plain `bash tools/check-all.sh` works too; the
-shell only pins the Python.
+`nix develop --command cargo run --locked -p spec-gates -- all`, before you start and again before
+you report done. Run it unpiped — a pipe reports the pipeline's status, not the gate's. Name one gate
+instead of `all` to run it alone.
+
+After changing a fixture, a rule a fixture exercises, the workflow or `crates/`, also run, each under
+`nix develop --command`: `cargo fmt --all --check`,
+`cargo clippy --locked --workspace --all-targets -- -D warnings` and
+`cargo test --locked --workspace`.
 
 Green is evidence only because the workflow breaks a document on every run and asserts the gates
 reject it — one negative-control step per gate that has one, and `.github/workflows/gates.yml`

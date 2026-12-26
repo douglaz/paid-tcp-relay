@@ -67,13 +67,15 @@ identifier for what the relay does.
 
 ## Gates
 
-`nix develop --command bash tools/check-all.sh` runs every gate: identifiers (append-only,
-dangling, gaps, ADR references), fixtures (JSON profile, hex ids, identical to
-`tools/gen_fixtures.py`'s output), obligations (a duty
-assigned to another requirement), coverage (requirements exercised by `CNF` items),
-citations (a quoted claim about what another requirement says), timing (every cited figure defined,
-positive and equal in `formal/`), and the regression tests in `tools/test_gates.py`. Run it unpiped.
-`.github/workflows/gates.yml` runs the same script and then breaks a scratch copy on purpose,
+`nix develop --command cargo run --locked -p spec-gates -- all` runs every gate: identifiers
+(append-only, dangling, gaps, ADR references), fixtures (JSON profile, hex ids, identical to what
+`spec-gates gen-fixtures` writes), obligations (a duty assigned to another requirement), coverage
+(requirements exercised by `CNF` items), citations (a quoted claim about what another requirement
+says) and timing (every cited figure defined, positive and equal in `formal/`). Run it unpiped. The
+program is [`crates/spec-gates/`](./crates/spec-gates/); its tests check the gates themselves, and
+the fixtures against the rules they exercise.
+
+`.github/workflows/gates.yml` runs the gates and the tests, and then breaks a scratch copy on purpose,
 once per gate, to prove each gate can fail. Its `formal` job builds the Lean companion, replays the
 proofs in the kernel and proves that a `sorry` fails the build.
 

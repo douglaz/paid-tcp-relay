@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use regex::Regex;
 use spec_gates::GATES;
 
 const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -366,4 +367,32 @@ fn a_negative_control_needs_the_diagnostic_and_not_just_a_failure() {
     assert_eq!(control("echo panicked; exit 1"), Some(1));
     assert_eq!(control("echo 'FAIL: x'; exit 101"), Some(1));
     assert_eq!(control("echo 'FAIL: x'"), Some(1));
+}
+
+#[test]
+fn the_workflow_is_bounded_and_controls_every_gate() {
+    let text = fs::read_to_string(format!("{REPOSITORY}/.github/workflows/gates.yml")).unwrap();
+    let (top, jobs) = text.split_once("\njobs:\n").unwrap();
+    let (gates, formal) = jobs.split_once("\n  formal:\n").unwrap();
+    assert!(gates.starts_with("  gates:\n") && gates.contains("\n    timeout-minutes: 15\n"));
+    assert!(formal.contains("\n    timeout-minutes: 45\n"));
+
+    let uses = Regex::new(r"uses: (\S+)").unwrap();
+    let pins = |job| uses.captures_iter(job).map(|m| m[1].to_owned()).collect::<Vec<_>>();
+    assert_eq!(pins(gates), pins(formal));
+    let pinned = Regex::new("@[0-9a-f]{40}$").unwrap();
+    assert!(pins(gates).len() == 2 && pins(gates).iter().all(|pin| pinned.is_match(pin)));
+
+    // Only a superseded pull request run is cancelled, and no job can write.
+    assert!(top.contains("group: gates-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}\n  cancel-in-progress: true"));
+    assert!(top.ends_with("\npermissions:\n  contents: read\n") && !jobs.contains("permissions:"));
+
+    let control = Regex::new(r#"expect-fail "[^"]+" \\\n\s+"\$SPEC_GATES" (\w+)\n"#).unwrap();
+    let controlled: Vec<&str> = control.captures_iter(gates).map(|m| m.get(1).unwrap().as_str()).collect();
+    assert!(GATES.iter().all(|gate| controlled.contains(&gate.0)), "{controlled:?}");
+
+    assert!(formal.contains("lake build && lake env leanchecker RelayFormal"));
+    // In the root module, which an audit compiled inside the library cannot see.
+    assert!(formal.contains(r"theorem ci_false : False := sorry\n' >> RelayFormal.lean"));
+    assert!(formal.contains(r#"expect-fail "ci_false depends on the axiom sorryAx" lake build"#));
 }
