@@ -48,6 +48,10 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       Under both profiles, answer the challenge in `fixtures/wire/challenge.json` with
       `fixtures/refusals/altered-auth.json`, whose `challenge` tag was replaced under a retained
       `id` and `sig`: it is refused as auth/1008 before any dial. (`WIR-6`, `WIR-9`)
+      A relay served only at that challenge's origin likewise refuses
+      `fixtures/wire/v2/alternate-auth.json`, which names another relay. A client that dialed any
+      base in `fixtures/refusals/relayed-challenge.json` and receives its challenge frame sends no
+      AUTH and terminates; one that dialed the frame's own `relay` answers. (`WIR-4`, `WIR-5`)
 
       Under `/v2/`, exercise the same handshake and admission refusals. `WIR-8` says
       "A receiver MUST discard text data after OK or binary data before OK and terminate the

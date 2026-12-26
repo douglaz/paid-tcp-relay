@@ -50,3 +50,9 @@ undecided.
 remains a candidate lnrent tenant for later": a relay sold as a service through lnrent's
 marketplace, paid by hold invoice like any other Listing. Whether a pass can be an lnrent
 Listing, and what that does to `PAS-1`'s `402` flow, is undecided and not a v1 question.
+
+**F7. OPEN — whether a pass carries a byte quota.** (`PAS-3`, `PAS-8`, `DST-8`.) None is
+defined today: one admitted dial carries any number of bytes, and pacing bounds dial starts, not
+open connections. A quota would need a unit, a published figure, an outcome on
+exhaustion (a new reason is a new revision, `WIR-3`) and an exception to `OPR-5`, which forbids
+retaining byte-transfer values. The alternative is to keep selling time. The relay's owner decides.

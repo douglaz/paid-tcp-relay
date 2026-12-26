@@ -65,6 +65,13 @@ CHALLENGE = "c2VydmVyLWNoYWxsZW5nZS0zMi1ieXRlcy0wMDAwMDE"  # base64url of 32 byt
 EARLIER_CHALLENGE = "c2VydmVyLWNoYWxsZW5nZS0zMi1ieXRlcy0wMDAwMDA"
 PRIMARY, ALTERNATE = "wss://relay.example.net/", "wss://relay-alt.example.net:8443/"
 
+# Bases a hostile relay may be dialed at while it passes on PRIMARY's challenge frame (WIR-5).
+RELAYING_BASES = [
+    "wss://hostile.example.org/",
+    "wss://relay.example.net.hostile.example.org/",  # PRIMARY's host as a prefix
+    "wss://relay.example.net:8443/",                 # PRIMARY's host, another port
+]
+
 # Addresses DST-4 refuses although the IANA special-purpose registries omit them, call them
 # globally reachable, or give no answer.
 REFUSED_ADDRESSES = [
@@ -117,6 +124,8 @@ def fixtures():
         # Signed for an earlier connection, its challenge tag then replaced with this
         # connection's while `id` and `sig` stay: the replay WIR-6 step 2 exists to refuse.
         "refusals/altered-auth.json": {**auth(PRIMARY, EARLIER_CHALLENGE), "tags": primary["tags"]},
+        "refusals/relayed-challenge.json": {
+            "dialed": RELAYING_BASES, "challenge": {"challenge": CHALLENGE, "relay": PRIMARY}},
         "refusals/addresses.json": {"reason": "address", "addresses": REFUSED_ADDRESSES},
         "discovery/listed.json": announcement(0, [PRIMARY, ALTERNATE]),
         "discovery/withdrawn.json": announcement(1, []),

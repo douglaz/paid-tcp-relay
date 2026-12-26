@@ -7,7 +7,7 @@ Who runs the relay, what it retains, what it learns, and its timing. Moved from 
 **OPR-1** The relay MUST NOT be a generic open proxy. A WebSocket-to-arbitrary-TCP bridge with
 no authentication is abused within days of being reachable. What makes this relay defensible is
 the combination, never any one part: access is paid (`PAS-1`), a pass reaches only recorded
-destinations (`DST-1`), capped in number (`PAS-8`), paced per destination (`DST-3`), and
+destinations (`DST-1`), capped in number (`PAS-8`), paced per recorded host (`DST-3`), and
 revocable the moment abuse is seen (`PAS-5`). Payment alone does not satisfy this: a relay
 forwarding wherever it is told is a paid proxy rather than an open one.
 

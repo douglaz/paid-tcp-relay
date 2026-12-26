@@ -8,7 +8,7 @@ tau-web's ADR 0025. Owner of `DST-2` and `DST-3`.
 A pass reaches an eligible recorded destination on **any port**, not on the SSH port alone, and
 **per-destination pacing** carries the anti-abuse weight the port restriction used to. The
 narrowing that keeps `OPR-1` true is: recorded destinations only, capped in number, paced per
-destination, billed, revocable.
+recorded host, paid, revocable.
 
 ## Why
 
@@ -30,7 +30,7 @@ had been written down.
 The relay cannot verify that a recorded destination belongs to the holder (`DST-8`). Every
 scan target being the holder's own machine is an assumption, not an enforcement — weaker than
 the rule it replaces. The residual is bounded economically: a pass buys a capped, paced,
-revocable, billed view of a handful of addresses, and the same money rents a machine with none
+revocable, paid view of a handful of addresses, and the same money rents a machine with none
 of those limits. That is priced here so nobody mistakes it for a cryptographic bound.
 
 ## Consequences

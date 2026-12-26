@@ -102,6 +102,6 @@ destinations. Desired policy objects alone do not establish enforcement.
 
 **DST-8** The relay cannot verify that a recorded destination belongs to the holder, and is not
 asked to. What bounds the residual is economic, and is stated so that nobody mistakes it for a
-cryptographic bound: a pass buys a capped, paced, revocable, billed view of a handful of
+cryptographic bound: a pass buys a capped, paced, revocable, paid view of a handful of
 addresses, where the same money rents a machine with none of those limits. A tool strictly
 worse than what an attacker already has does not attract them.

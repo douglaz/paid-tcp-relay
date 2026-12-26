@@ -13,11 +13,14 @@ currently valid announcements or bundle defaults. Consumer tests control their c
 Use the complete signed events for ordering and recovery checks; an empty URL array is a
 withdrawal, not a fallback instruction.
 
-`refusals/` contains inputs a relay must refuse. `altered-auth.json` answers
+`refusals/` contains inputs a relay or client must refuse. `altered-auth.json` answers
 `wire/challenge.json`: its `sig` is genuine for its `id`, but its `challenge` tag was replaced
 after signing, so only a relay that recomputes the id refuses it (WIR-6, reason `auth`).
 `addresses.json` lists addresses that a registry-only classifier can take for global unicast
 (DST-4, DST-6, reason `address`); classify them as parsed addresses, not as URL spellings.
+`relayed-challenge.json` is a client's input: its `challenge` frame, equal to `wire/challenge.json`,
+arrives on a connection opened under one of the `dialed` bases. Signing it as received reproduces
+`wire/auth.json`, which the named relay accepts, so the client must send no AUTH (WIR-5).
 
 `python3 tools/gen_fixtures.py` reproduces these files, and the fixture gate fails when a
 committed one is missing or differs. Conformance demonstrations under
