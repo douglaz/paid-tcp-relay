@@ -473,7 +473,6 @@ pub mod tests {
     const IDENTITY: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 
     fn answer(method: &str, data: &[u8], fault: Fault, paid: i64, number: u8) -> Bytes {
-        let text = |hash: u8| format!("lnbc50u1{}", char::from(b'a' + hash % 26).to_string().repeat(100));
         match method {
             "/lnrpc.Lightning/GetInfo" => {
                 assert_eq!(data, [0; 5]);
@@ -512,6 +511,11 @@ pub mod tests {
             }
             _ => panic!("{method} is none of the three methods the credential allows"),
         }
+    }
+
+    /// The invoice of which the peer knows this payment hash.
+    pub fn text(hash: u8) -> String {
+        format!("lnbc50u1{}", char::from(b'a' + hash % 26).to_string().repeat(300))
     }
 
     pub async fn peer(lab: &Lab) -> Peer {

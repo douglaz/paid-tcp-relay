@@ -345,8 +345,8 @@ mod tests {
     #[test]
     fn visitor_windows_and_key_slots_are_bounded() {
         let usage = usage();
-        assert_eq!(usage.total.available_permits(), 128);
-        assert_eq!((usage.handshakes.available_permits(), defaults().tunnels()), (32, 96));
+        assert_eq!(usage.total.available_permits(), 160);
+        assert_eq!((usage.handshakes.available_permits(), defaults().tunnels()), (32, 128));
         let mut slots = Vec::new();
         for _ in 0..defaults().sessions_per_pass {
             slots.push(usage.session("first", []).unwrap());

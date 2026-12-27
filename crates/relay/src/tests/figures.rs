@@ -3,12 +3,17 @@
 use super::load::Process;
 use crate::{
     auth::public_key,
-    ledger::{Book, Pass},
-    testing::{NOW, Signer, pass},
+    ledger::{Book, Invoice, Pass},
+    lnd::tests::{Fault, text},
+    testing::{NOW, Served, Signer, pass},
+    timing::Limits,
 };
 use futures_util::{SinkExt, StreamExt, future::join_all};
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::{
+    ops::RangeInclusive,
+    time::{Duration, Instant},
+};
 use tokio_tungstenite::tungstenite::Message;
 
 /// How many tunnels the driver opens at a time.
@@ -25,6 +30,13 @@ impl Process {
         let memory = status.lines().find_map(|line| line.strip_prefix("VmRSS:")).unwrap();
         (ticks / 100.0, memory.split_whitespace().next().unwrap().parse::<f64>().unwrap() / 1024.0)
     }
+
+    /// The MiB it has written to disks.
+    fn written(&self) -> f64 {
+        let counts = std::fs::read_to_string(format!("/proc/{}/io", self.child.id())).unwrap();
+        let written = counts.lines().find_map(|line| line.strip_prefix("write_bytes: ")).unwrap();
+        written.parse::<f64>().unwrap() / 1048576.0
+    }
 }
 
 async fn tunnels(count: usize) {
@@ -39,7 +51,7 @@ async fn tunnels(count: usize) {
         count + 2 * TOGETHER,
         2 * TOGETHER
     );
-    let process = Process::with(passes.collect(), false, &limits).await;
+    let process = Process::with(passes.collect(), false, false, &limits).await;
     let served = &process.served();
     let ((used, idle), start) = (process.used(), Instant::now());
     let mut open = Vec::new();
@@ -98,21 +110,77 @@ async fn requests(rows: usize) {
     let ended = keys.map(|key| (key.clone(), Pass { bound_invoice: Some(key), ..old.clone() }));
     let active = (1..=ASKED).map(|n| (Signer::new(n).public(), pass(&[])));
     let book: Book = ended.take(rows - usize::from(ASKED)).chain(active).collect();
-    let process = Process::with(book, false, "visitor_connections = 1000000").await;
+    let process = Process::with(book, false, false, "visitor_connections = 1000000").await;
     let served = process.served();
-    for operation in [&["status"][..], &["record", "8.8.8.8"]] {
-        let mut took = Vec::new();
-        for n in 1..=ASKED {
-            let event = Signer::new(n).control(operation);
-            let start = Instant::now();
-            assert_eq!(served.post(&event).await.0, 200);
-            took.push(start.elapsed().as_secs_f64() * 1000.0);
-        }
-        took.sort_by(f64::total_cmp);
-        let at = |part: usize| took[took.len() * part / 100];
-        println!("{rows} rows: {}, median {:.1} ms, 99 of 100 within {:.1} ms", operation[0], at(50), at(99));
+    let what = format!("{rows} rows");
+    ask(&served, &what, 1..=ASKED, &["status"], 200).await;
+    ask(&served, &what, 1..=ASKED, &["record", "8.8.8.8"], 200).await;
+    println!("{what}: {:.0} MiB of memory", process.used().1);
+}
+
+/// One request of each signer after the other, and how long they took.
+async fn ask(served: &Served<'_>, what: &str, signers: RangeInclusive<u8>, operation: &[&str], code: u16) {
+    let mut took = Vec::new();
+    for n in signers {
+        let event = Signer::new(n).control(operation);
+        let start = Instant::now();
+        assert_eq!(served.post(&event).await.0, code);
+        took.push(start.elapsed().as_secs_f64() * 1000.0);
     }
-    println!("{rows} rows: {:.0} MiB of memory", process.used().1);
+    took.sort_by(f64::total_cmp);
+    let at = |part: usize| took[took.len() * part / 100];
+    println!("{what}: {}, median {:.1} ms, 99 of 100 within {:.1} ms", operation[0], at(50), at(99));
+}
+
+/// As many open quotes as there can be, and a node that answers. Then all of them are paid, or none.
+async fn quotes(paid: bool) {
+    let most = Limits::with(Default::default()).unwrap().max_pending;
+    let quote = |n: usize| {
+        let (operator, hash) = ("Example operator".into(), format!("{n:064x}"));
+        let pending = Some(Invoice { operator, hash, invoice: text(0), sats: 5000, length: 2_592_000 });
+        Pass { pending, ..Pass::default() }
+    };
+    let keys = (1_u64..).map(|n| format!("{n:064x}")).filter(|key| public_key(key).is_some());
+    let holders = (1..=50).map(|n| Signer::new(n).public());
+    let open = holders.chain(keys).take(most).enumerate().map(|(n, key)| (key, quote(n)));
+    let active = (51..=150).map(|n| (Signer::new(n).public(), pass(&[])));
+    let book: Book = open.chain(active).collect();
+    let process = Process::with(book, false, true, "visitor_connections = 1000000").await;
+    let (served, node) = (process.served(), process.node.as_ref().unwrap());
+    let what = format!("{most} open quotes");
+    let stored = std::fs::metadata(process.lab.state("passes.json")).unwrap().len();
+    println!("{what}: a ledger of {:.1} MiB", stored as f64 / 1048576.0);
+    // Each question begins with one for the node's identity.
+    let questions = || node.calls.lock().unwrap().iter().filter(|call| call.ends_with("/GetInfo")).count();
+    let quiet = async |what: &str| {
+        let (before, (used, _), start) = (questions(), process.used(), Instant::now());
+        let written = process.written();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let took = start.elapsed().as_secs_f64();
+        println!(
+            "{what}: {:.0} questions to the node per second, {:.0} % of one processor, {:.1} MiB written per second",
+            (questions() - before) as f64 / took,
+            (process.used().0 - used) * 100.0 / took,
+            (process.written() - written) / took
+        );
+    };
+    if paid {
+        quiet(&what).await;
+        ask(&served, &what, 1..=50, &["status"], 402).await;
+        ask(&served, &what, 51..=100, &["record", "8.8.8.8"], 200).await;
+    }
+    // From here on each question ends one.
+    let end = if paid { "paid" } else { "ended unpaid" };
+    let what = format!("{most} quotes, all {end} at once");
+    if paid {
+        *node.paid.lock().unwrap() = NOW as i64;
+        ask(&served, &what, 1..=50, &["status"], 200).await;
+    } else {
+        *node.fault.lock().unwrap() = Fault::Cancelled;
+    }
+    ask(&served, &what, 101..=150, &["record", "8.8.8.8"], 200).await;
+    quiet(&what).await;
+    println!("{what}: {:.0} MiB of memory", process.used().1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -127,10 +195,12 @@ async fn figures() {
         processor.map_or("a processor without a name", |(_, name)| name),
         load.split(' ').next().unwrap()
     );
-    for count in [96, 1000] {
+    for count in [128, 1000] {
         tunnels(count).await;
     }
     for rows in [1_000, 10_000] {
         requests(rows).await;
     }
+    quotes(true).await;
+    quotes(false).await;
 }

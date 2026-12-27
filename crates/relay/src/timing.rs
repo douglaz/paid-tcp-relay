@@ -225,8 +225,11 @@ mod tests {
         let with = |text: &str| Limits::with(toml::from_str(text).unwrap());
         let limits = with("sessions_per_pass = 3\nwrite_stall = \"2m\"").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((limits.sessions_per_pass, limits.write_stall.as_secs()), (3, 120));
-        assert_eq!((limits.total_connections, limits.inventory_warning.as_secs()), (128, 1_209_600));
-        assert_eq!((limits.active_passes, with("active_passes = 96").ok().unwrap().active_passes), (64, 96));
+        assert_eq!((limits.total_connections, limits.inventory_warning.as_secs()), (160, 1_209_600));
+        assert_eq!(
+            (limits.active_passes, with("active_passes = 128").ok().unwrap().active_passes),
+            (85, 128)
+        );
         assert_eq!(with("total_connections = 40").ok().unwrap().active_passes, 8);
         assert_eq!(
             (limits.pending_reserve, with("max_pending = 256").ok().unwrap().pending_reserve),
@@ -247,7 +250,7 @@ mod tests {
             ("max_pending = -6012345", "limits.max_pending must be from 1"),
             ("unauthenticated_reserve = 32", "unauthenticated_reserve must be below"),
             ("total_connections = 32", "and that below total_connections"),
-            ("active_passes = 97", "limits.active_passes must be at most 96"),
+            ("active_passes = 129", "limits.active_passes must be at most 128"),
             ("max_pending = 256\npending_reserve = 256", "limits.pending_reserve must be below"),
         ] {
             let error = with(text).err().unwrap();

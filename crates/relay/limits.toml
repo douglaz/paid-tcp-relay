@@ -7,7 +7,7 @@
 [limits]
 # Sales
 invoice_lifetime = "15m"            # how long a new invoice can be paid
-active_passes = 64                  # paid passes that have not ended; at this many, sales pause
+active_passes = 85                  # paid passes that have not ended; at this many, sales pause
 max_pending = 2048                  # invoices waiting for payment; at this many, no new one is made
 pending_reserve = 512               # the last of these places, only for networks that asked for none within
                                     # purchase_window
@@ -19,7 +19,7 @@ lapse_interval = "1s"               # quotes that a round finds ended unpaid are
 answer_reuse = "1s"                 # how long its word that an invoice is still open is not asked for again
 
 # Connections
-total_connections = 128             # tunnels get what the next limit leaves of these
+total_connections = 160             # tunnels get what the next limit leaves of these
 unauthenticated_connections = 32    # connections that have not reached OK, and those to /pass
 unauthenticated_per_visitor = 12
 unauthenticated_reserve = 8         # the last of those places, only for visitors that hold none

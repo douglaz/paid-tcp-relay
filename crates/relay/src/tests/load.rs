@@ -2,6 +2,7 @@
 
 use crate::{
     config::Config,
+    lnd::tests::{Peer, peer},
     testing::{Lab, NOW, Outside, Served, Signer, World, echo, next, pass},
     timing::timing,
 };
@@ -55,6 +56,8 @@ async fn child() {
 pub struct Process {
     pub child: Child,
     pub lab: Lab,
+    /// The stand-in for the Lightning node, if there is one.
+    pub node: Option<Peer>,
     address: SocketAddr,
 }
 
@@ -69,22 +72,29 @@ impl Process {
     /// Starts the program with a pass for each host, the first for signer 1 and so on.
     async fn start(hosts: &[String], front: bool) -> Self {
         let passes = hosts.iter().zip(1..).map(|(host, n)| (Signer::new(n).public(), pass(&[host])));
-        Self::with(passes.collect(), front, "backup_interval = \"1s\"").await
+        Self::with(passes.collect(), front, false, "backup_interval = \"1s\"").await
     }
 
-    pub async fn with(book: crate::ledger::Book, front: bool, limits: &str) -> Self {
+    pub async fn with(book: crate::ledger::Book, front: bool, node: bool, limits: &str) -> Self {
         let mut lab = Lab::new();
         let port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let (address, ready) = (port(), port());
         let dir = &lab.dir.0;
         let front = if front { "127.0.0.1/32" } else { "192.0.2.0/24" };
-        let text = crate::testing::LIVE
+        let node = if node { Some(peer(&lab).await) } else { None };
+        let mut text = crate::testing::LIVE
             .replace("/run/relay", dir.to_str().unwrap())
             .replace("0.0.0.0:8443", &address.to_string())
             .replace("127.0.0.1:9080", &ready.to_string())
             .replace("192.0.2.0/24", front)
             + "\n[limits]\n"
             + limits;
+        if let Some(node) = &node {
+            text = text
+                .replace("198.51.100.15", "127.0.0.1")
+                .replace("198.51.100.0/24", "127.0.0.0/8")
+                .replace("10009", &node.port.to_string());
+        }
         std::fs::write(dir.join("paid.toml"), &text).unwrap();
         lab.config = Config::parse(&text).unwrap();
         let Outside::At(outside) = echo().await else { unreachable!() };
@@ -99,7 +109,7 @@ impl Process {
             .stderr(output("stderr"))
             .spawn()
             .unwrap();
-        let process = Self { child, lab, address };
+        let process = Self { child, lab, node, address };
         let up = async {
             let settled = |report: &str| report.contains("\"copies\":\"ok\"") && !report.contains("pending");
             while !settled(&process.ready().await) {
