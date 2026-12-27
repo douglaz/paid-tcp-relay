@@ -864,7 +864,7 @@ impl Scene {
 /// One thing that is wrong, as `Flaw` is for an event.
 type Fault = (&'static str, &'static str, fn(&mut Scene));
 
-const FAULTS: [Fault; 32] = [
+const FAULTS: [Fault; 34] = [
     ("message", "text that is no event", |scene| scene.first = First::Text),
     ("message", "binary data for an AUTH", |scene| scene.first = First::Binary),
     ("message", "no AUTH", |scene| scene.first = First::Nothing),
@@ -902,6 +902,12 @@ const FAULTS: [Fault; 32] = [
     }),
     ("late", "interfaces that cannot be read before the dial", |scene| {
         scene.late = Some(|scene| scene.site.interfaces = None);
+    }),
+    ("late", "a revocation and the end of the inventory before the dial", |scene| {
+        scene.late = Some(|scene| (scene.revoked, scene.site.valid_until) = (true, NOW));
+    }),
+    ("late", "a removal and an address of the relay's own before the dial", |scene| {
+        scene.late = Some(|scene| (scene.removed, scene.site.interfaces) = (true, Some(scene.answers())));
     }),
 ];
 

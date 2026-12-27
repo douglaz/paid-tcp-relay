@@ -314,17 +314,17 @@ impl<B: Invoices> Relay<B> {
             checked = check => checked?,
         };
         // One step (`DST-3`, `WIR-7`). The interfaces and the inventory are read first, and before the lock, because
-        // that can take a while: then come data that arrived too early (`WIR-8`), the pass and its expiry, and
-        // the counts, and the dial starts, which it does when it is first polled. So each dial that is counted
-        // has started, and each that has started is counted.
+        // that can take a while: then come data that arrived too early (`WIR-8`), the pass and its expiry, the
+        // address and the counts, and the dial starts, which it does when it is first polled. So each dial that is
+        // counted has started, and each that has started is counted.
         let start = poll_fn(|cx| {
             let admitted = self.admitted(&answers);
             let mut state = held(&self.state);
-            let to = state.unblocked(&answers, admitted)?;
             if let Poll::Ready(ending) = poll_early(ws, cx) {
                 return Poll::Ready(Err(ending.into()));
             }
             self.standing(&state, &claim)?;
+            let to = state.unblocked(&answers, admitted)?;
             let session = self.usage.session(&claim.key, state.active(self.now()))?;
             let now = Instant::now();
             state.pace.start(&claim.key, host, to.ip(), now)?;

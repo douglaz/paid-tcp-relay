@@ -35,7 +35,7 @@ so that it needs no Lean. It compares:
 - **Pacing**: `sharedStep` over whole schedules, restarts and pruning included.
 - **Events**: `authOk` and `controlOk`, for each flaw of an event and each two.
 - **Connections**: `Session.step` up to `OK`: the address dialed, the reason and the close code for each fault
-  and each two, and for one change between the checks and the dial.
+  and each two, and for a change between the checks and the dial.
 
 It shows agreement on these cases and proves nothing about others. It does not compare:
 
