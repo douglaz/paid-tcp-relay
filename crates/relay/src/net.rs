@@ -59,6 +59,8 @@ pub struct Watched<S> {
     closing: bool,
     /// What a smaller frame costs of the bandwidth.
     pub least: usize,
+    /// The most that a frame costs, however long its header says it is. A longer one ends the connection.
+    most: usize,
     /// What all frames cost whose header is here.
     pub cost: usize,
     /// How many bytes the stream has taken from the library to send.
@@ -76,6 +78,7 @@ impl<S> Watched<S> {
             binary: false,
             closing: false,
             least: 0,
+            most: 0,
             cost: 0,
             taken: 0,
         }
@@ -84,6 +87,7 @@ impl<S> Watched<S> {
     pub fn watch(&mut self, limits: &Limits) {
         self.watching = true;
         self.least = limits.message_min_bytes;
+        self.most = limits.message_max_bytes;
     }
 
     /// Whether the client's Close is here to its last byte. Nothing counts after it.
@@ -121,7 +125,7 @@ impl<S> Watched<S> {
                     _ => self.header[2..2 + extended].iter().fold(0, |n, byte| n << 8 | u64::from(*byte)),
                 };
                 self.header.clear();
-                self.cost = self.cost.saturating_add((self.payload as usize).max(self.least));
+                self.cost = self.cost.saturating_add((self.payload as usize).min(self.most).max(self.least));
             }
         }
     }

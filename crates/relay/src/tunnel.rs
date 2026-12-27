@@ -105,13 +105,13 @@ async fn finish(ws: &mut Ws, ending: Ending, unsent: Option<u64>, flow: &Flow<'_
         Ending::Close(code, reason) => (code, reason),
     };
     let begun = unsent.is_some_and(|before| ws.get_ref().taken != before);
-    // Once some of a message may be out, the rest has to go before any Close. The end of a pass does not wait
-    // for that (`WIR-12`).
-    if code == 1008 && begun {
+    // The end of a pass and a violation of the protocol discard what waits. Once some of a message may be out, the
+    // rest would have to go before any Close, so there is none then (`WIR-12`).
+    let discards = matches!(code, 1002 | 1008 | 1009);
+    if discards && begun {
         return;
     }
-    let discards = matches!(code, 1002 | 1008 | 1009);
-    let instead = discards && unsent.is_some() && !begun;
+    let instead = discards && unsent.is_some();
     net::close(ws, (code, reason), instead, flow, within).await;
 }
 
@@ -676,6 +676,45 @@ mod tests {
             };
             tokio::join!(relay.forward(ws, opened), peer);
         }
+    }
+
+    /// The header of a binary message that no limit has room for.
+    const HUGE: [u8; 14] = [0x82, 0xff, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    #[tokio::test]
+    async fn a_violation_while_a_message_is_partly_out_ends_the_stream_without_the_rest() {
+        for (frame, code) in [(&[0x81, 0x80, 0, 0, 0, 0][..], 1002), (&HUGE, 1009)] {
+            let lab = Lab::new();
+            let (socket, mut client) = duplex(1);
+            let (tcp, mut destination) = duplex(1024);
+            let ws = relay_socket(&lab.config, Box::new(socket)).await;
+            let peer = async {
+                destination.write_all(b"queued payload").await.unwrap();
+                assert_eq!(client.read_u8().await.unwrap(), 0x82);
+                client.write_all(frame).await.unwrap();
+                // A read makes room for one byte more, which can go before the relay has the whole frame.
+                let mut rest = Vec::new();
+                client.read_to_end(&mut rest).await.unwrap();
+                assert!(rest.len() <= 2, "{rest:?}");
+            };
+            let (said, ()) = tokio::join!(carry(&lab, ws, tcp), peer);
+            assert_eq!(said, format!("Close({code}, \"\")"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_header_of_a_message_that_is_too_long_holds_nothing_up() {
+        let lab = Lab::new();
+        let (server, mut client, tcp, mut destination) = ends(&lab, 1024, 1024).await;
+        let start = Instant::now();
+        let peer = async {
+            let whole = [0x82, 0x81, 0, 0, 0, 0, 7];
+            client.get_mut().write_all(&[&whole[..], &HUGE].concat()).await.unwrap();
+            assert_eq!(destination.read_u8().await.unwrap(), 7);
+            assert_eq!(crate::testing::next(&mut client).await, Err((1009, String::new())));
+            assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        };
+        tokio::join!(carry(&lab, server, tcp), peer);
     }
 
     #[tokio::test]
