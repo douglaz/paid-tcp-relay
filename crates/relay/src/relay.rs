@@ -12,7 +12,7 @@ use crate::{
     operations::Operations,
     policy::{Inventory, Pace},
     settings::Settings,
-    timing::Limits,
+    timing::{Limits, timing},
 };
 use futures_util::future::join_all;
 use std::{
@@ -518,14 +518,19 @@ impl<B: Invoices> Relay<B> {
         &self.invoices
     }
 
-    /// The addresses of a host. A pass has only so many names looked up at once, and the next one waits.
+    /// The addresses of a host. A pass has only so many names looked up at once. The next one waits, and that
+    /// counts as time of its lookup.
     pub async fn lookup(&self, key: &str, host: &str, port: u16) -> Result<Vec<SocketAddr>, Refusal> {
-        let named = host.parse::<IpAddr>().is_err();
-        let _turn = match named {
-            true => Some(self.turn(&format!("names of {key}"), self.limits.lookups_per_pass).await),
-            false => None,
+        let until = Instant::now() + timing().dns_timeout;
+        let _turn = match host.parse::<IpAddr>() {
+            Ok(_) => None,
+            Err(_) => {
+                let of = format!("names of {key}");
+                let turn = timeout_at(until, self.turn(&of, self.limits.lookups_per_pass)).await;
+                Some(turn.map_err(|_| Refusal::ResolverTimeout)?)
+            }
         };
-        dns::resolve(self.machine.resolver, host, port).await
+        dns::resolve(self.machine.resolver, host, port, until).await
     }
 
     /// One of so many `places` for the same thing. A quote has one: whoever holds it asks the node and applies the

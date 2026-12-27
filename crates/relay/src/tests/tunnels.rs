@@ -590,6 +590,27 @@ async fn a_pass_has_only_so_many_names_looked_up_at_once() {
     assert!([a, b, c, d].iter().all(Result::is_ok));
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_a_turn_counts_as_time_of_the_lookup() {
+    let mut lab = Lab::new();
+    lab.world.resolver = resolver(&[("slow.example", Name::Silent)]).await;
+    let relay = lab.relay(Node::default());
+    let (key, start) = (Signer::new(1).public(), Instant::now());
+    let lookups = (0..3 * relay.limits.lookups_per_pass).map(|_| relay.lookup(&key, "slow.example", 22));
+    for answer in futures_util::future::join_all(lookups).await {
+        assert_eq!(answer, Err(Refusal::ResolverTimeout));
+    }
+    assert!(start.elapsed() < timing().dns_timeout * 3 / 2, "{:?}", start.elapsed());
+
+    // The same when no turn comes at all.
+    let of = format!("names of {key}");
+    let turns = (0..relay.limits.lookups_per_pass).map(|_| relay.turn(&of, relay.limits.lookups_per_pass));
+    let _turns = futures_util::future::join_all(turns).await;
+    let lookup = relay.lookup(&key, "slow.example", 22);
+    let answer = tokio::time::timeout(timing().dns_timeout * 3 / 2, lookup).await;
+    assert_eq!(answer, Ok(Err(Refusal::ResolverTimeout)));
+}
+
 #[tokio::test]
 async fn a_state_volume_that_hangs_holds_up_no_tunnel() {
     let lab = Lab::new();
