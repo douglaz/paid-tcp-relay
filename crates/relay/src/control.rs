@@ -5,7 +5,7 @@ use crate::{
     ledger::{Invoice, Pass},
     lnd::Invoices,
     net::Io,
-    relay::{Relay, State, held},
+    relay::{Relay, State, held, within},
     settings,
     timing::timing,
 };
@@ -91,7 +91,11 @@ impl<B: Invoices> Relay<B> {
             None => {
                 let _guard = Issuing(&self.state, key);
                 let sats = self.config.price_sat;
-                let issued = async { self.asking().await?.issue(sats).await }.await;
+                let until = Instant::now() + self.limits.request_timeout;
+                let Ok(node) = within(Some(until), self.asking()).await else {
+                    return Ok(unavailable("sales-paused"));
+                };
+                let issued = async { node?.issue(sats).await }.await;
                 self.keep_issued(&issued);
                 let Ok((hash, invoice)) = self.invoice_result(issued) else {
                     return Ok(unavailable("invoice-unconfirmed"));

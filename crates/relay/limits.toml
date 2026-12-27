@@ -29,7 +29,8 @@ first_tunnels = 16                  # free tunnels left to passes that hold none
                                     # pass without one
 proxy_timeout = "2s"                # accept to the first TLS byte, a PROXY header included
 handshake_timeout = "5s"            # the TLS handshake; also one exchange on a local socket
-request_timeout = "10s"             # the HTTP request, up to the end of its body or the upgrade
+request_timeout = "10s"             # the HTTP request, up to the end of its body or the upgrade; and
+                                    # then, for /pass, each wait until the node may be asked
 request_max_bytes = 16384           # the head of that request
 
 # Visitors. A visitor is one IPv4 address or one IPv6 /64. The network around it is the IPv4 /24 or the

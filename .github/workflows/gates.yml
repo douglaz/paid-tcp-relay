@@ -159,7 +159,7 @@ jobs:
           tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
           cp -r formal "$tmp"
           sed -i 's/else \.error \.destination/else .error .pass/' "$tmp/formal/RelayFormal/Session.lean"
-          nix shell --inputs-from . nixpkgs#elan --command bash -c 'cd "$1" && lake build relay-decide' _ "$tmp/formal"
+          nix shell --inputs-from . nixpkgs#elan --command bash -c 'cd "$1" && lake build && lake build relay-decide' _ "$tmp/formal"
           nix develop --command "$SPEC_GATES" expect-fail "the program and the model decide differently" \
             sh crates/relay/compare.sh "$tmp/formal/.lake/build/bin/relay-decide"
 

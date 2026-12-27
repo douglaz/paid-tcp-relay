@@ -220,16 +220,22 @@ impl<B: Invoices> Relay<B> {
     /// Whether a connection may still stand, and until when. A block ends it as a removal does, because
     /// `WIR-12` has no other word for it.
     fn standing(&self, state: &State, claim: &Claim) -> Result<u64, Refusal> {
-        let until = match state.allowed(&claim.key, &claim.host, self.now()) {
-            Err(Refusal::Address) => return Err(Refusal::Destination),
-            other => other?,
-        };
-        if state.removals(&claim.key, &claim.host) != claim.removals
-            || claim.address.is_some_and(|ip| state.records.blocked.contains(&ip.to_string()))
-        {
+        match self.permitted(state, claim) {
+            Ok(_) if claim.address.is_some_and(|ip| state.records.blocked.contains(&ip.to_string())) => {
+                Err(Refusal::Destination)
+            }
+            Err(Refusal::Address) => Err(Refusal::Destination),
+            other => other,
+        }
+    }
+
+    /// The same before the dial, where a block is a refused address (`WIR-7`).
+    fn permitted(&self, state: &State, claim: &Claim) -> Result<u64, Refusal> {
+        let until = state.allowed(&claim.key, &claim.host, self.now());
+        if until != Err(Refusal::Pass) && state.removals(&claim.key, &claim.host) != claim.removals {
             return Err(Refusal::Destination);
         }
-        Ok(until)
+        until
     }
 
     /// Ready once a pending or live connection may no longer stand (`PAS-9`), or the relay ends.
@@ -323,7 +329,7 @@ impl<B: Invoices> Relay<B> {
             if let Poll::Ready(ending) = poll_early(ws, cx) {
                 return Poll::Ready(Err(ending.into()));
             }
-            self.standing(&state, &claim)?;
+            self.permitted(&state, &claim)?;
             let to = state.unblocked(&answers, admitted)?;
             let session = self.usage.session(&claim.key, state.active(self.now()))?;
             let now = Instant::now();

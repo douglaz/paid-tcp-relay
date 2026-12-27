@@ -23,8 +23,8 @@ root is authoritative; this directory changes none of it.
 
 ## The comparison with the relay
 
-    cd formal && lake build relay-decide
-    nix develop --command sh crates/relay/compare.sh    # from the root
+    (cd formal && lake build relay-decide)
+    nix develop --command sh crates/relay/compare.sh
 
 `crates/relay/src/tests/model.rs` gives the same cases to the relay in `crates/relay/` and to `relay-decide`,
 and fails if one is decided differently. It writes down the seed of the random ones. `cargo test` leaves it out,
@@ -33,9 +33,9 @@ so that it needs no Lean. It compares:
 - **Addresses**: `admitTarget` and `admitAnswers`, at the edges of every range either side names and of the
   inventory's own, with the IPv6 forms that carry an IPv4 address, and random lists of answers.
 - **Pacing**: `sharedStep` over whole schedules, restarts and pruning included.
-- **Events**: `authOk` and `controlOk`, for each flaw of an event and each two.
+- **Events**: `authOk` and `controlOk`, for each flaw of an event and each two that are about different parts of it.
 - **Connections**: `Session.step` up to `OK`: the address dialed, the reason and the close code for each fault
-  and each two, and for a change between the checks and the dial.
+  and for most pairs (not two flaws of one event), and for a change between the checks and the dial.
 
 It shows agreement on these cases and proves nothing about others. It does not compare:
 

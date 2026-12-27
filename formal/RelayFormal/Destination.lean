@@ -731,9 +731,10 @@ theorem Cidr.has_of_inside (c r : Cidr) (n : Nat) (narrower : r.hostBits ≤ c.h
     omega
   rw [← inside, split, ← Nat.div_div_eq_div_mul, ← Nat.div_div_eq_div_mul, h]
 
-/-- Every row of the registries is refused, those marked globally reachable (AS112, AMT and the like)
+/-- No row of the registries is public address space, those marked globally reachable (AS112, AMT and the like)
 included. `DST-6` leaves that open: "An address they omit, or mark globally reachable, is not thereby
-admitted". Both families are treated alike. -/
+admitted". Both families are treated alike. A policy that decodes the well-known NAT64 prefix admits from that
+row by the IPv4 address inside. -/
 theorem registry_rows_refused (n : Nat) :
     (∀ r ∈ registry4, r.prefix_.has n = true → global4 n = false) ∧
     (∀ r ∈ registry6, r.prefix_.has n = true → global6 n = false) := by

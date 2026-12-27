@@ -159,8 +159,10 @@ in either family. Four well-known IPv4 ones are refused under every policy.
 
 `DST-6` says "An address they omit, or mark globally reachable, is not thereby admitted", which leaves open
 whether such a row is refused. The model refused the AS112 row `2620:4f:8000::/48` and admitted its IPv4
-counterparts `192.31.196.0/24` and `192.175.48.0/24`, and AMT's `192.52.193.0/24`. It now refuses every row of
-both registries (`Destination.registry_rows_refused`).
+counterparts `192.31.196.0/24` and `192.175.48.0/24`, and AMT's `192.52.193.0/24`. No row
+of either registry counts as public address space any more (`Destination.registry_rows_refused`). One row is
+admitted all the same if a policy decodes the well-known NAT64 prefix, as `DST-4` allows, and then by the IPv4
+address inside; the relay does not.
 
 ### A-12. DNS outcomes (`03-destination-policy.md:78`, `01-wire-protocol.md:152`)
 
