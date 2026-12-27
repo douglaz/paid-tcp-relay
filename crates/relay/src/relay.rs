@@ -13,7 +13,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     net::SocketAddr,
     sync::{Mutex, MutexGuard},
@@ -37,6 +37,9 @@ pub struct State {
     pub unknown: BTreeSet<String>,
     pub blocked: BTreeSet<String>,
     pub removed: Removed,
+    /// By relay key and host, how often the operator removed it since the start. A connection from before a
+    /// removal ends, even when the host was recorded again since.
+    pub removals: BTreeMap<String, BTreeMap<String, u64>>,
     pub pace: Pace,
     pub changes: watch::Sender<()>,
 }
@@ -46,7 +49,8 @@ impl State {
     /// expiry.
     pub fn allowed(&self, key: &str, host: &str, now: u64) -> Result<u64, Refusal> {
         let pass = self.book.get(key).filter(|pass| self.durable && pass.active(now)).ok_or(Refusal::Pass)?;
-        if !pass.hosts.contains(host) {
+        // The removal decides, whether or not the pass itself could be stored without the host.
+        if !pass.hosts.contains(host) || self.is_removed(key, host) {
             return Err(Refusal::Destination);
         }
         if self.blocked.contains(host) {
@@ -57,6 +61,10 @@ impl State {
 
     pub fn is_removed(&self, key: &str, host: &str) -> bool {
         self.removed.get(key).is_some_and(|hosts| hosts.contains(host))
+    }
+
+    pub fn removals(&self, key: &str, host: &str) -> u64 {
+        self.removals.get(key).and_then(|hosts| hosts.get(host)).copied().unwrap_or(0)
     }
 
     /// Whether the operator blocked one of these addresses.
@@ -159,6 +167,7 @@ impl<B: Invoices> Relay<B> {
                 unknown: BTreeSet::new(),
                 blocked,
                 removed,
+                removals: BTreeMap::new(),
                 pace: Pace::new(restart, limits.paced_destinations),
                 changes: watch::channel(()).0,
             }),
@@ -325,13 +334,16 @@ impl<B: Invoices> Relay<B> {
         self.commit(state, key, pass)
     }
 
-    /// Ends a pass for good (`PAS-5`, `PAS-9`). A key without one has nothing to revoke.
+    /// Ends a pass for good (`PAS-5`, `PAS-9`). A key without one has nothing to revoke, and one that is
+    /// revoked already needs no change.
     pub fn revoke(&self, key: &str) -> Result<(), ()> {
-        self.update(key, |pass, _| {
-            let mut pass = pass.filter(|p| p.pending.is_none() && (p.revoked || p.expires != 0)).ok_or(())?;
+        let mut state = held(&self.state);
+        let pass = state.book.get(key).filter(|pass| state.durable && pass.pending.is_none());
+        let mut pass = pass.filter(|pass| pass.began()).ok_or(())?.clone();
+        if !pass.revoked {
             pass.revoked = true;
-            Ok(pass)
-        })
-        .map(drop)
+            self.commit(&mut state, key, pass)?;
+        }
+        Ok(())
     }
 }

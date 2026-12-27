@@ -4,10 +4,11 @@
 use crate::{
     auth::public_key,
     config::Config,
-    ledger::Pass,
-    lnd::Invoices,
+    ledger::{Invoice, Pass},
+    lnd::{InvoiceError, Invoices},
     policy::canonical,
     relay::{Relay, State, held},
+    timing::Limits,
 };
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -48,6 +49,15 @@ pub enum Admin {
 
 type Reply = Result<Vec<String>, String>;
 
+const FAILED: &str = "the change could not be stored";
+const KNOWN: &str = "the node has not said just now that it does not know that invoice, and only then can it be \
+                     settled by hand";
+
+/// One exchange on the socket, with the question to the node that a command can take.
+fn patience(limits: &Limits) -> Duration {
+    limits.handshake_timeout + limits.node_timeout
+}
+
 pub fn listener(dir: &Path) -> Result<UnixListener, String> {
     let path = dir.join(SOCKET);
     let unavailable = "local administration socket unavailable";
@@ -72,8 +82,15 @@ async fn read<T: DeserializeOwned>(stream: &mut UnixStream, limit: u64) -> Resul
 }
 
 impl<B: Invoices> Relay<B> {
-    pub fn administer(&self, command: Admin) -> Reply {
-        const FAILED: &str = "the change could not be stored";
+    pub async fn administer(&self, command: Admin) -> Reply {
+        match command {
+            Admin::Settle { hash, paid_at } => self.settle_by_hand(&hash, paid_at).await,
+            other => self.change(other),
+        }
+    }
+
+    /// Every command that needs nobody but the relay itself.
+    fn change(&self, command: Admin) -> Reply {
         let done = |result: Result<(), ()>| result.map(|()| Vec::new()).map_err(|()| FAILED.into());
         let mut state = held(&self.state);
         if !state.durable {
@@ -82,7 +99,8 @@ impl<B: Invoices> Relay<B> {
         match command {
             Admin::Find(host) => {
                 let holders = state.book.iter().filter(|(_, pass)| pass.hosts.contains(&host));
-                let mut keys: Vec<_> = holders.map(|(key, _)| key.clone()).collect();
+                let holders = holders.map(|(key, _)| key).filter(|key| !state.is_removed(key, &host));
+                let mut keys: Vec<_> = holders.cloned().collect();
                 keys.sort_unstable();
                 Ok(keys)
             }
@@ -98,15 +116,33 @@ impl<B: Invoices> Relay<B> {
                 done(self.store(&mut state, "blocked.json", &next).map(|()| state.blocked = next))
             }
             Admin::Remove { pass, host } => {
-                let held = state.book.get(&pass).is_some_and(|pass| pass.hosts.contains(&host));
-                if !held && !state.is_removed(&pass, &host) {
-                    return Err("that pass does not hold that destination".into());
+                if !state.is_removed(&pass, &host) {
+                    if !state.book.get(&pass).is_some_and(|pass| pass.hosts.contains(&host)) {
+                        return Err("that pass does not hold that destination".into());
+                    }
+                    let mut next = state.removed.clone();
+                    next.entry(pass.clone()).or_default().insert(host.clone());
+                    if self.store(&mut state, "removed.json", &next).is_err() {
+                        return Err(FAILED.into());
+                    }
+                    state.removed = next;
+                    *state.removals.entry(pass.clone()).or_default().entry(host.clone()).or_default() += 1;
                 }
-                done(self.remove(&mut state, &pass, host))
+                // The stored removal decides from here on. If the pass still lists the host, the next start
+                // takes it off.
+                self.strike(&mut state, &pass, &host).map(|()| Vec::new()).map_err(|()| {
+                    "the destination is refused from now on, but the pass could not be stored without it: \
+                     repeat the command"
+                        .into()
+                })
             }
             Admin::Allow { pass, host } => {
                 if !state.is_removed(&pass, &host) {
                     return Err("that destination was not removed from that pass".into());
+                }
+                // Only a new record brings the host back.
+                if self.strike(&mut state, &pass, &host).is_err() {
+                    return Err(FAILED.into());
                 }
                 let mut next = state.removed.clone();
                 // The key stays, with no hosts, so that the file never looks like a lost one.
@@ -118,55 +154,57 @@ impl<B: Invoices> Relay<B> {
                 let unknown = quotes.filter(|(_, quote)| state.unknown.contains(&quote.hash));
                 Ok(unknown.map(|(key, quote)| format!("{} {key}", quote.hash)).collect())
             }
-            Admin::Settle { hash, paid_at } => {
-                let quote = |pass: &Pass| pass.pending.as_ref().is_some_and(|quote| quote.hash == hash);
-                let found = state.book.iter().find(|(_, pass)| quote(pass));
-                let Some((key, pass)) = found.map(|(key, pass)| (key.clone(), pass.clone())) else {
-                    return Err("no quote is waiting for that payment hash".into());
-                };
-                if !state.unknown.contains(&hash) {
-                    return Err("the node has not said that it does not know that invoice, so its own \
-                                answer decides"
-                        .into());
-                }
-                if paid_at.is_some_and(|at| at == 0 || at > self.now()) {
-                    return Err("the time of payment must be in Unix seconds and not in the future".into());
-                }
-                done(self.settle_by_hand(&mut state, &key, pass, hash, paid_at))
-            }
+            Admin::Settle { .. } => Err(KNOWN.into()),
             Admin::Block(_) => Err("that is no destination as passes record one".into()),
         }
     }
 
-    /// The removal is stored first. If the relay stops before the pass is, the next start takes the host
-    /// off it.
-    fn remove(&self, state: &mut State, key: &str, host: String) -> Result<(), ()> {
-        let mut next = state.removed.clone();
-        if next.entry(key.into()).or_default().insert(host.clone()) {
-            self.store(state, "removed.json", &next)?;
-            state.removed = next;
-        }
+    /// Takes a removed host off the pass's own record.
+    fn strike(&self, state: &mut State, key: &str, host: &str) -> Result<(), ()> {
         let Some(mut pass) = state.book.get(key).cloned() else { return Ok(()) };
-        if pass.hosts.remove(&host) { self.commit(state, key, pass).map(drop) } else { Ok(()) }
+        if pass.hosts.remove(host) { self.commit(state, key, pass).map(drop) } else { Ok(()) }
     }
 
-    fn settle_by_hand(
-        &self,
-        state: &mut State,
-        key: &str,
-        pass: Pass,
-        hash: String,
-        paid_at: Option<u64>,
-    ) -> Result<(), ()> {
-        if paid_at.is_none() {
-            let mut next = state.missing.clone();
-            next.insert(hash.clone());
-            self.store(state, "missing.json", &next)?;
-            state.missing = next;
+    /// Asks the node about the quote now, and goes on only if it does not know the invoice and nothing else
+    /// happened to the quote meanwhile. An earlier answer may be out of date.
+    async fn settle_by_hand(&self, hash: &str, paid_at: Option<u64>) -> Reply {
+        let waiting = |state: &State| -> Result<(String, Pass, Invoice), String> {
+            let mut quotes =
+                state.book.iter().filter_map(|(key, pass)| Some((key, pass, pass.pending.as_ref()?)));
+            let (key, pass, quote) = quotes
+                .find(|(_, _, quote)| quote.hash == hash)
+                .ok_or("no quote is waiting for that payment hash")?;
+            // Any answer that the node does know it takes it off this list, one that came meanwhile too.
+            if !state.unknown.contains(hash) {
+                return Err(KNOWN.into());
+            }
+            Ok((key.clone(), pass.clone(), quote.clone()))
+        };
+        let (key, pass, quote) = waiting(&held(&self.state))?;
+        if paid_at.is_some_and(|at| at == 0 || at > self.now()) {
+            return Err("the time of payment must be in Unix seconds and not in the future".into());
         }
-        self.conclude(state, key, pass, paid_at.unwrap_or(0))?;
-        state.unknown.remove(&hash);
-        Ok(())
+        let answer = self.invoices.settlement(hash, quote.sats, &quote.invoice).await;
+        if answer != Err(InvoiceError::Missing) {
+            let _ = self.invoice_result(answer);
+            return Err(KNOWN.into());
+        }
+        let mut state = held(&self.state);
+        if waiting(&state)?.1 != pass || !state.durable || self.wrong_node() {
+            return Err("the quote or the relay changed while the node was asked: try again".into());
+        }
+        let settle = || -> Result<(), ()> {
+            if paid_at.is_none() {
+                let mut next = state.missing.clone();
+                next.insert(hash.into());
+                self.store(&mut state, "missing.json", &next)?;
+                state.missing = next;
+            }
+            self.conclude(&mut state, &key, pass, paid_at.unwrap_or(0))?;
+            state.unknown.remove(hash);
+            Ok(())
+        };
+        settle().map(|()| Vec::new()).map_err(|()| FAILED.into())
     }
 
     pub async fn admin(&self, listener: UnixListener) {
@@ -175,9 +213,11 @@ impl<B: Invoices> Relay<B> {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
-            let _ = timeout(self.limits.handshake_timeout, async {
-                let request = read(&mut stream, REQUEST_MAX).await;
-                let reply = request.and_then(|request| self.administer(request));
+            let _ = timeout(patience(&self.limits), async {
+                let reply = match read(&mut stream, REQUEST_MAX).await {
+                    Ok(request) => self.administer(request).await,
+                    Err(error) => Err(error),
+                };
                 if let Ok(reply) = serde_json::to_vec(&reply) {
                     let _ = stream.write_all(&reply).await;
                 }
@@ -236,7 +276,7 @@ pub async fn run(config: &Config, action: &str) -> Result<(), String> {
     }
     let command = command(action, ask)?;
     let lists = matches!(command, Admin::Find(_) | Admin::Unknown);
-    let answer = send(&config.paid.state_dir, &command, config.limits.handshake_timeout).await?;
+    let answer = send(&config.paid.state_dir, &command, patience(&config.limits)).await?;
     if lists {
         answer.iter().for_each(|line| println!("{line}"));
     } else {
@@ -262,7 +302,7 @@ pub async fn send(dir: &Path, command: &Admin, within: Duration) -> Reply {
 mod tests {
     use super::*;
     use crate::{
-        ledger::{Invoice, load},
+        ledger::load,
         lnd::InvoiceError,
         testing::{HOST, Lab, NOW, Node, Signer, VISITOR, pass},
     };
@@ -280,10 +320,10 @@ mod tests {
         let (key, host) = named(&holder);
         let remove = || Admin::Remove { pass: key.clone(), host: host.clone() };
         let wrong = Admin::Remove { pass: key.clone(), host: "1.0.0.2".into() };
-        assert!(relay.administer(wrong).is_err());
-        relay.administer(remove()).unwrap();
-        relay.administer(remove()).unwrap();
-        assert_eq!(relay.administer(Admin::Find(host.clone())).unwrap(), [other.public()]);
+        assert!(relay.administer(wrong).await.is_err());
+        relay.administer(remove()).await.unwrap();
+        relay.administer(remove()).await.unwrap();
+        assert_eq!(relay.administer(Admin::Find(host.clone())).await.unwrap(), [other.public()]);
         let record = holder.control(&["record", HOST]);
         assert_eq!(relay.action(&record, VISITOR).await, Err(()));
         // The same record on another pass, and the rest of this one, stand.
@@ -301,9 +341,35 @@ mod tests {
         assert!(held(&relay.state).allowed(&key, HOST, NOW).is_err());
         assert_eq!(relay.action(&record, VISITOR).await, Err(()));
         let allow = || Admin::Allow { pass: key.clone(), host: host.clone() };
-        relay.administer(allow()).unwrap();
-        assert!(relay.administer(allow()).is_err());
+        relay.administer(allow()).await.unwrap();
+        assert!(relay.administer(allow()).await.is_err());
         assert_eq!(relay.action(&record, VISITOR).await.unwrap().1["status"], "recorded");
+    }
+
+    #[tokio::test]
+    async fn a_stored_removal_counts_whatever_became_of_the_pass() {
+        let lab = Lab::new();
+        let relay = lab.relay(Node::default());
+        let holder = Signer::new(1);
+        let (key, host) = (holder.public(), HOST.to_owned());
+        relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
+        // The next replacement of passes.json cannot be made.
+        let blocker = lab.state("passes.json.new");
+        fs::create_dir(&blocker).unwrap();
+        let remove = Admin::Remove { pass: key.clone(), host: host.clone() };
+        assert!(relay.administer(remove.clone()).await.unwrap_err().contains("is refused from now on"));
+        let allowed = || held(&relay.state).allowed(&key, HOST, NOW);
+        assert_eq!(allowed(), Err(crate::auth::Refusal::Destination));
+        assert_eq!(relay.administer(Admin::Find(host.clone())).await, Ok(vec![]));
+        // Allowing it again needs the pass without the host first, so that only a new record brings it back.
+        let allow = Admin::Allow { pass: key.clone(), host };
+        assert!(relay.administer(allow.clone()).await.is_err());
+        fs::remove_dir(blocker).unwrap();
+        relay.administer(remove).await.unwrap();
+        relay.administer(allow).await.unwrap();
+        assert_eq!(allowed(), Err(crate::auth::Refusal::Destination));
+        assert!(relay.action(&holder.control(&["record", HOST]), VISITOR).await.is_ok());
+        assert_eq!(allowed(), Ok(NOW + 86400));
     }
 
     #[tokio::test]
@@ -325,7 +391,8 @@ mod tests {
             length: 1,
         };
         // While the node knows the invoice, its answer decides.
-        assert!(relay.administer(settle(0, Some(NOW - 5))).is_err());
+        assert!(relay.administer(settle(0, Some(NOW - 5))).await.is_err());
+        let stands = |n: usize| held(&relay.state).book[&keys[n]].pending.is_some();
         relay.invoices.answers(Err(InvoiceError::Missing));
         relay.reconcile_once().await.unwrap();
         for buy in [true, false] {
@@ -333,17 +400,37 @@ mod tests {
             assert_eq!(answer["reason"], "payment-unavailable");
         }
         assert_eq!(relay.invoices.issued.load(std::sync::atomic::Ordering::Relaxed), 2);
-        let listed: BTreeSet<_> = relay.administer(Admin::Unknown).unwrap().into_iter().collect();
+        let listed: BTreeSet<_> = relay.administer(Admin::Unknown).await.unwrap().into_iter().collect();
         assert_eq!(listed, [0, 1].map(|n| format!("{} {}", hashes[n], keys[n])).into());
 
-        assert!(relay.administer(settle(0, Some(NOW + 1))).is_err());
-        assert!(relay.administer(settle(0, Some(0))).is_err());
-        relay.administer(settle(0, Some(NOW - 5))).unwrap();
-        relay.administer(settle(1, None)).unwrap();
-        assert!(relay.administer(settle(1, None)).is_err());
+        // It did not know it a moment ago. What it says now decides, and so does no answer.
+        for answer in [Ok(None), Ok(Some(NOW)), Err(InvoiceError::Unavailable), Err(InvoiceError::Invalid)] {
+            relay.invoices.answers(answer);
+            for paid_at in [Some(NOW - 5), None] {
+                assert!(relay.administer(settle(0, paid_at)).await.is_err() && stands(0), "{answer:?}");
+            }
+        }
+        relay.invoices.answers(Err(InvoiceError::Missing));
+        relay.reconcile_once().await.unwrap();
+        // Another answer about the quote comes in while the node is asked.
+        {
+            let mut asking = std::pin::pin!(relay.administer(settle(0, None)));
+            assert!(futures_util::FutureExt::now_or_never(asking.as_mut()).is_none());
+            relay.invoices.answers(Ok(None));
+            relay.settle(&keys[0], &quote(0)).await.unwrap();
+            assert!(asking.await.is_err() && stands(0));
+        }
+        relay.invoices.answers(Err(InvoiceError::Missing));
+        relay.reconcile_once().await.unwrap();
+
+        assert!(relay.administer(settle(0, Some(NOW + 1))).await.is_err());
+        assert!(relay.administer(settle(0, Some(0))).await.is_err());
+        relay.administer(settle(0, Some(NOW - 5))).await.unwrap();
+        relay.administer(settle(1, None)).await.unwrap();
+        assert!(relay.administer(settle(1, None)).await.is_err());
         // An answer of the node that was on its way meanwhile changes nothing.
         assert!(relay.settle(&keys[1], &quote(1)).await.is_err());
-        assert_eq!(relay.administer(Admin::Unknown), Ok(vec![]));
+        assert_eq!(relay.administer(Admin::Unknown).await, Ok(vec![]));
         let paid = relay.purchase(&keys[0], false, VISITOR).await.unwrap().1;
         assert_eq!(
             (paid["status"].as_str(), paid["expires"].as_u64()),

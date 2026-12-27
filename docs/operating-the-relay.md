@@ -194,7 +194,12 @@ answered `payment-unavailable`, and `missing_invoices` counts it (`PAS-11`). Dec
 3. `--action settle-paid` asks for the time of payment and starts the pass at that time. `--action settle-unpaid`
    ends the quote, and the buyer can buy again.
 
-The relay takes a decision only while the node says that it does not know the invoice. Quotes that ended unpaid
+Use `settle-unpaid` only after the invoice's own time has passed. Until then the buyer can still pay it, should the
+node come to know it again. The invoice stands in `passes.json`, under the public key, and
+`lncli decodepayreq` shows its `timestamp` and its `expiry`, both in seconds.
+
+The relay asks the node at that moment. It takes the decision only if the node answers that it does not know the
+invoice, and if nothing else happened to the quote meanwhile. Otherwise nothing changes. Quotes that ended unpaid
 in this way are kept in `missing.json`, and `missing_invoices` goes on counting them.
 
 ## Backup and restore

@@ -276,7 +276,10 @@ impl Invoices for Node {
     }
 
     async fn settlement(&self, _: &str, _: u64, _: &str) -> Result<Option<u64>, InvoiceError> {
-        *self.answer.lock().unwrap()
+        let answer = *self.answer.lock().unwrap();
+        // On its way, for as long as a test polls nothing.
+        tokio::task::yield_now().await;
+        answer
     }
 }
 

@@ -63,12 +63,21 @@ impl From<Ending> for Stop {
     }
 }
 
+/// What a connection was let in for.
+struct Claim {
+    key: String,
+    host: String,
+    /// The address its dial went to, once it started.
+    address: Option<IpAddr>,
+    /// How often the host had been removed from the pass by then.
+    removals: u64,
+}
+
 /// A connection that got its OK.
 struct Opened<'a, T> {
     tcp: T,
     session: Session<'a>,
-    key: String,
-    address: IpAddr,
+    claim: Claim,
 }
 
 async fn refuse(ws: &mut Ws, refusal: Refusal, within: Duration) {
@@ -156,33 +165,29 @@ fn policy_close(reason: Refusal) -> Ending {
 }
 
 impl<B: Invoices> Relay<B> {
-    /// Whether `key` may still hold a connection to `host`, dialed at `address` if it was, and until when.
-    /// A block ends a connection as a removal does, because `WIR-12` has no other word for it.
-    fn standing(
-        &self,
-        state: &State,
-        key: &str,
-        host: &str,
-        address: Option<IpAddr>,
-    ) -> Result<u64, Refusal> {
+    /// Whether a connection may still stand, and until when. A block ends it as a removal does, because
+    /// `WIR-12` has no other word for it.
+    fn standing(&self, state: &State, claim: &Claim) -> Result<u64, Refusal> {
         if self.wrong_node() {
             return Err(Refusal::Pass);
         }
-        let until = match state.allowed(key, host, self.now()) {
+        let until = match state.allowed(&claim.key, &claim.host, self.now()) {
             Err(Refusal::Address) => return Err(Refusal::Destination),
             other => other?,
         };
-        if address.is_some_and(|ip| state.blocked.contains(&ip.to_string())) {
+        if state.removals(&claim.key, &claim.host) != claim.removals
+            || claim.address.is_some_and(|ip| state.blocked.contains(&ip.to_string()))
+        {
             return Err(Refusal::Destination);
         }
         Ok(until)
     }
 
     /// Ready once a pending or live connection may no longer stand (`PAS-9`).
-    async fn terminated(&self, key: &str, host: &str, address: Option<IpAddr>) -> Refusal {
+    async fn terminated(&self, claim: &Claim) -> Refusal {
         let mut changes = held(&self.state).changes.subscribe();
         loop {
-            let until = match self.standing(&held(&self.state), key, host, address) {
+            let until = match self.standing(&held(&self.state), claim) {
                 Ok(until) => until,
                 Err(reason) => return reason,
             };
@@ -205,7 +210,7 @@ impl<B: Invoices> Relay<B> {
         match self.open_tunnel(&mut ws, host, number).await {
             Ok(opened) => {
                 drop(places);
-                self.forward(ws, host, opened).await;
+                self.forward(ws, opened).await;
             }
             Err(Stop::Refuse(refusal)) => refuse(&mut ws, refusal, within).await,
             Err(Stop::End(ending)) => finish(&mut ws, ending, false, within).await,
@@ -232,7 +237,12 @@ impl<B: Invoices> Relay<B> {
         }
         let destination = ["destination", host, &port.to_string()];
         let key = auth::connection(&event, &self.url, &challenge, self.now(), destination)?;
-        held(&self.state).allowed(&key, host, self.now())?;
+        let mut claim = {
+            let state = held(&self.state);
+            state.allowed(&key, host, self.now())?;
+            let removals = state.removals(&key, host);
+            Claim { key, host: host.to_owned(), address: None, removals }
+        };
         let deadline = Instant::now() + timing().dial_timeout;
 
         let check = async {
@@ -247,23 +257,24 @@ impl<B: Invoices> Relay<B> {
         };
         let to = tokio::select! { biased;
             ending = early(ws) => return Err(ending.into()),
-            reason = self.terminated(&key, host, None) => return Err(reason.into()),
+            reason = self.terminated(&claim) => return Err(reason.into()),
             _ = sleep_until(deadline) => return Err(Refusal::Dial.into()),
             checked = check => checked?,
         };
         let address = to.ip();
-        let session = self.usage.session(&key)?;
+        claim.address = Some(address);
+        let session = self.usage.session(&claim.key)?;
         // One atomic step (`DST-3`): the pass still stands, every count has room and is taken, and only then
         // is there a dial.
         let dial = {
             let mut state = held(&self.state);
-            self.standing(&state, &key, host, Some(address))?;
-            state.pace.start(&key, host, address, Instant::now())?;
+            self.standing(&state, &claim)?;
+            state.pace.start(&claim.key, host, address, Instant::now())?;
             (self.machine.connect)(to)
         };
         let tcp = tokio::select! { biased;
             ending = early(ws) => return Err(ending.into()),
-            reason = self.terminated(&key, host, Some(address)) => return Err(reason.into()),
+            reason = self.terminated(&claim) => return Err(reason.into()),
             _ = sleep_until(deadline) => return Err(Refusal::Dial.into()),
             dialed = dial => dialed.and_then(|tcp| transport(tcp, &self.limits)).map_err(|_| Refusal::Dial)?,
         };
@@ -271,36 +282,36 @@ impl<B: Invoices> Relay<B> {
         let send = poll_fn(|cx| {
             // The lock is held across the attempt, so that a revocation is before the OK or after it.
             let state = held(&self.state);
-            self.standing(&state, &key, host, Some(address))?;
+            self.standing(&state, &claim)?;
             poll_ok(ws, &mut begun, cx).map_err(Stop::from)
         });
         let sent = tokio::select! { biased;
-            reason = self.terminated(&key, host, Some(address)) => Err(reason.into()),
+            reason = self.terminated(&claim) => Err(reason.into()),
             _ = sleep_until(deadline) => Err(Refusal::Dial.into()),
             sent = send => sent,
         };
         match sent {
-            Ok(()) => Ok(Opened { tcp, session, key, address }),
+            Ok(()) => Ok(Opened { tcp, session, claim }),
             Err(_) if begun => Err(Ending::Disconnect.into()),
             Err(stop) => Err(stop),
         }
     }
 
-    async fn forward(&self, mut ws: Ws, host: &str, opened: Opened<'_, impl Io>) {
-        let Opened { tcp, mut session, key, address } = opened;
+    async fn forward(&self, mut ws: Ws, opened: Opened<'_, impl Io>) {
+        let Opened { tcp, mut session, claim } = opened;
         let mut payload_pending = false;
         let ending = {
             let bridge = bridge(&mut ws, tcp, &mut session, &mut payload_pending);
             tokio::pin!(bridge);
             let forward = poll_fn(|cx| {
                 let state = held(&self.state);
-                match self.standing(&state, &key, host, Some(address)) {
+                match self.standing(&state, &claim) {
                     Ok(_) => bridge.as_mut().poll(cx),
                     Err(reason) => Poll::Ready(policy_close(reason)),
                 }
             });
             tokio::select! { biased;
-                reason = self.terminated(&key, host, Some(address)) => policy_close(reason),
+                reason = self.terminated(&claim) => policy_close(reason),
                 ending = forward => ending,
             }
         };
@@ -311,8 +322,9 @@ impl<B: Invoices> Relay<B> {
 mod tests {
     use super::*;
     use crate::{
+        admin::Admin,
         limits::Usage,
-        testing::{HOST, Lab, Node, Signer, pass, relay_socket},
+        testing::{HOST, Lab, Node, Signer, VISITOR, pass, relay_socket},
     };
     use tokio::io::{DuplexStream, duplex};
     use tokio_tungstenite::{
@@ -332,6 +344,10 @@ mod tests {
         let server = relay_socket(&lab.config, Box::new(limit_writes(relay, stall))).await;
         let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
         (server, client, limit_writes(near, stall), far)
+    }
+
+    fn claim(key: &str, address: Option<IpAddr>) -> Claim {
+        Claim { key: key.into(), host: HOST.into(), address, removals: 0 }
     }
 
     /// Carries one tunnel to its end and says what the end was.
@@ -448,13 +464,13 @@ mod tests {
             let (tcp, mut destination) = duplex(1024);
             let ws = relay_socket(&lab.config, Box::new(socket)).await;
             let session = relay.usage.session(&key).unwrap();
-            let opened = Opened { tcp, session, key: key.clone(), address: HOST.parse().unwrap() };
+            let opened = Opened { tcp, session, claim: claim(&key, Some(HOST.parse().unwrap())) };
             let peer = async {
                 destination.write_all(b"queued payload").await.unwrap();
                 assert_eq!(client.read_u8().await.unwrap(), 0x82);
                 // That read only wakes the relay. The pass ends before it polls the write again.
                 if block {
-                    relay.administer(crate::admin::Admin::Block(HOST.into())).unwrap();
+                    relay.administer(Admin::Block(HOST.into())).await.unwrap();
                 } else {
                     relay.revoke(&key).unwrap();
                 }
@@ -462,8 +478,28 @@ mod tests {
                 client.read_to_end(&mut rest).await.unwrap();
                 assert!(rest.is_empty());
             };
-            tokio::join!(relay.forward(ws, HOST, opened), peer);
+            tokio::join!(relay.forward(ws, opened), peer);
         }
+    }
+
+    #[tokio::test]
+    async fn a_removal_ends_what_was_there_even_if_the_host_is_back_at_once() {
+        let lab = Lab::new();
+        let relay = lab.relay(Node::default());
+        let key = Signer::new(1).public();
+        relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
+        let before = claim(&key, Some(HOST.parse().unwrap()));
+        let mut ended = std::pin::pin!(relay.terminated(&before));
+        assert!(futures_util::FutureExt::now_or_never(ended.as_mut()).is_none());
+        // All of this before the connection looks again.
+        let (pass, host) = (key.clone(), HOST.to_owned());
+        relay.administer(Admin::Remove { pass: pass.clone(), host: host.clone() }).await.unwrap();
+        relay.administer(Admin::Allow { pass, host }).await.unwrap();
+        relay.action(&Signer::new(1).control(&["record", HOST]), VISITOR).await.unwrap();
+        assert!(held(&relay.state).allowed(&key, HOST, relay.now()).is_ok());
+        assert_eq!(ended.await, Refusal::Destination);
+        let after = Claim { removals: 1, ..claim(&key, None) };
+        assert!(relay.standing(&held(&relay.state), &after).is_ok());
     }
 
     #[tokio::test(start_paused = true)]
@@ -472,7 +508,8 @@ mod tests {
         let relay = lab.relay(Node::default());
         let key = Signer::new(1).public();
         relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
-        let ended = relay.terminated(&key, HOST, None);
+        let claim = claim(&key, None);
+        let ended = relay.terminated(&claim);
         tokio::pin!(ended);
         assert!(timeout(Duration::from_secs(3600), ended.as_mut()).await.is_err());
         lab.world.now.fetch_add(86400, std::sync::atomic::Ordering::Relaxed);

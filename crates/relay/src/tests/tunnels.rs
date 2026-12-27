@@ -227,7 +227,7 @@ async fn the_checks_run_in_their_order_and_nothing_is_dialed_before_the_last() {
         .update(&expired.public(), |_, _| Ok(crate::ledger::Pass { expires: NOW, ..pass(&[HOST]) }))
         .unwrap();
     for host in ["1.1.1.1", "1.1.1.2", "9.9.9.8"] {
-        relay.administer(Admin::Block(host.into())).unwrap();
+        relay.administer(Admin::Block(host.into())).await.unwrap();
     }
     let mut slots = Vec::new();
     let address = [
@@ -399,7 +399,7 @@ async fn a_pass_that_ends_while_its_dial_is_open_gets_no_ok() {
         while lab.world.dialed().is_empty() {
             tokio::task::yield_now().await;
         }
-        relay.administer(Admin::Block(HOST.into())).unwrap();
+        relay.administer(Admin::Block(HOST.into())).await.unwrap();
         (next(&mut client).await.unwrap(), next(&mut client).await.unwrap_err())
     };
     let (seen, ()) = tokio::join!(client, relay.tunnel(server, HOST, "22", places(&relay)));

@@ -43,7 +43,15 @@ async fn a_pass_is_bought_used_revoked_and_never_comes_back() {
     let status = relay.purchase(&key, false, VISITOR).await.unwrap().1;
     assert_eq!((&status["status"], &status["remaining"]), (&json!("active"), &json!(0)));
 
-    assert!(!refused(&["revoke"]).await && !refused(&["revoke"]).await);
+    assert!(!refused(&["revoke"]).await);
+    // A repeat is answered the same and writes nothing: here it could not.
+    let blocker = lab.state("passes.json.new");
+    std::fs::create_dir(&blocker).unwrap();
+    assert_eq!(
+        relay.action(&holder.control(&["revoke"]), VISITOR).await,
+        Ok((200, json!({"status": "revoked"})))
+    );
+    std::fs::remove_dir(blocker).unwrap();
     assert!(refused(&["record", "1.1.1.1"]).await);
     drop(relay);
     // An interrupted replacement has no authority. The last commit does.
