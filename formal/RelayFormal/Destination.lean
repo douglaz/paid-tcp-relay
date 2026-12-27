@@ -65,8 +65,8 @@ theorem Cidr.has_iff_range (c : Cidr) (a : Nat) (aligned : c.base % 2 ^ c.hostBi
 
 /-! ## The IPv4 table -/
 
-/-- Refused IPv4 prefixes: the special-purpose registry's rows that are not globally reachable
-(`registry_refusals_kept`), and multicast, which the registry omits and `DST-6` still refuses. -/
+/-- Refused IPv4 prefixes: every row of the special-purpose registry, those marked globally reachable
+included (`registry_rows_refused`), and multicast, which the registry omits and `DST-6` still refuses. -/
 def v4Table : List Cidr :=
   [ ⟨ip 0 0 0 0, 24⟩        -- this network, unspecified
   , ⟨ip 10 0 0 0, 24⟩       -- private
@@ -76,17 +76,20 @@ def v4Table : List Cidr :=
   , ⟨ip 172 16 0 0, 20⟩     -- private
   , ⟨ip 192 0 0 0, 8⟩       -- IETF protocol assignments
   , ⟨ip 192 0 2 0, 8⟩       -- documentation
+  , ⟨ip 192 31 196 0, 8⟩    -- AS112 anycast
+  , ⟨ip 192 52 193 0, 8⟩    -- AMT anycast
   , ⟨ip 192 88 99 0, 8⟩     -- deprecated 6to4 relay anycast
   , ⟨ip 192 168 0 0, 16⟩    -- private
+  , ⟨ip 192 175 48 0, 8⟩    -- AS112 anycast
   , ⟨ip 198 18 0 0, 17⟩     -- benchmarking
   , ⟨ip 198 51 100 0, 8⟩    -- documentation
   , ⟨ip 203 0 113 0, 8⟩     -- documentation
   , ⟨ip 224 0 0 0, 28⟩      -- multicast
   , ⟨ip 240 0 0 0, 28⟩ ]    -- reserved, limited broadcast
 
-/-- `DST-4`'s explicit list of metadata endpoints, IPv4 only, with four known ones standing in for the entries an
-operator maintains. The last one is globally routable by every address table, so only an explicit entry
-refuses it (finding A-03). -/
+/-- The well-known IPv4 metadata endpoints, which every policy refuses. The entries an operator adds for its own
+networks are `Policy.listed4` and `Policy.listed6`. The last one here is globally routable by every address
+table, so only an explicit entry refuses it (finding A-03). -/
 def metadata4 : List Nat :=
   [ip 169 254 169 254, ip 100 100 100 200, ip 192 0 0 192, ip 168 63 129 16]
 
@@ -279,6 +282,9 @@ structure Policy where
   inventoryCurrent : Bool
   self4 : List Nat
   self6 : List Nat
+  /-- `DST-4`: the metadata endpoints the operator lists besides `metadata4`. -/
+  listed4 : List Nat
+  listed6 : List Nat
   /-- `/v2/` profile: the required environment inventory is complete and current. -/
   envCurrent : Bool
   env4 : List Cidr
@@ -298,10 +304,11 @@ def Policy.withoutOptions (p : Policy) : Policy :=
     envCurrent := true, env4 := [], env6 := []
     coversPort := fun _ => true, covers4 := true, covers6 := true }
 
-/-- IPv4 admission: public unicast, not this relay, not an excluded environment target. -/
+/-- IPv4 admission: public unicast, not this relay, not an excluded environment target, not a listed metadata
+endpoint. -/
 def admit4 (p : Policy) (n : Nat) : Bool :=
   p.inventoryCurrent && p.envCurrent && global4 n && !(p.self4.contains n) &&
-    !(p.env4.any (·.has n))
+    !(p.env4.any (·.has n)) && !(p.listed4.contains n)
 
 /-- The well-known NAT64 prefix. -/
 def nat64 : Cidr := ⟨hex2 0x0064 0xff9b, 32⟩
@@ -309,6 +316,7 @@ def nat64 : Cidr := ⟨hex2 0x0064 0xff9b, 32⟩
 /-- IPv6 admission. -/
 def admit6 (p : Policy) (n : Nat) : Bool :=
   p.inventoryCurrent && p.envCurrent && !(p.self6.contains n) && !(p.env6.any (·.has n)) &&
+    !(p.listed6.contains n) &&
     p.translated.all (fun t => !t.prefix_.has n || admit4 p (t.embedded n)) &&
     (global6 n || (p.decodeNat64 && nat64.has n && admit4 p (n % 2 ^ 32)))
 
@@ -433,12 +441,18 @@ theorem admitted_address_sound (p : Policy) (a : Addr) (h : admitAddr p a = true
   | v6 x =>
     have ht := fun t ht under => translated_prefix_judged_by_embedded_ipv4 p t ht x under h
     simp [admitAddr, admit6] at h
-    refine ⟨h.2.1.1.1.1.1, h.2.1.1.1.1.2, h.2.1.1.1.2, ?_, ht, ?_⟩
+    refine ⟨h.2.1.1.1.1.1.1, h.2.1.1.1.1.1.2, h.2.1.1.1.1.2, ?_, ht, ?_⟩
     · intro c hc
-      exact h.2.1.1.2 c hc
+      exact h.2.1.1.1.2 c hc
     · rcases h.2.2 with g | g
       · exact .inl g
       · exact .inr ⟨g.1.2, g.2⟩
+
+/-- `DST-4`: every endpoint the operator lists is refused by exact address, in either family. -/
+theorem listed_endpoint_refused (p : Policy) :
+    (∀ x : V4, x.val ∈ p.listed4 → admitAddr p (.v4 x) = false) ∧
+      ∀ x : V6, x.val ∈ p.listed6 → admitAddr p (.v6 x) = false := by
+  constructor <;> intro x h <;> simp [admitAddr, admit4, admit6, h]
 
 /-- `DST-4`: missing, stale or incomplete self inventory fails closed. -/
 theorem stale_inventory_fails_closed (p : Policy) (a : Addr) (h : p.inventoryCurrent = false) :
@@ -451,8 +465,9 @@ theorem options_only_refuse (p : Policy) (port : Nat) (a : Addr) (h : admitTarge
   have v4 : ∀ n, admit4 p n = true → admit4 p.withoutOptions n = true := by
     intro n h
     simp only [admit4, Bool.and_eq_true] at h
-    show (p.inventoryCurrent && true && global4 n && !(p.self4.contains n) && true) = true
-    rw [h.1.1.1.1, h.1.1.2, h.1.2]
+    show (p.inventoryCurrent && true && global4 n && !(p.self4.contains n) && true &&
+      !(p.listed4.contains n)) = true
+    rw [h.1.1.1.1.1, h.1.1.1.2, h.1.1.2, h.2]
     rfl
   cases a with
   | v4 x =>
@@ -461,7 +476,7 @@ theorem options_only_refuse (p : Policy) (port : Nat) (a : Addr) (h : admitTarge
   | v6 x =>
     simp only [admitTarget, admitAddr, admit6, Bool.and_eq_true, Bool.or_eq_true,
       List.all_eq_true] at h
-    obtain ⟨_, _, ⟨⟨⟨⟨⟨h1, _⟩, h2⟩, _⟩, h3⟩, h4⟩⟩ := h
+    obtain ⟨_, _, ⟨⟨⟨⟨⟨⟨h1, _⟩, h2⟩, _⟩, h5⟩, h3⟩, h4⟩⟩ := h
     have h3' : p.translated.all
         (fun t => !t.prefix_.has x.val || admit4 p.withoutOptions (t.embedded x.val)) = true :=
       List.all_eq_true.mpr fun t ht => by
@@ -474,10 +489,11 @@ theorem options_only_refuse (p : Policy) (port : Nat) (a : Addr) (h : admitTarge
       · simp [g]
       · simp [g, v4 _ g']
     show (p.inventoryCurrent && true && !(p.self6.contains x.val) && true &&
+      !(p.listed6.contains x.val) &&
       p.translated.all (fun t => !t.prefix_.has x.val || admit4 p.withoutOptions (t.embedded x.val)) &&
       (global6 x.val ||
         (p.decodeNat64 && nat64.has x.val && admit4 p.withoutOptions (x.val % 2 ^ 32)))) = true
-    rw [h1, h2, h3', h4']
+    rw [h1, h2, h5, h3', h4']
     rfl
 
 /-- An environment exclusion covers the whole host: no port reaches it. Only `/v2/` has such
@@ -527,18 +543,19 @@ theorem uncovered_answers_refused (p : Policy) (port : Nat) (as : List Addr)
   simp [admitAnswers, this]
 
 /-- **`DST-4`, IPv4 behind IPv6 (finding A-01).** Take any IPv4 address in a class `DST-4` names
-(loopback, link-local with the metadata service, RFC 1918, unspecified, ...), any listed metadata
-endpoint, or any address of the relay's own. No mapped, compatible, NAT64, 6to4 or Teredo form of it
-is admitted on any port under any policy, and one such DNS answer refuses the connection. -/
+(loopback, link-local with the metadata service, RFC 1918, unspecified, ...), any metadata endpoint, the
+operator's included, or any address of the relay's own. No mapped, compatible, NAT64, 6to4 or Teredo form of
+it is admitted on any port under any policy, and one such DNS answer refuses the connection. -/
 theorem no_forbidden_ipv4_behind_ipv6 (p : Policy) (e : Encap) (v : V4) (x : V6)
     (carries : e.Carries x.val v.val)
-    (forbidden : (∃ k : Class4, k.Mem v.val) ∨ v.val ∈ metadata4 ∨ v.val ∈ p.self4) :
+    (forbidden : (∃ k : Class4, k.Mem v.val) ∨ v.val ∈ metadata4 ∨ v.val ∈ p.listed4 ∨ v.val ∈ p.self4) :
     (∀ port, admitTarget p port (.v6 x) = false) ∧
       ∀ port as, .v6 x ∈ as → admitAnswers p port as = none := by
   have refused : admit4 p v.val = false := by
-    rcases forbidden with ⟨k, h⟩ | h | h
+    rcases forbidden with ⟨k, h⟩ | h | h | h
     · simp [admit4, forbidden_ipv4_class_refused k v.val h]
     · simp [admit4, metadata_endpoint_refused v.val h]
+    · simp [admit4, h]
     · simp [admit4, h]
   exact ⟨fun port => by simp [admitTarget, ssrf_encapsulated_ipv4_refused p e v x carries refused],
     fun port as mem => dns_any_forbidden_answer_refused p port as _ mem
@@ -704,6 +721,37 @@ theorem registry_refusals_kept (n : Nat) :
       rw [split, ← Nat.div_div_eq_div_mul] at h2 ⊢
       rwa [hn]
 
+/-- A prefix has whatever a narrower one inside it has. -/
+theorem Cidr.has_of_inside (c r : Cidr) (n : Nat) (narrower : r.hostBits ≤ c.hostBits)
+    (inside : c.has r.base = true) (h : r.has n = true) : c.has n = true := by
+  simp only [Cidr.has, beq_iff_eq] at *
+  have split : 2 ^ c.hostBits = 2 ^ r.hostBits * 2 ^ (c.hostBits - r.hostBits) := by
+    rw [← Nat.pow_add]
+    congr 1
+    omega
+  rw [← inside, split, ← Nat.div_div_eq_div_mul, ← Nat.div_div_eq_div_mul, h]
+
+/-- Every row of the registries is refused, those marked globally reachable (AS112, AMT and the like)
+included. `DST-6` leaves that open: "An address they omit, or mark globally reachable, is not thereby
+admitted". Both families are treated alike. -/
+theorem registry_rows_refused (n : Nat) :
+    (∀ r ∈ registry4, r.prefix_.has n = true → global4 n = false) ∧
+    (∀ r ∈ registry6, r.prefix_.has n = true → global6 n = false) := by
+  constructor <;> intro r hr hn
+  · have : ∀ r ∈ registry4, ∃ c ∈ v4Table, r.prefix_.hostBits ≤ c.hostBits ∧
+        c.has r.prefix_.base = true := by decide
+    obtain ⟨c, hc, h1, h2⟩ := this r hr
+    exact global4_false_of_row c hc (c.has_of_inside _ n h1 h2 hn)
+  · have : ∀ r ∈ registry6, (∃ c ∈ v6Table, r.prefix_.hostBits ≤ c.hostBits ∧
+        c.has r.prefix_.base = true) ∨ ∃ c : Fin 8, c ≠ 1 ∧ r.prefix_.hostBits ≤ 125 ∧
+        (⟨c * 2 ^ 125, 125⟩ : Cidr).has r.prefix_.base = true := by decide
+    rcases this r hr with ⟨c, hc, h1, h2⟩ | ⟨c, hc, h1, h2⟩
+    · exact global6_false_of_row c hc (c.has_of_inside _ n h1 h2 hn)
+    · have := Cidr.has_of_inside _ _ n h1 h2 hn
+      apply global6_false_of_not_gua
+      simp only [Cidr.has, beq_iff_eq] at this
+      omega
+
 /-- `fixtures/refusals/addresses.json`, transcribed by hand in its order. -/
 def refusalFixture : List Nat :=
   [ hex2 0x64 0xff9b + ip 127 0 0 1, hex2 0x64 0xff9b + ip 10 0 0 1
@@ -725,6 +773,8 @@ def openPolicy : Policy where
   inventoryCurrent := true
   self4 := []
   self6 := []
+  listed4 := []
+  listed6 := []
   envCurrent := true
   env4 := []
   env6 := []
