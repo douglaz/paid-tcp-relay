@@ -175,10 +175,21 @@ jobs:
       - name: Build the static binary
         run: nix build --print-build-logs --out-link static .#paid-tcp-relay-static
 
-      - name: Run both, the static one with nothing else in sight
+      # The other binary names both, which shows that this reading of the headers finds them.
+      - name: Show that the static binary names no loader and no shared library
         run: |
           set -euo pipefail
+          read_headers() {
+            nix shell --inputs-from . nixpkgs#binutils --command \
+              readelf --wide --program-headers --dynamic "$1/bin/paid-tcp-relay"
+          }
+          package="$(read_headers package)"
+          static="$(read_headers static)"
+          grep -F "INTERP" <<< "$package"
+          grep -F "(NEEDED)" <<< "$package"
+          if grep -E "INTERP|\(NEEDED\)" <<< "$static"; then exit 1; fi
+
+      - name: Run both
+        run: |
           package/bin/paid-tcp-relay --version
-          mkdir "$RUNNER_TEMP/empty"
-          cp static/bin/paid-tcp-relay "$RUNNER_TEMP/empty/"
-          sudo chroot "$RUNNER_TEMP/empty" /paid-tcp-relay --version
+          static/bin/paid-tcp-relay --version
