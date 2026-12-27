@@ -3,6 +3,7 @@
 
 use crate::{
     auth::event_id,
+    bolt11::tests::invoice,
     config::Config,
     ledger::Pass,
     lnd::{InvoiceError, Invoices},
@@ -41,6 +42,8 @@ use tokio_tungstenite::{
 };
 
 pub const NOW: u64 = 1_800_000_000;
+/// How long the stand-in node lets an invoice be paid, in seconds from `NOW`.
+pub const INVOICE_LIFETIME: u64 = 900;
 pub const URL: &str = "wss://relay.example/";
 /// Public by its class, and dialed by nobody: the stand-in for the internet takes the dial.
 pub const HOST: &str = "8.8.8.8";
@@ -274,7 +277,8 @@ impl Invoices for Node {
         if self.failing.load(Relaxed) {
             return Err(InvoiceError::Invalid);
         }
-        Ok((format!("{:064x}", self.issued.fetch_add(1, Relaxed) + 1), "lnbc1".into()))
+        let hash = format!("{:064x}", self.issued.fetch_add(1, Relaxed) + 1);
+        Ok((hash, invoice(NOW, INVOICE_LIFETIME)))
     }
 
     async fn settlement(&self, _: &str, _: u64, _: &str) -> Result<Option<u64>, InvoiceError> {

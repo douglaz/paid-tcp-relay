@@ -193,6 +193,44 @@ async fn an_invoice_is_shown_only_once_the_copy_volume_holds_its_quote() {
     assert_eq!(relay.purchase(&key(3), false, VISITOR).await.unwrap().1["status"], "active");
 }
 
+#[test]
+fn an_invoice_is_not_shown_after_a_change_that_came_while_it_was_copied() {
+    // The one thread for blocking work is taken until a test lets it go, and the copy waits for it.
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().max_blocking_threads(1).build().unwrap();
+    let case = async |change: u8| {
+        let lab = Lab::new();
+        let relay = lab.relay(Node::default());
+        relay.reconcile_once().await.unwrap();
+        let (taken, wait) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || wait.recv());
+        let key = Signer::new(1).public();
+        let mut asking = std::pin::pin!(relay.purchase(&key, true, VISITOR));
+        // It waits for the node first, and then for the copy.
+        for _ in 0..2 {
+            assert!(asking.as_mut().now_or_never().is_none());
+        }
+        let quote = held(&relay.state).book[&key].pending.clone().unwrap();
+        match change {
+            0 => held(&relay.state).durable = false,
+            1 => relay.invoice_result::<()>(Err(InvoiceError::WrongNode)).unwrap_err(),
+            2 => {
+                relay.invoices.answers(Ok(Some(0)));
+                relay.settle(&key, &quote).await.unwrap();
+            }
+            _ => {}
+        }
+        drop(taken);
+        let (code, answer) = asking.await.unwrap();
+        assert!(relay.quote_copied(&quote.hash).await);
+        (code, answer["reason"].as_str().unwrap_or_default().to_owned())
+    };
+    for change in 0..3 {
+        assert_eq!(runtime.block_on(case(change)), (200, "payment-unavailable".into()), "{change}");
+    }
+    assert_eq!(runtime.block_on(case(3)).0, 402);
+}
+
 #[tokio::test]
 async fn every_change_reaches_the_copy_volume() {
     let lab = Lab::new();

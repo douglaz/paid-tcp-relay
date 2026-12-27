@@ -13,12 +13,12 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     net::SocketAddr,
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
 };
-use tokio::sync::watch;
+use tokio::sync::{OwnedMutexGuard, watch};
 
 /// Locks shared state. A holder that panicked may have left it half changed, so nobody goes on with it.
 pub fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -39,6 +39,8 @@ pub struct State {
     pub missing: BTreeSet<String>,
     /// Payment hashes of quotes the node has no record of, as of its last answer.
     pub unknown: BTreeSet<String>,
+    /// Payment hashes of open quotes that the node said, since the start, can still be paid.
+    pub answered: BTreeSet<String>,
     pub blocked: BTreeSet<String>,
     pub removed: Removed,
     /// By relay key and host, how often the operator removed it since the start. A connection from before a
@@ -71,6 +73,13 @@ impl State {
         self.removals.get(key).and_then(|hosts| hosts.get(host)).copied().unwrap_or(0)
     }
 
+    /// The open quotes of which nobody knows since the start whether they were paid. While there are any, a
+    /// relay restored from a copy may still owe somebody a pass.
+    pub fn unanswered(&self) -> usize {
+        let quotes = self.book.values().filter_map(|pass| pass.pending.as_ref());
+        quotes.filter(|quote| !self.answered.contains(&quote.hash)).count()
+    }
+
     /// Whether the operator blocked one of these addresses.
     pub fn blocks(&self, answers: &[SocketAddr]) -> bool {
         answers.iter().any(|answer| self.blocked.contains(&answer.ip().to_string()))
@@ -93,6 +102,8 @@ pub struct Relay<B = Lnd> {
     pub invoices: B,
     pub state: Mutex<State>,
     pub node: watch::Sender<NodeState>,
+    /// By payment hash, the turns of those who ask the node about a quote now.
+    turns: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     pub usage: Usage,
     pub operations: Operations,
     /// The state directory, locked against a second process.
@@ -174,6 +185,7 @@ impl<B: Invoices> Relay<B> {
                 issuing: BTreeSet::new(),
                 missing,
                 unknown: BTreeSet::new(),
+                answered: BTreeSet::new(),
                 blocked,
                 removed,
                 removals: BTreeMap::new(),
@@ -181,6 +193,7 @@ impl<B: Invoices> Relay<B> {
                 changes: watch::channel(()).0,
             }),
             node: watch::channel(NodeState::Checking).0,
+            turns: Mutex::default(),
             usage: Usage::new(limits),
             operations: Operations::default(),
             directory,
@@ -316,20 +329,34 @@ impl<B: Invoices> Relay<B> {
             && (self.machine.interfaces)().is_some()
     }
 
+    /// One question about a quote at a time. Whoever holds the turn asks the node and applies the answer, so
+    /// that no answer finds its quote decided by another one meanwhile.
+    pub async fn turn(&self, hash: &str) -> OwnedMutexGuard<()> {
+        let turn = {
+            let mut turns = held(&self.turns);
+            turns.retain(|_, turn| turn.strong_count() > 0);
+            let turn = turns.get(hash).and_then(Weak::upgrade).unwrap_or_default();
+            turns.insert(hash.to_owned(), Arc::downgrade(&turn));
+            turn
+        };
+        turn.lock_owned().await
+    }
+
     /// Asks the node about one quote and records what it says (`PAS-11`). An error means that nobody
     /// can tell, and the quote stands.
     pub async fn settle(&self, key: &str, invoice: &Invoice) -> Result<Pass, ()> {
-        let result = self.invoices.settlement(&invoice.hash, invoice.sats, &invoice.invoice).await;
-        let waits = |state: &State| {
-            let quote = state.book.get(key).and_then(|pass| pass.pending.as_ref());
-            quote.is_some_and(|quote| quote.hash == invoice.hash)
-        };
-        if result == Err(InvoiceError::Missing) {
-            let mut state = held(&self.state);
-            // The operator may have decided it since the node was asked.
-            if waits(&state) {
-                state.unknown.insert(invoice.hash.clone());
+        let _turn = self.turn(&invoice.hash).await;
+        {
+            // Whoever had the turn before may have decided it.
+            let state = held(&self.state);
+            let pass = state.book.get(key).filter(|_| state.durable).ok_or(())?;
+            if pass.pending.as_ref().is_none_or(|quote| quote.hash != invoice.hash) {
+                return Ok(pass.clone());
             }
+        }
+        let result = self.invoices.settlement(&invoice.hash, invoice.sats, &invoice.invoice).await;
+        if result == Err(InvoiceError::Missing) {
+            held(&self.state).unknown.insert(invoice.hash.clone());
         }
         let settlement = self.invoice_result(result)?;
         let mut state = held(&self.state);
@@ -339,8 +366,11 @@ impl<B: Invoices> Relay<B> {
         }
         let pass = state.book.get(key).cloned().ok_or(())?;
         match settlement {
-            Some(at) if waits(&state) => self.conclude(&mut state, key, pass, at),
-            _ => Ok(pass),
+            Some(at) => self.conclude(&mut state, key, pass, at),
+            None => {
+                state.answered.insert(invoice.hash.clone());
+                Ok(pass)
+            }
         }
     }
 
@@ -352,6 +382,7 @@ impl<B: Invoices> Relay<B> {
             at if at <= self.now() => at.checked_add(invoice.length).ok_or(())?,
             _ => return Err(()),
         };
+        state.answered.remove(&invoice.hash);
         pass.bound_invoice = Some(invoice.hash);
         self.commit(state, key, pass)
     }

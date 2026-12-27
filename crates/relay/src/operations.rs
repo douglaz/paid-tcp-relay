@@ -249,9 +249,9 @@ impl<B: Invoices> Relay<B> {
 
     fn health_details(&self, tls: &RotatingTls) -> (u16, Value) {
         let inventory = self.inventory_status();
-        let (durable, missing) = {
+        let (durable, missing, unanswered) = {
             let state = held(&self.state);
-            (state.durable, state.missing.union(&state.unknown).count())
+            (state.durable, state.missing.union(&state.unknown).count(), state.unanswered())
         };
         let node = match *self.node.borrow() {
             NodeState::Checking => "checking",
@@ -290,6 +290,7 @@ impl<B: Invoices> Relay<B> {
             "interfaces": if interfaces { "ok" } else { "unavailable" },
             "lnd": node,
             "missing_invoices": missing,
+            "unanswered_quotes": unanswered,
             "sales": sales,
             "tls": tls,
         });
@@ -434,8 +435,9 @@ impl<B: Invoices> Relay<B> {
 mod tests {
     use super::*;
     use crate::{
+        admin::Admin,
         lnd::InvoiceError,
-        testing::{Dir, Lab, NOW, Node, write_private},
+        testing::{Dir, INVOICE_LIFETIME, Lab, NOW, Node, Signer, VISITOR, write_private},
     };
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
     use std::os::unix::fs::symlink;
@@ -537,7 +539,8 @@ mod tests {
         let (code, report) = health();
         let wanted = json!({
             "ready": true, "ledger": "ok", "copies": "failed", "inventory": "expires within 14 days",
-            "interfaces": "ok", "lnd": "unavailable", "missing_invoices": 2, "sales": "paused", "tls": "ok",
+            "interfaces": "ok", "lnd": "unavailable", "missing_invoices": 2,
+            "unanswered_quotes": 0, "sales": "paused", "tls": "ok",
         });
         assert_eq!((code, &report), (200, &wanted));
 
@@ -547,5 +550,43 @@ mod tests {
         assert_eq!(health().0, 200);
         *lab.world.interfaces.lock().unwrap() = None;
         assert_eq!((health().0, &health().1["interfaces"]), (503, &json!("unavailable")));
+    }
+
+    #[tokio::test]
+    async fn an_open_quote_counts_until_the_node_was_clear_about_it() {
+        let lab = Lab::new();
+        let tls = RotatingTls::new(&lab.config.tls, &lab.config.url, Some(&lab.world.trust)).unwrap();
+        let relay = lab.relay(Node::default());
+        relay.reconcile_once().await.unwrap();
+        for n in [1, 2] {
+            let answer = relay.purchase(&Signer::new(n).public(), true, VISITOR).await.unwrap();
+            assert_eq!(answer.0, 402);
+        }
+        drop(relay);
+        let relay = lab.relay(Node::default());
+        let counts = || {
+            let report = relay.health_details(&tls).1;
+            ["unanswered_quotes", "missing_invoices"].map(|name| report[name].as_u64().unwrap())
+        };
+        assert_eq!(counts(), [2, 0]);
+        // The sweep ends and the node is verified, whatever it says about a single quote.
+        for (answer, missing) in
+            [(Err(InvoiceError::Invalid), 0), (Ok(Some(NOW + 1)), 0), (Err(InvoiceError::Missing), 2)]
+        {
+            relay.invoices.answers(answer);
+            relay.reconcile_once().await.unwrap();
+            assert_eq!(relay.health_details(&tls).1["lnd"], "verified");
+            assert_eq!(counts(), [2, missing], "{answer:?}");
+        }
+        // The operator decides one, which stays on record for good, and the node knows the other again.
+        lab.world.now.fetch_add(INVOICE_LIFETIME + 1, Relaxed);
+        relay.administer(Admin::Settle { hash: format!("{:064x}", 1), paid_at: None }).await.unwrap();
+        assert_eq!(counts(), [1, 2]);
+        relay.invoices.answers(Ok(None));
+        relay.reconcile_once().await.unwrap();
+        assert_eq!(counts(), [0, 1]);
+        relay.invoices.answers(Err(InvoiceError::Invalid));
+        relay.reconcile_once().await.unwrap();
+        assert_eq!(counts(), [0, 1]);
     }
 }

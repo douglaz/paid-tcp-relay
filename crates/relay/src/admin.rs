@@ -3,6 +3,7 @@
 
 use crate::{
     auth::public_key,
+    bolt11::payable_until,
     config::Config,
     ledger::{Invoice, Pass},
     lnd::{InvoiceError, Invoices},
@@ -55,9 +56,10 @@ const UNCOPIED: &str = "the change is in force, but newest.json does not hold it
 const KNOWN: &str = "the node has not said just now that it does not know that invoice, and only then can it be \
                      settled by hand";
 
-/// One exchange on the socket, with the question to the node or the wait for the copy that a command can take.
+/// One exchange on the socket, with the wait for the copy or the question to the node that a command can take.
+/// Such a question can have to wait for another about the same quote.
 fn patience(limits: &Limits) -> Duration {
-    limits.handshake_timeout + limits.node_timeout + limits.copy_timeout
+    limits.handshake_timeout + 2 * limits.node_timeout + limits.copy_timeout
 }
 
 pub fn listener(dir: &Path) -> Result<UnixListener, String> {
@@ -172,8 +174,8 @@ impl<B: Invoices> Relay<B> {
         if pass.hosts.remove(host) { self.commit(state, key, pass).map(drop) } else { Ok(()) }
     }
 
-    /// Asks the node about the quote now, and goes on only if it does not know the invoice and nothing else
-    /// happened to the quote meanwhile. An earlier answer may be out of date.
+    /// Asks the node about the quote now, and goes on only if it does not know the invoice. An earlier answer
+    /// may be out of date. Nobody else decides the quote meanwhile, because this holds its turn.
     async fn settle_by_hand(&self, hash: &str, paid_at: Option<u64>) -> Reply {
         let waiting = |state: &State| -> Result<(String, Pass, Invoice), String> {
             let mut quotes =
@@ -181,15 +183,23 @@ impl<B: Invoices> Relay<B> {
             let (key, pass, quote) = quotes
                 .find(|(_, _, quote)| quote.hash == hash)
                 .ok_or("no quote is waiting for that payment hash")?;
-            // Any answer that the node does know it takes it off this list, one that came meanwhile too.
+            // Any answer that the node does know it takes it off this list.
             if !state.unknown.contains(hash) {
                 return Err(KNOWN.into());
             }
             Ok((key.clone(), pass.clone(), quote.clone()))
         };
+        let _turn = self.turn(hash).await;
         let (key, pass, quote) = waiting(&held(&self.state))?;
         if paid_at.is_some_and(|at| at == 0 || at > self.now()) {
             return Err("the time of payment must be in Unix seconds and not in the future".into());
+        }
+        if paid_at.is_none() {
+            let until =
+                payable_until(&quote.invoice).ok_or("the relay cannot read that invoice's own time")?;
+            if self.now() <= until {
+                return Err(format!("that invoice can still be paid until {until}, in Unix seconds"));
+            }
         }
         let answer = self.invoices.settlement(hash, quote.sats, &quote.invoice).await;
         if answer != Err(InvoiceError::Missing) {
@@ -197,8 +207,8 @@ impl<B: Invoices> Relay<B> {
             return Err(KNOWN.into());
         }
         let mut state = held(&self.state);
-        if waiting(&state)?.1 != pass || !state.durable || self.wrong_node() {
-            return Err("the quote or the relay changed while the node was asked: try again".into());
+        if !state.durable || self.wrong_node() {
+            return Err("the relay changed while the node was asked, and nothing was settled".into());
         }
         let settle = || -> Result<(), ()> {
             if paid_at.is_none() {
@@ -311,9 +321,10 @@ mod tests {
     use crate::{
         ledger::load,
         lnd::InvoiceError,
-        testing::{HOST, Lab, NOW, Node, Signer, VISITOR, pass},
+        testing::{HOST, INVOICE_LIFETIME, Lab, NOW, Node, Signer, VISITOR, pass},
     };
-    use std::collections::BTreeSet;
+    use futures_util::FutureExt;
+    use std::{collections::BTreeSet, sync::atomic::Ordering::Relaxed};
 
     #[tokio::test]
     async fn a_removed_host_stays_refused_until_it_is_allowed() {
@@ -406,7 +417,7 @@ mod tests {
             let answer = relay.purchase(&keys[0], buy, VISITOR).await.unwrap().1;
             assert_eq!(answer["reason"], "payment-unavailable");
         }
-        assert_eq!(relay.invoices.issued.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(relay.invoices.issued.load(Relaxed), 2);
         let listed: BTreeSet<_> = relay.administer(Admin::Unknown).await.unwrap().into_iter().collect();
         assert_eq!(listed, [0, 1].map(|n| format!("{} {}", hashes[n], keys[n])).into());
 
@@ -419,24 +430,22 @@ mod tests {
         }
         relay.invoices.answers(Err(InvoiceError::Missing));
         relay.reconcile_once().await.unwrap();
-        // Another answer about the quote comes in while the node is asked.
-        {
-            let mut asking = std::pin::pin!(relay.administer(settle(0, None)));
-            assert!(futures_util::FutureExt::now_or_never(asking.as_mut()).is_none());
-            relay.invoices.answers(Ok(None));
-            relay.settle(&keys[0], &quote(0)).await.unwrap();
-            assert!(asking.await.is_err() && stands(0));
-        }
-        relay.invoices.answers(Err(InvoiceError::Missing));
-        relay.reconcile_once().await.unwrap();
 
         assert!(relay.administer(settle(0, Some(NOW + 1))).await.is_err());
         assert!(relay.administer(settle(0, Some(0))).await.is_err());
         relay.administer(settle(0, Some(NOW - 5))).await.unwrap();
+        // While the invoice's own time runs, the node can still be paid should it come to know it again.
+        let until = NOW + INVOICE_LIFETIME;
+        for now in [NOW, until] {
+            lab.world.now.store(now, Relaxed);
+            let error = relay.administer(settle(1, None)).await.unwrap_err();
+            assert!(error.contains(&until.to_string()) && stands(1), "{error}");
+        }
+        lab.world.now.store(until + 1, Relaxed);
         relay.administer(settle(1, None)).await.unwrap();
         assert!(relay.administer(settle(1, None)).await.is_err());
-        // An answer of the node that was on its way meanwhile changes nothing.
-        assert!(relay.settle(&keys[1], &quote(1)).await.is_err());
+        // Who still wanted to ask the node about it need not any more.
+        assert!(relay.settle(&keys[1], &quote(1)).await.unwrap().pending.is_none());
         assert_eq!(relay.administer(Admin::Unknown).await, Ok(vec![]));
         let paid = relay.purchase(&keys[0], false, VISITOR).await.unwrap().1;
         assert_eq!(
@@ -451,6 +460,37 @@ mod tests {
         let again = Pass { pending: Some(quote(0)), ..Pass::default() };
         let again = relay.update(&Signer::new(3).public(), |_, _| Ok(again));
         assert!(again.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_quote_is_asked_about_once_at_a_time_and_no_answer_is_lost() {
+        let lab = Lab::new();
+        let relay = lab.relay(Node::default());
+        relay.reconcile_once().await.unwrap();
+        let key = Signer::new(1).public();
+        assert_eq!(relay.purchase(&key, true, VISITOR).await.unwrap().0, 402);
+        relay.invoices.answers(Err(InvoiceError::Missing));
+        relay.reconcile_once().await.unwrap();
+        lab.world.now.store(NOW + INVOICE_LIFETIME + 1, Relaxed);
+        // The sweep's answer, that it was paid, is on its way when the operator gives the quote up.
+        relay.invoices.answers(Ok(Some(NOW)));
+        let mut sweep = std::pin::pin!(relay.reconcile_once());
+        assert!(sweep.as_mut().now_or_never().is_none());
+        relay.invoices.answers(Err(InvoiceError::Missing));
+        let hash = format!("{:064x}", 1);
+        let mut by_hand = std::pin::pin!(relay.administer(Admin::Settle { hash, paid_at: None }));
+        for _ in 0..3 {
+            assert_eq!(by_hand.as_mut().now_or_never(), None);
+        }
+        // A quote of somebody else waits for neither.
+        relay.invoices.answers(Ok(None));
+        let other = Signer::new(2).public();
+        let other = timeout(Duration::from_secs(5), relay.purchase(&other, true, VISITOR)).await;
+        assert_eq!(other.unwrap().unwrap().0, 402);
+        let (swept, by_hand) = tokio::join!(sweep, by_hand);
+        assert!(swept.is_ok() && by_hand.is_err());
+        let state = held(&relay.state);
+        assert!(state.missing.is_empty() && state.book[&key].active(relay.now()));
     }
 
     #[tokio::test]

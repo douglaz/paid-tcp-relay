@@ -122,8 +122,12 @@ impl<B: Invoices> Relay<B> {
         if let Some(quote) = &pass.pending {
             // A copy without the quote would make a relay that forgot this invoice.
             let copied = self.quote_copied(&quote.hash).await;
-            if !copied || held(&self.state).book.get(key) != Some(&pass) {
-                return Ok(unavailable("payment-unavailable"));
+            {
+                // Much can have happened while the copy was made.
+                let state = held(&self.state);
+                if !copied || !state.durable || self.wrong_node() || state.book.get(key) != Some(&pass) {
+                    return Ok(unavailable("payment-unavailable"));
+                }
             }
             let terms = settings::terms(quote.length, &quote.operator, quote.sats);
             let body =

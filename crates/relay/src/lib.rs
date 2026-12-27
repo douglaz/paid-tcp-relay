@@ -6,6 +6,7 @@
 
 pub mod admin;
 mod auth;
+mod bolt11;
 pub mod config;
 mod control;
 mod dns;

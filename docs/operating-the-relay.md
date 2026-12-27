@@ -162,7 +162,8 @@ exists on the public listener.
 | `lnd` | `verified` | the node does not answer, or is another one |
 | `sales` | `open`, or `off` as configured | `paused` until the parts above are good |
 | `copies` | `ok` | `backup_dir` could not be written: until it can, no buyer is shown a new invoice |
-| `missing_invoices` | `0` | see [Payments that need a decision](#payments-that-need-a-decision) |
+| `missing_invoices` | `0` | see [Payments that need a decision](#payments-that-need-a-decision); it can stay above `0` for good |
+| `unanswered_quotes` | `0` | open quotes about which the node has said nothing conclusive since the start: see [Backup and restore](#backup-and-restore) |
 
 The node and the copies do not make the relay unready, so watch those members as well.
 
@@ -202,13 +203,18 @@ answered `payment-unavailable`, and `missing_invoices` counts it (`PAS-11`). Dec
 3. `--action settle-paid` asks for the time of payment and starts the pass at that time. `--action settle-unpaid`
    ends the quote, and the buyer can buy again.
 
-Use `settle-unpaid` only after the invoice's own time has passed. Until then the buyer can still pay it, should the
-node come to know it again. The invoice stands in `passes.json`, under the public key, and
-`lncli decodepayreq` shows its `timestamp` and its `expiry`, both in seconds.
+`settle-unpaid` is refused until the invoice's own time has passed, and the refusal names that time. Until then the
+buyer can still pay it, should the node come to know it again. A payment that began in time can end later. So look at
+the node before you use it:
+
+- `lncli lookupinvoice HASH` must not find the invoice. If it does, the relay settles the quote by itself.
+- No payment for that hash may be under way: `HASH` is in no `pending_htlcs` of `lncli listchannels`, and
+  `lncli pendingchannels` shows no closing channel that may still carry it.
+- No payment for that hash may have been settled: look in the node's older data and logs, too.
 
 The relay asks the node at that moment. It takes the decision only if the node answers that it does not know the
-invoice, and if nothing else happened to the quote meanwhile. Otherwise nothing changes. Quotes that ended unpaid
-in this way are kept in `missing.json`, and `missing_invoices` goes on counting them.
+invoice. Otherwise nothing changes. Quotes that ended unpaid in this way are kept in `missing.json`, and
+`missing_invoices` goes on counting them.
 
 ## Backup and restore
 
@@ -244,8 +250,10 @@ To restore:
    for part in passes blocked removed missing number; do jq -e ".$part" newest.json > "new-state/$part.json"; done
    ```
 3. Point `state_dir` to it and start the relay. Sales are still off.
-4. Wait until `--probe ready` shows `"lnd":"verified"`. The relay has then asked the node about every open quote.
-   If `missing_invoices` is not `0`, [decide those quotes](#payments-that-need-a-decision) first.
+4. Wait until `--probe ready` shows `"lnd":"verified"` and `"unanswered_quotes":0`. The node has then said of every
+   open quote whether it was paid, ended or can still be paid. While the count stays above `0`, the node does not
+   know some of them, and you [decide those](#payments-that-need-a-decision), or it gives no valid answer, and you
+   look at the node. `missing_invoices` does not matter here: it also counts what was decided by hand, for good.
 5. Set `sales_enabled = true` and start the relay again.
 
 **If `newest.json` is missing or is not valid JSON**, the second choice is the `ledger-N.json` with the highest number
