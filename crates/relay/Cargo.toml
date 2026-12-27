@@ -31,5 +31,6 @@ toml = { version = "1", default-features = false, features = ["parse", "serde", 
 x509-parser = "0.18"
 
 [dev-dependencies]
+nix = { version = "0.31", default-features = false, features = ["resource"] }
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 tokio = { version = "1", features = ["test-util"] }

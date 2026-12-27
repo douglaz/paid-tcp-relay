@@ -6,6 +6,7 @@ use crate::{
     timing::timing,
 };
 use futures_util::{SinkExt, StreamExt};
+use nix::sys::resource::{Resource, getrlimit, setrlimit};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -117,6 +118,7 @@ impl Process {
     }
 
     /// The most memory the process has held, in KiB.
+    #[cfg(target_os = "linux")]
     fn peak(&self) -> u64 {
         let status = std::fs::read_to_string(format!("/proc/{}/status", self.child.id())).unwrap();
         let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:")).unwrap();
@@ -126,6 +128,9 @@ impl Process {
 
 #[tokio::test]
 async fn a_full_relay_stays_within_its_limits_and_starves_nobody() {
+    // Some systems start with fewer open files than two ends of every connection take.
+    let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
+    setrlimit(Resource::RLIMIT_NOFILE, soft.max(hard.min(4096)), hard).unwrap();
     let count = Config::parse(crate::testing::LIVE).unwrap().limits.total_connections;
     let hosts: Vec<_> = (0..count).map(|n| format!("8.8.8.{n}")).collect();
     let process = Process::start(&hosts, false).await;
@@ -186,6 +191,7 @@ async fn a_full_relay_stays_within_its_limits_and_starves_nobody() {
     let limits = &process.lab.config.limits;
     assert!(moved.iter().sum::<usize>() as f64 <= limits.total_bytes_per_second as f64 * seconds);
     assert!(moved.iter().all(|bytes| *bytes as f64 <= limits.session_bytes_per_second as f64 * seconds));
+    #[cfg(target_os = "linux")]
     assert!(process.peak() < 512 * 1024, "{} KiB", process.peak());
 }
 
