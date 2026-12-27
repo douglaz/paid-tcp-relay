@@ -1,0 +1,489 @@
+//! Whole connections: over TLS on loopback through the program as it is started, and over memory where a
+//! test has to choose the moment.
+
+use crate::{
+    admin::{Admin, send},
+    auth::Refusal,
+    limits::Usage,
+    lnd::tests::{at, peer},
+    relay::held,
+    testing::{
+        HOST, Held, Lab, NOW, Name, Node, Outside, Served, Signer, StoppedClock, URL, attempt, authorize,
+        destination, next, pass, places, resolver, sockets,
+    },
+    timing::timing,
+};
+use futures_util::{FutureExt, SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::{Instant, advance},
+};
+use tokio_tungstenite::tungstenite::{
+    Message,
+    protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    },
+};
+
+/// Asks until the relay sells, which is once it has heard from its node.
+async fn selling(served: &Served<'_>) -> Value {
+    loop {
+        let (head, body) = served.request("GET /pass HTTP/1.1\r\nHost: relay.example\r\n\r\n").await;
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        let offer: Value = serde_json::from_str(&body).unwrap();
+        if offer["status"] == "none" {
+            return offer;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_pass_is_bought_and_carries_a_tunnel_until_it_is_taken_back() {
+    let mut lab = Lab::new();
+    let node = peer(&lab).await;
+    at(&mut lab, &node);
+    lab.world.resolver = resolver(&[("shell.example", Name::Has(vec![HOST]))]).await;
+    let (listener, outside) = destination().await;
+    *lab.world.outside.lock().unwrap() = outside;
+    let served = lab.serve().await;
+    let holder = Signer::new(1);
+
+    let offer = selling(&served).await;
+    let ask = async |operation: &[&str]| served.post(&holder.control(operation)).await;
+    let (code, quote) = ask(&["buy", &offer["terms"].to_string()]).await;
+    assert_eq!((code, &quote["status"]), (402, &json!("pending")));
+    *node.paid.lock().unwrap() = NOW as i64;
+    assert_eq!(ask(&["status"]).await.1["status"], "active");
+    assert_eq!(ask(&["record", "shell.example"]).await, (200, json!({"status": "recorded"})));
+
+    // AUTH, dial and bytes both ways. The destination's EOF comes after its last bytes.
+    let (mut ws, answer) = served.tunnel(&holder, "shell.example", 22).await;
+    assert_eq!(answer, json!({"ok": true}));
+    assert_eq!(lab.world.dialed(), [format!("{HOST}:22")]);
+    let (mut shell, _) = listener.accept().await.unwrap();
+    ws.send(Message::binary(b"up".to_vec())).await.unwrap();
+    let mut up = [0; 2];
+    shell.read_exact(&mut up).await.unwrap();
+    assert_eq!(&up, b"up");
+    shell.write_all(b"down").await.unwrap();
+    drop(shell);
+    assert_eq!(ws.next().await.unwrap().unwrap(), Message::binary(b"down".to_vec()));
+    assert_eq!(next(&mut ws).await, Err((1000, String::new())));
+
+    // The operator takes the host off the pass, and later the holder revokes it. Each ends the tunnel
+    // that is open at the time.
+    let command =
+        async |command| send(&lab.config.paid.state_dir, &command, Duration::from_secs(5)).await.unwrap();
+    let (key, host) = (holder.public(), "shell.example".to_owned());
+    let reopened = async || {
+        tokio::time::sleep(timing().min_spacing).await;
+        let (ws, answer) = served.tunnel(&holder, "shell.example", 22).await;
+        assert_eq!(answer, json!({"ok": true}));
+        (ws, listener.accept().await.unwrap().0)
+    };
+    let (mut ws, _shell) = reopened().await;
+    command(Admin::Remove { pass: key.clone(), host: host.clone() }).await;
+    assert_eq!(next(&mut ws).await, Err((1008, "destination".into())));
+    assert_eq!(served.tunnel(&holder, "shell.example", 22).await.1["reason"], "destination");
+    assert_eq!(ask(&["record", "shell.example"]).await, (403, json!({"status": "refused"})));
+    command(Admin::Allow { pass: key, host }).await;
+    assert_eq!(ask(&["record", "shell.example"]).await.0, 200);
+    let (mut ws, _shell) = reopened().await;
+    assert_eq!(ask(&["revoke"]).await, (200, json!({"status": "revoked"})));
+    assert_eq!(next(&mut ws).await, Err((1008, "pass".into())));
+    assert_eq!(served.tunnel(&holder, "shell.example", 22).await.1["reason"], "pass");
+}
+
+#[tokio::test]
+async fn only_the_two_paths_are_served() {
+    let lab = Lab::new();
+    let served = lab.serve().await;
+    for path in [
+        "",
+        "v1/tcp/8.8.8.8/22",
+        "v2/tcp/8.8.8.8",
+        "v2/tcp/8.8.8.8/022",
+        "v2/tcp/8.8.8.8/0",
+        "v2/tcp/A.example/22",
+        "v2/tcp/8.8.8.8/22?x",
+        "healthz",
+    ] {
+        let mut ws = served.open(path).await;
+        assert_eq!(next(&mut ws).await, Err((1008, String::new())), "{path}");
+    }
+    // Another authority is not this relay, and what is no upgrade gets no answer.
+    let upgrade = "GET /v2/tcp/8.8.8.8/22 HTTP/1.1\r\nHost: other.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                   Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    let mut stream = served.tls().await;
+    stream.write_all(upgrade.as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut reply)).await;
+    assert!(reply.ends_with(&[0x88, 2, 3, 0xf0]), "{}", String::from_utf8_lossy(&reply));
+    assert_eq!(
+        served.request("GET /healthz HTTP/1.1\r\nHost: relay.example\r\n\r\n").await,
+        Default::default()
+    );
+
+    // The body of a POST has one length and no coding.
+    let event = Signer::new(1).control(&["status"]).to_string();
+    let length = format!("Content-Length: {}\r\n", event.len());
+    for (headers, code) in [
+        (length.clone(), "200"),
+        (format!("{length}{length}"), "403"),
+        (format!("{length}Transfer-Encoding: chunked\r\n"), "403"),
+        (String::new(), "403"),
+        (format!("Content-Length: +{}\r\n", event.len()), "403"),
+        (format!("Content-Length: {}\r\n", timing().control_max_bytes + 1), "403"),
+    ] {
+        let request = format!("POST /pass HTTP/1.1\r\nHost: relay.example\r\n{headers}\r\n{event}");
+        let (head, _) = served.request(&request).await;
+        assert_eq!(&head[9..12], code, "{headers}");
+    }
+    // An event that says a member twice.
+    let twice = event.replacen('{', r#"{"content":"","#, 1);
+    let request = format!("Host: relay.example\r\nContent-Length: {}\r\n\r\n{twice}", twice.len());
+    let (head, _) = served.request(&format!("POST /pass HTTP/1.1\r\n{request}")).await;
+    assert_eq!(&head[9..12], "403");
+}
+
+#[tokio::test]
+async fn a_request_names_this_relay_in_any_spelling_and_no_other() {
+    for (url, own, others) in [
+        (
+            "wss://relay.example/",
+            &[
+                "relay.example",
+                "Relay.EXAMPLE",
+                "relay.example:443",
+                "relay.example:",
+                "%72elay%2eEXAMPLE",
+                "relay%2Eexample:443",
+            ][..],
+            &[
+                "other.example",
+                "relay.example.",
+                "relay.example:8443",
+                "relay.example:x",
+                "u@relay.example",
+                "relay.example%3A443",
+                "relay.example:%3443",
+                "relay%252eexample",
+                "relay.example%",
+                "",
+            ][..],
+        ),
+        ("wss://relay.example:8443/", &["relay.example:8443", "RELAY.example:8443"], &["relay.example"]),
+    ] {
+        let mut lab = Lab::new();
+        lab.config.url = url.into();
+        let served = lab.serve().await;
+        // A record is refused as well, but only for this key, so the answer to a status tells them apart.
+        let tags = json!([["relay", url], ["challenge", "pass-control-v1"], ["pass", "status"]]);
+        let event = Signer::new(1).event(NOW, tags).to_string();
+        let length = format!("Content-Length: {}\r\n", event.len());
+        let host = |name: &&str| (format!("Host: {name}\r\n"), true);
+        let refused =
+            [String::new(), format!("Host: {0}\r\nHost: {0}\r\n", own[0])].map(|line| (line, false));
+        let others = others.iter().map(|name| (host(name).0, false)).chain(refused);
+        for (line, ours) in own.iter().map(host).chain(others) {
+            for request in [
+                format!("GET /pass HTTP/1.1\r\n{line}\r\n"),
+                format!("POST /pass HTTP/1.1\r\n{line}{length}\r\n{event}"),
+            ] {
+                let (head, body) = served.request(&request).await;
+                assert_eq!(&head[9..12], if ours { "200" } else { "403" }, "{line}");
+                assert_eq!(body == r#"{"status":"refused"}"#, !ours, "{line} {body}");
+            }
+            // The first frame is the challenge, a text, or a Close.
+            assert_eq!(first_frame(&served, &line).await, Some(if ours { 0x81 } else { 0x88 }), "{line}");
+        }
+        // A head that not everybody reads alike is refused, although it names this relay.
+        for line in
+            ["Host : {}", "Host: {}\r\nX : y", "Host: {}\r\nX: \u{e9}", "Host: {}\r\n X: y", "Host: {}\r\nX"]
+        {
+            let line = line.replace("{}", own[0]) + "\r\n";
+            let (head, body) = served.request(&format!("GET /pass HTTP/1.1\r\n{line}\r\n")).await;
+            assert_eq!((&head[9..12], body.as_str()), ("403", r#"{"status":"refused"}"#), "{line}");
+            assert_ne!(first_frame(&served, &line).await, Some(0x81), "{line}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_request_head_over_the_limit_gets_no_answer() {
+    let mut lab = Lab::new();
+    lab.config.limits.request_max_bytes = 200;
+    let served = lab.serve().await;
+    // The whole request comes in one read. A body does not count.
+    let answers = async |method: &str, bytes: usize| {
+        let start = format!("{method} /pass HTTP/1.1\r\nHost: relay.example\r\nContent-Length: 90\r\nX: ");
+        let head = format!("{start}{}\r\n\r\n", "x".repeat(bytes - start.len() - 4));
+        !served.request(&(head + &" ".repeat(90))).await.0.is_empty()
+    };
+    for method in ["GET", "POST"] {
+        assert!(answers(method, 200).await && !answers(method, 201).await, "{method}");
+    }
+}
+
+/// The first byte after the answer to an upgrade with these headers, if there is an upgrade.
+async fn first_frame(served: &Served<'_>, headers: &str) -> Option<u8> {
+    let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    let mut stream = served.tls().await;
+    let request = format!("GET /v2/tcp/8.8.8.8/22 HTTP/1.1\r\n{headers}{upgrade}\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    loop {
+        let end = reply.windows(4).position(|end| end == b"\r\n\r\n");
+        if let Some(byte) = end.and_then(|end| reply.get(end + 4)) {
+            return Some(*byte);
+        }
+        if stream.read_buf(&mut reply).await.unwrap_or(0) == 0 {
+            return None;
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_checks_run_in_their_order_and_nothing_is_dialed_before_the_last() {
+    let mut lab = Lab::new();
+    let names = [
+        ("private.example", Name::Has(vec![HOST, "10.0.0.1"])),
+        ("blocked.example", Name::Has(vec!["1.1.1.2"])),
+        ("v6.example", Name::Has(vec!["2001:4860::1"])),
+        ("empty.example", Name::Has(vec![])),
+        ("bogus.example", Name::Bogus),
+    ];
+    lab.world.resolver = resolver(&names).await;
+    let mut relay = lab.relay(Node::default());
+    let (holder, expired) = (Signer::new(1), Signer::new(2));
+    let recorded = [HOST, "1.1.1.1", "10.0.0.1"].into_iter().chain(names.iter().map(|(name, _)| *name));
+    let recorded: Vec<_> = recorded.collect();
+    relay.update(&holder.public(), |_, _| Ok(pass(&recorded))).unwrap();
+    relay
+        .update(&expired.public(), |_, _| Ok(crate::ledger::Pass { expires: NOW, ..pass(&[HOST]) }))
+        .unwrap();
+    for host in ["1.1.1.1", "1.1.1.2", "9.9.9.8"] {
+        relay.administer(Admin::Block(host.into())).await.unwrap();
+    }
+    let mut slots = Vec::new();
+    let address = [
+        "1.1.1.1",
+        "10.0.0.1",
+        "private.example",
+        "blocked.example",
+        "v6.example",
+        "empty.example",
+        "bogus.example",
+    ];
+    for full in [false, true] {
+        if full {
+            slots.extend(
+                (0..relay.limits.sessions_per_pass).map(|_| relay.usage.session(&holder.public()).unwrap()),
+            );
+        }
+        let ask = async |signer, host, port| attempt(&relay, &lab.config, signer, host, port).await;
+        assert_eq!(ask(&expired, HOST, 22).await, ("pass".into(), 1008));
+        // A blocked host that was never recorded is no more than that.
+        assert_eq!(ask(&holder, "9.9.9.8", 22).await, ("destination".into(), 1008));
+        for host in address {
+            assert_eq!(ask(&holder, host, 22).await, ("address".into(), 1008), "{host} {full}");
+        }
+        for port in [53, 80] {
+            assert_eq!(ask(&holder, HOST, port).await, ("address".into(), 1008));
+        }
+        let wanted = if full { ("pace", 1008) } else { ("dial", 1011) };
+        assert_eq!(ask(&holder, HOST, 22).await, (wanted.0.into(), wanted.1));
+        assert_eq!(lab.world.dialed().len(), 1);
+    }
+    drop(slots);
+    // Recording asks the same of an address, and says so (`WIR-18`).
+    let buyer = Signer::new(4);
+    relay.update(&buyer.public(), |_, _| Ok(pass(&[]))).unwrap();
+    for host in ["9.9.9.8", "10.0.0.1", "private.example", "blocked.example"] {
+        let answer = relay.action(&buyer.control(&["record", host]), crate::testing::VISITOR).await;
+        assert_eq!(answer, Ok((403, json!({"status": "refused", "reason": "address"}))), "{host}");
+    }
+    relay.usage = Usage::new(&relay.limits);
+    assert_eq!(attempt(&relay, &lab.config, &Signer::new(3), HOST, 22).await.0, "pass");
+    // An AUTH for another port than the path names.
+    let (server, mut client) = sockets(&lab.config, 4096).await;
+    let answer = async {
+        authorize(&mut client, &holder, HOST, 443).await;
+        next(&mut client).await.unwrap()["reason"].take()
+    };
+    assert_eq!(
+        tokio::join!(answer, relay.tunnel(server, HOST, "22", places(&relay))).0,
+        Refusal::Auth.reason()
+    );
+    // An AUTH may say more than it has to, but nothing twice. Without a pass it gets one check further.
+    for (repeat, wanted) in [(false, Refusal::Pass), (true, Refusal::Auth)] {
+        let (server, mut client) = sockets(&lab.config, 4096).await;
+        let answer = async {
+            let challenge = next(&mut client).await.unwrap()["challenge"].take();
+            let tags =
+                json!([["relay", URL], ["challenge", challenge], ["destination", HOST, "22"], ["x", "y"]]);
+            let mut text = Signer::new(3).event(NOW, tags).to_string();
+            if repeat {
+                text = text.replacen('{', r#"{"kind":22242,"#, 1);
+            }
+            client.send(Message::text(text)).await.unwrap();
+            next(&mut client).await.unwrap()["reason"].take()
+        };
+        assert_eq!(tokio::join!(answer, relay.tunnel(server, HOST, "22", places(&relay))).0, wanted.reason());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_wait_before_ok_has_its_deadline() {
+    let lab = Lab::new();
+    let relay = lab.relay(Node::default());
+    let holder = Signer::new(1);
+    relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).unwrap();
+    *lab.world.outside.lock().unwrap() = Outside::Silent;
+    for (silent, reason, code, limit) in
+        [(true, "auth", 1008, timing().auth_timeout), (false, "dial", 1011, timing().dial_timeout)]
+    {
+        let (server, mut client) = sockets(&lab.config, 4096).await;
+        let start = Instant::now();
+        let client = async {
+            if silent {
+                next(&mut client).await.unwrap();
+            } else {
+                authorize(&mut client, &holder, HOST, 22).await;
+            }
+            let answer = next(&mut client).await.unwrap();
+            assert_eq!(answer, json!({"ok": false, "reason": reason}));
+            assert_eq!(next(&mut client).await, Err((code, String::new())));
+        };
+        tokio::join!(client, relay.tunnel(server, HOST, "22", places(&relay)));
+        assert!(
+            (limit..limit + Duration::from_millis(50)).contains(&start.elapsed()),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lookup_takes_nothing_from_the_time_of_the_dial() {
+    let _clock = StoppedClock::new();
+    let (mut lab, slow, brief) = (Lab::new(), Arc::new(Held::default()), Duration::from_millis(2));
+    lab.world.resolver = resolver(&[("slow.example", Name::Later(slow.clone(), HOST))]).await;
+    *lab.world.outside.lock().unwrap() = Outside::Silent;
+    let relay = lab.relay(Node::default());
+    let holder = Signer::new(1);
+    relay.update(&holder.public(), |_, _| Ok(pass(&["slow.example"]))).unwrap();
+    let (server, mut client) = sockets(&lab.config, 4096).await;
+    let client = async {
+        authorize(&mut client, &holder, "slow.example", 22).await;
+        slow.asked(2).await;
+        advance(timing().dns_timeout - brief).await;
+        slow.permits.add_permits(2);
+        while lab.world.dialed().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let mut answer = std::pin::pin!(next(&mut client));
+        advance(timing().dial_timeout - brief).await;
+        tokio::task::yield_now().await;
+        assert!(answer.as_mut().now_or_never().is_none());
+        advance(2 * brief).await;
+        assert_eq!(answer.await, Ok(json!({"ok": false, "reason": "dial"})));
+    };
+    tokio::join!(client, relay.tunnel(server, "slow.example", "22", places(&relay)));
+}
+
+/// The header of a message that no limit has room for.
+fn huge(opcode: u8) -> [u8; 14] {
+    [0x80 | opcode, 0xff, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// When a client sends its first byte too many.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Moment {
+    WithTheAuth,
+    WhileTheNameIsLookedUp,
+    WhileTheDialIsOpen,
+}
+
+#[tokio::test]
+async fn the_first_fragment_of_a_message_before_ok_ends_the_connection() {
+    let mut lab = Lab::new();
+    lab.world.resolver = resolver(&[("slow.example", Name::Silent)]).await;
+    *lab.world.outside.lock().unwrap() = Outside::Silent;
+    let holder = Signer::new(1);
+    let fragment = |opcode| Message::Frame(Frame::message(vec![1], OpCode::Data(opcode), false));
+    for moment in [Moment::WithTheAuth, Moment::WhileTheNameIsLookedUp, Moment::WhileTheDialIsOpen] {
+        let frames =
+            [fragment(Data::Binary), fragment(Data::Text), Message::binary(vec![1]), Message::text("{}")];
+        for (frame, header) in frames.map(|frame| (Some(frame), 0)).into_iter().chain([(None, 1), (None, 2)])
+        {
+            let lab = &lab;
+            lab.world.dials.lock().unwrap().clear();
+            let _ = std::fs::remove_file(lab.state("passes.json"));
+            let relay = lab.relay(Node::default());
+            relay.update(&holder.public(), |_, _| Ok(pass(&[HOST, "slow.example"]))).unwrap();
+            let host = if moment == Moment::WhileTheNameIsLookedUp { "slow.example" } else { HOST };
+            let (server, mut client) = sockets(&lab.config, 4096).await;
+            let client = async {
+                authorize(&mut client, &holder, host, 22).await;
+                match moment {
+                    Moment::WithTheAuth => {}
+                    Moment::WhileTheNameIsLookedUp => tokio::time::sleep(Duration::from_millis(30)).await,
+                    Moment::WhileTheDialIsOpen => {
+                        while lab.world.dialed().is_empty() {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                }
+                match &frame {
+                    Some(frame) => client.send(frame.clone()).await.unwrap(),
+                    None => client.get_mut().write_all(&huge(header)).await.unwrap(),
+                }
+                next(&mut client).await
+            };
+            let (seen, ()) = tokio::join!(client, relay.tunnel(server, host, "22", places(&relay)));
+            assert_eq!(seen, Err((1002, String::new())), "{moment:?} {frame:?}");
+            let dialed = usize::from(moment == Moment::WhileTheDialIsOpen);
+            assert_eq!(lab.world.dialed().len(), dialed, "{moment:?}");
+        }
+    }
+    // Before the AUTH a binary message has no place either, from its first fragment on and at any size. Only
+    // the AUTH itself can be too large.
+    let relay = lab.relay(Node::default());
+    for (bytes, code) in [(&[0x02, 0x81, 0, 0, 0, 0, 1][..], 1002), (&huge(2), 1002), (&huge(1), 1009)] {
+        let (server, mut client) = sockets(&lab.config, 4096).await;
+        let client = async {
+            next(&mut client).await.unwrap();
+            client.get_mut().write_all(bytes).await.unwrap();
+            next(&mut client).await
+        };
+        let (seen, ()) = tokio::join!(client, relay.tunnel(server, HOST, "22", places(&relay)));
+        assert_eq!(seen, Err((code, String::new())));
+    }
+}
+
+#[tokio::test]
+async fn a_pass_that_ends_while_its_dial_is_open_gets_no_ok() {
+    let lab = Lab::new();
+    let relay = lab.relay(Node::default());
+    let holder = Signer::new(1);
+    relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).unwrap();
+    *lab.world.outside.lock().unwrap() = Outside::Silent;
+    let (server, mut client) = sockets(&lab.config, 4096).await;
+    let client = async {
+        authorize(&mut client, &holder, HOST, 22).await;
+        while lab.world.dialed().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        relay.administer(Admin::Block(HOST.into())).await.unwrap();
+        (next(&mut client).await.unwrap(), next(&mut client).await.unwrap_err())
+    };
+    let (seen, ()) = tokio::join!(client, relay.tunnel(server, HOST, "22", places(&relay)));
+    assert_eq!(seen, (json!({"ok": false, "reason": "destination"}), (1008, "destination".into())));
+    assert!(held(&relay.state).allowed(&holder.public(), HOST, NOW).is_err());
+}

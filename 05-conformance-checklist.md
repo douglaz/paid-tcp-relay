@@ -116,7 +116,9 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       and confirming the socket closes, under `/v1/` with 1008, and a reconnect is refused. Under `/v2/`, also retire
       a pass by hand and remove a destination while dialing and after OK, including a quiet
       connection and late dial success. Observe immediate terminal state, no further bytes or
-      OK, 1008 with `pass` or `destination`, pre-OK refusal JSON and no post-OK JSON. Removal of
+      OK, 1008 with `pass` or `destination`, pre-OK refusal JSON and no post-OK JSON. The one ending without
+      that Close is the one `WIR-12` names: "When a data message has been sent in part, the relay ends the
+      transport without a Close, because the rest of that message would have to go out first." Removal of
       a host affects every port and leaves unrelated destinations usable. Hand retirement does
       not count as the signed-revocation demonstration. `PAS-10` says "An edit MUST be
       acknowledged only when the running relay reports its inclusion in authoritative state."

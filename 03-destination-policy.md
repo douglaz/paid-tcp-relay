@@ -61,9 +61,9 @@ and revocation (`PAS-5`), it is what keeps the relay from being the open proxy `
 For why there are two bounds and a reserved share, see `ADR-0007`.
 
 Restart MUST NOT refund consumed spacing, window capacity or room under a ceiling. `OPR-5` says
-"Event-derived values may exist only as in-memory current-window pacing state and MUST NOT be exported to a
-collector or store." When restart loses event-derived pacing state, refuse conservatively
-until every bound can be met, for every pass and address. The reserved share does not shorten that
+"Event-derived values may exist only in memory, as current-window pacing state and as the visitor counts of
+a limit, and MUST NOT be exported to a collector or store." When restart loses event-derived pacing state, refuse
+conservatively until every bound can be met, for every pass and address. The reserved share does not shorten that
 wait: the relay no longer knows who has used it. Concurrent replicas and OPR-10 aliases or domain
 moves MUST NOT multiply or reset these limits. Discard event-derived state when its current
 window no longer needs it; neither logs nor backups may preserve past-window dial history.

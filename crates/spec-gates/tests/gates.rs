@@ -330,7 +330,7 @@ fn timing() {
             Fail("relay.window_cap = -5 is not a positive"),
         ),
         (vec![swap(BUNDLE, "\"15m\"", "\"0m\"")], Fail("relay.window = \"0m\" is not a positive")),
-        (vec![swap(BUNDLE, "\"30s\"", "\"soon\"")], Fail("relay.auth_timeout = \"soon\" is not a positive")),
+        (vec![swap(BUNDLE, "\"5s\"", "\"soon\"")], Fail("relay.auth_timeout = \"soon\" is not a positive")),
         (
             vec![swap(BUNDLE, "\nwindow_cap = 200", "\nwindow_cap = \"200s\"")],
             Fail("relay.window_cap = \"200s\" is not an integer count"),
@@ -425,13 +425,14 @@ fn a_negative_control_needs_the_diagnostic_and_not_just_a_failure() {
 fn the_workflow_is_bounded_and_controls_every_gate() {
     let text = fs::read_to_string(format!("{REPOSITORY}/.github/workflows/gates.yml")).unwrap();
     let (top, jobs) = text.split_once("\njobs:\n").unwrap();
-    let (gates, formal) = jobs.split_once("\n  formal:\n").unwrap();
+    let (gates, others) = jobs.split_once("\n  formal:\n").unwrap();
+    let (formal, relay) = others.split_once("\n  relay:\n").unwrap();
     assert!(gates.starts_with("  gates:\n") && gates.contains("\n    timeout-minutes: 15\n"));
-    assert!(formal.contains("\n    timeout-minutes: 45\n"));
+    assert!(formal.contains("\n    timeout-minutes: 45\n") && relay.contains("\n    timeout-minutes: 30\n"));
 
     let uses = Regex::new(r"uses: (\S+)").unwrap();
     let pins = |job| uses.captures_iter(job).map(|m| m[1].to_owned()).collect::<Vec<_>>();
-    assert_eq!(pins(gates), pins(formal));
+    assert!(pins(gates) == pins(formal) && pins(gates) == pins(relay));
     let pinned = Regex::new("@[0-9a-f]{40}$").unwrap();
     assert!(pins(gates).len() == 2 && pins(gates).iter().all(|pin| pinned.is_match(pin)));
 
@@ -447,4 +448,7 @@ fn the_workflow_is_bounded_and_controls_every_gate() {
     // In the root module, which an audit compiled inside the library cannot see.
     assert!(formal.contains(r"theorem ci_false : False := sorry\n' >> RelayFormal.lean"));
     assert!(formal.contains(r#"expect-fail "ci_false depends on the axiom sorryAx" lake build"#));
+
+    assert!(relay.contains(".#paid-tcp-relay\n") && relay.contains(".#paid-tcp-relay-static\n"));
+    assert!(relay.contains(r#"expect-fail "THIRD-PARTY-NOTICES.txt is out of date""#));
 }

@@ -6,9 +6,9 @@ conformance items.
 ## Decisions
 
 The owner selected "Keep no history". For the retained-state policy, see OPR-5:
-"Event-derived values may exist only as in-memory current-window pacing state and MUST NOT
-be exported to a collector or store." Shared hosting does not move an operated collector
-outside the relay operator's control. For restart admission and its demonstration, see DST-3
+"Event-derived values may exist only in memory, as current-window pacing state and as the visitor
+counts of a limit, and MUST NOT be exported to a collector or store." Shared hosting does not move an
+operated collector outside the relay operator's control. For restart admission and its demonstration, see DST-3
 and CNF-13.
 
 The owner selected "The relay refuses them itself". For optional `/v2/` hosting-profile

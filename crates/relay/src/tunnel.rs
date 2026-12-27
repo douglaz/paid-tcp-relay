@@ -1,0 +1,592 @@
+//! One connection under `/v2/`: the challenge, the checks, the dial, and then bytes both ways.
+
+use crate::{
+    auth::{self, Refusal},
+    dns,
+    limits::{Guest, Session},
+    lnd::Invoices,
+    net::{self, Ending, Io, Ws, ended, poll_early},
+    policy::canonical,
+    relay::{Relay, State, held},
+    timing::{Limits, timing},
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
+use std::{
+    future::poll_fn,
+    net::{IpAddr, SocketAddr},
+    task::{Context, Poll, ready},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::OwnedSemaphorePermit,
+    time::{Instant, sleep, sleep_until, timeout},
+};
+use tokio_tungstenite::tungstenite::Message;
+
+/// A socket whose silent peer is noticed, and whose stalled writes end it.
+pub fn transport(tcp: TcpStream, limits: &Limits) -> std::io::Result<impl Io + use<>> {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(limits.keepalive_idle)
+        .with_interval(limits.keepalive_interval)
+        .with_retries(limits.keepalive_probes);
+    socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive)?;
+    Ok(limit_writes(tcp, limits.write_stall))
+}
+
+/// Below TLS, so that each short socket write resets the bound.
+fn limit_writes<T: Io>(io: T, stall: Duration) -> impl Io + use<T> {
+    let mut writer = tokio_io_timeout::TimeoutWriter::new(io);
+    writer.set_timeout(Some(stall));
+    Box::pin(writer)
+}
+
+/// Why a connection ends before OK.
+enum Stop {
+    /// With the refusal JSON of `WIR-7`.
+    Refuse(Refusal),
+    /// Without one.
+    End(Ending),
+}
+
+impl From<Refusal> for Stop {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refuse(refusal)
+    }
+}
+
+impl From<Ending> for Stop {
+    fn from(ending: Ending) -> Self {
+        Self::End(ending)
+    }
+}
+
+/// What a connection was let in for.
+struct Claim {
+    key: String,
+    host: String,
+    /// The address its dial went to, once it started.
+    address: Option<IpAddr>,
+    /// How often the host had been removed from the pass by then.
+    removals: u64,
+}
+
+/// A connection that got its OK.
+struct Opened<'a, T> {
+    tcp: T,
+    session: Session<'a>,
+    claim: Claim,
+}
+
+async fn refuse(ws: &mut Ws, refusal: Refusal, within: Duration) {
+    net::send_json(ws, json!({"ok": false, "reason": refusal.tunnel_reason()}), within).await;
+    let code = if refusal == Refusal::Dial { 1011 } else { 1008 };
+    let reason = match refusal {
+        Refusal::Pass | Refusal::Destination => refusal.reason(),
+        _ => "",
+    };
+    net::close(ws, code, reason, within).await;
+}
+
+/// `unsent` is there while a data message is on its way: what the stream had taken before it.
+async fn finish(ws: &mut Ws, ending: Ending, unsent: Option<u64>, within: Duration) {
+    if let Some(before) = unsent {
+        // Once some of the message may be out, the rest would have to go before any Close (`WIR-12`).
+        if let Ending::Close(code, reason) = ending
+            && ws.get_ref().taken == before
+        {
+            net::close_instead(ws, code, reason, within).await;
+        }
+        return;
+    }
+    match ending {
+        Ending::ReplyToClose => {
+            let _ = timeout(within, ws.flush()).await;
+        }
+        Ending::Close(code, reason) => net::close(ws, code, reason, within).await,
+        Ending::Disconnect => {}
+    }
+}
+
+async fn bridge(
+    ws: &mut Ws,
+    mut tcp: impl Io,
+    session: &mut Session<'_>,
+    unsent: &mut Option<u64>,
+    most: usize,
+) -> Ending {
+    let mut buf = [0; 16384];
+    loop {
+        tokio::select! {
+            read = tcp.read(&mut buf) => match read {
+                Ok(0) => return Ending::Close(1000, ""),
+                Err(_) => return Ending::Close(1011, ""),
+                Ok(n) => {
+                    session.transfer(n).await;
+                    // What the library still holds goes first, so that then the stream takes only this message.
+                    if ws.flush().await.is_err() {
+                        return Ending::Disconnect;
+                    }
+                    *unsent = Some(ws.get_ref().taken);
+                    if ws.send(Message::binary(buf[..n].to_vec())).await.is_err() {
+                        return Ending::Disconnect;
+                    }
+                    *unsent = None;
+                }
+            },
+            frame = ws.next() => match frame {
+                // The library's own bound also has room for an AUTH, which may be larger.
+                Some(Ok(Message::Binary(data))) if data.len() > most => return Ending::Close(1009, ""),
+                Some(Ok(Message::Binary(data))) => {
+                    session.transfer(data.len()).await;
+                    if tcp.write_all(&data).await.is_err() {
+                        return Ending::Close(1011, "");
+                    }
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                other => return ended(other),
+            }
+        }
+    }
+}
+
+/// Ready once the client closed or began a message before OK.
+async fn early(ws: &mut Ws) -> Ending {
+    poll_fn(|cx| poll_early(ws, cx)).await
+}
+
+/// Sends OK. The input is polled before each attempt to flush it, and `begun` tells whether some of it may
+/// be out, because then only dropping the stream keeps the rest back.
+fn poll_ok(ws: &mut Ws, begun: &mut bool, cx: &mut Context<'_>) -> Poll<Result<(), Ending>> {
+    if let Poll::Ready(ending) = poll_early(ws, cx) {
+        return Poll::Ready(Err(ending));
+    }
+    let gone = |_| Ending::Disconnect;
+    if !*begun {
+        ready!(ws.poll_ready_unpin(cx)).map_err(gone)?;
+        *begun = true;
+        ws.start_send_unpin(Message::text(r#"{"ok":true}"#)).map_err(gone)?;
+    }
+    ws.poll_flush_unpin(cx).map_err(gone)
+}
+
+fn policy_close(reason: Refusal) -> Ending {
+    Ending::Close(1008, reason.reason())
+}
+
+impl<B: Invoices> Relay<B> {
+    /// Whether a connection may still stand, and until when. A block ends it as a removal does, because
+    /// `WIR-12` has no other word for it.
+    fn standing(&self, state: &State, claim: &Claim) -> Result<u64, Refusal> {
+        if self.wrong_node() {
+            return Err(Refusal::Pass);
+        }
+        let until = match state.allowed(&claim.key, &claim.host, self.now()) {
+            Err(Refusal::Address) => return Err(Refusal::Destination),
+            other => other?,
+        };
+        if state.removals(&claim.key, &claim.host) != claim.removals
+            || claim.address.is_some_and(|ip| state.blocked.contains(&ip.to_string()))
+        {
+            return Err(Refusal::Destination);
+        }
+        Ok(until)
+    }
+
+    /// Ready once a pending or live connection may no longer stand (`PAS-9`).
+    async fn terminated(&self, claim: &Claim) -> Refusal {
+        let mut changes = held(&self.state).changes.subscribe();
+        loop {
+            let until = match self.standing(&held(&self.state), claim) {
+                Ok(until) => until,
+                Err(reason) => return reason,
+            };
+            // Not the whole time at once, so that a clock set forward is noticed.
+            let left = Duration::from_secs(until.saturating_sub(self.now()));
+            tokio::select! {
+                _ = sleep(left.min(self.limits.maintenance_poll)) => {}
+                _ = changes.changed() => {}
+            }
+        }
+    }
+
+    /// Serves one connection. `places` are the ones it holds until OK.
+    pub async fn tunnel(&self, mut ws: Ws, host: &str, port: &str, places: (OwnedSemaphorePermit, Guest)) {
+        let within = self.limits.send_timeout;
+        let number = port.parse::<u16>().ok().filter(|n| *n != 0 && n.to_string() == port);
+        let Some(number) = number.filter(|_| canonical(host)) else {
+            return net::close(&mut ws, 1008, "", within).await;
+        };
+        match self.open_tunnel(&mut ws, host, number).await {
+            Ok(opened) => {
+                drop(places);
+                self.forward(ws, opened).await;
+            }
+            Err(Stop::Refuse(refusal)) => refuse(&mut ws, refusal, within).await,
+            Err(Stop::End(ending)) => finish(&mut ws, ending, None, within).await,
+        }
+    }
+
+    /// Everything from the challenge to OK, in the order of `WIR-6`.
+    async fn open_tunnel(
+        &self,
+        ws: &mut Ws,
+        host: &str,
+        port: u16,
+    ) -> Result<Opened<'_, impl Io + use<B>>, Stop> {
+        let challenge = (self.machine.challenge)();
+        let opening = json!({"challenge": challenge, "relay": self.url});
+        if !net::send_json(ws, opening, self.limits.send_timeout).await {
+            return Err(Ending::Disconnect.into());
+        }
+        let event =
+            timeout(timing().auth_timeout, net::auth_message(ws)).await.map_err(|_| Refusal::Auth)??;
+        // The early-data rule runs from here (`WIR-8`), before any check.
+        if let Poll::Ready(ending) = poll_fn(|cx| Poll::Ready(poll_early(ws, cx))).await {
+            return Err(ending.into());
+        }
+        let destination = ["destination", host, &port.to_string()];
+        let key = auth::connection(&event, &self.url, &challenge, self.now(), destination)?;
+        let mut claim = {
+            let state = held(&self.state);
+            state.allowed(&key, host, self.now())?;
+            let removals = state.removals(&key, host);
+            Claim { key, host: host.to_owned(), address: None, removals }
+        };
+
+        let check = async {
+            if !self.config.covers(port) {
+                return Err(Refusal::Port);
+            }
+            // The lookup has a deadline of its own.
+            let answers = dns::resolve(self.machine.resolver, host, port).await?;
+            self.eligible(&held(&self.state), &answers).map(|_| answers)
+        };
+        let answers = tokio::select! { biased;
+            ending = early(ws) => return Err(ending.into()),
+            reason = self.terminated(&claim) => return Err(reason.into()),
+            checked = check => checked?,
+        };
+        // One step under the lock (`DST-3`, `WIR-7`). The interfaces and the inventory are read first, because
+        // that can take a while: then come data that arrived too early (`WIR-8`), the pass and its expiry, and
+        // the counts, and the dial starts, which it does when it is first polled. So each dial that is counted
+        // has started, and each that has started is counted.
+        let start = poll_fn(|cx| {
+            let mut state = held(&self.state);
+            let to = self.eligible(&state, &answers)?;
+            if let Poll::Ready(ending) = poll_early(ws, cx) {
+                return Poll::Ready(Err(ending.into()));
+            }
+            self.standing(&state, &claim)?;
+            let session = self.usage.session(&claim.key)?;
+            let now = Instant::now();
+            state.pace.start(&claim.key, host, to.ip(), now)?;
+            let mut dial = (self.machine.connect)(to);
+            let first = dial.as_mut().poll(cx);
+            Poll::Ready(Ok::<_, Stop>((to.ip(), session, now + timing().dial_timeout, dial, first)))
+        });
+        let (address, session, deadline, dial, first) = start.await?;
+        claim.address = Some(address);
+        let dialed = async {
+            match first {
+                Poll::Ready(dialed) => dialed,
+                Poll::Pending => dial.await,
+            }
+        };
+        let tcp = tokio::select! { biased;
+            ending = early(ws) => return Err(ending.into()),
+            reason = self.terminated(&claim) => return Err(reason.into()),
+            _ = sleep_until(deadline) => return Err(Refusal::Dial.into()),
+            dialed = dialed => {
+                dialed.and_then(|tcp| transport(tcp, &self.limits)).map_err(|_| Refusal::Dial)?
+            }
+        };
+        let mut begun = false;
+        let send = poll_fn(|cx| {
+            // The lock is held across the attempt, so that a revocation is before the OK or after it.
+            let state = held(&self.state);
+            self.standing(&state, &claim)?;
+            poll_ok(ws, &mut begun, cx).map_err(Stop::from)
+        });
+        let sent = tokio::select! { biased;
+            reason = self.terminated(&claim) => Err(reason.into()),
+            _ = sleep_until(deadline) => Err(Refusal::Dial.into()),
+            sent = send => sent,
+        };
+        match sent {
+            Ok(()) => Ok(Opened { tcp, session, claim }),
+            Err(_) if begun => Err(Ending::Disconnect.into()),
+            Err(stop) => Err(stop),
+        }
+    }
+
+    /// `DST-4` and the operator's blocks for a whole list of answers. Returns the address to dial.
+    pub fn eligible(&self, state: &State, answers: &[SocketAddr]) -> Result<SocketAddr, Refusal> {
+        if state.blocks(answers) {
+            return Err(Refusal::Address);
+        }
+        self.config.admit(answers, (self.machine.interfaces)(), self.now())
+    }
+
+    async fn forward(&self, mut ws: Ws, opened: Opened<'_, impl Io>) {
+        let Opened { tcp, mut session, claim } = opened;
+        let mut unsent = None;
+        let ending = {
+            let bridge = bridge(&mut ws, tcp, &mut session, &mut unsent, self.limits.message_max_bytes);
+            tokio::pin!(bridge);
+            let forward = poll_fn(|cx| {
+                let state = held(&self.state);
+                match self.standing(&state, &claim) {
+                    Ok(_) => bridge.as_mut().poll(cx),
+                    Err(reason) => Poll::Ready(policy_close(reason)),
+                }
+            });
+            tokio::select! { biased;
+                reason = self.terminated(&claim) => policy_close(reason),
+                ending = forward => ending,
+            }
+        };
+        finish(&mut ws, ending, unsent, self.limits.send_timeout).await;
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        admin::Admin,
+        limits::Usage,
+        testing::{HOST, Lab, Node, Signer, VISITOR, pass, relay_socket},
+    };
+    use tokio::io::{DuplexStream, duplex};
+    use tokio_tungstenite::{
+        WebSocketStream,
+        tungstenite::protocol::{CloseFrame, Role},
+    };
+
+    /// A relay's side of a WebSocket over memory with the write bound beneath it, a client's side, and the
+    /// two ends of a destination's stream.
+    async fn ends(
+        lab: &Lab,
+        client: usize,
+        tcp: usize,
+    ) -> (Ws, WebSocketStream<DuplexStream>, impl Io, DuplexStream) {
+        let stall = lab.config.limits.write_stall;
+        let ((relay, client), (near, far)) = (duplex(client), duplex(tcp));
+        let server = relay_socket(&lab.config, Box::new(limit_writes(relay, stall))).await;
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        (server, client, limit_writes(near, stall), far)
+    }
+
+    fn claim(key: &str, address: Option<IpAddr>) -> Claim {
+        Claim { key: key.into(), host: HOST.into(), address, removals: 0 }
+    }
+
+    /// Carries one tunnel to its end and says what the end was.
+    async fn carry(lab: &Lab, mut server: Ws, tcp: impl Io) -> String {
+        let usage = Usage::new(&lab.config.limits);
+        let mut session = usage.session("key").unwrap();
+        let mut unsent = None;
+        let ending =
+            bridge(&mut server, tcp, &mut session, &mut unsent, lab.config.limits.message_max_bytes).await;
+        let said = format!("{ending:?}");
+        finish(&mut server, ending, unsent, lab.config.limits.send_timeout).await;
+        said
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_tunnel_lives_and_a_close_is_answered_in_kind() {
+        let lab = Lab::new();
+        let coded = CloseFrame { code: 1000.into(), reason: "done".into() };
+        for frame in [None, Some(coded)] {
+            let (server, mut client, tcp, mut destination) = ends(&lab, 1024, 1024).await;
+            let peer = async {
+                sleep(Duration::from_secs(3600)).await;
+                client.send(Message::binary(b"after an hour".to_vec())).await.unwrap();
+                let mut bytes = [0; 13];
+                destination.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(&bytes, b"after an hour");
+                client.send(Message::Close(frame.clone())).await.unwrap();
+                assert_eq!(client.next().await.unwrap().unwrap(), Message::Close(frame));
+            };
+            tokio::join!(carry(&lab, server, tcp), peer);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn text_and_oversized_messages_end_a_tunnel() {
+        let mut lab = Lab::new();
+        // One limit above what an AUTH may take, and one below.
+        for most in [2 * timing().auth_max_bytes, 1000] {
+            lab.config.limits.message_max_bytes = most;
+            for (message, code) in [(Message::text("x"), 1002), (Message::binary(vec![0; most + 1]), 1009)] {
+                let (server, mut client, tcp, mut destination) = ends(&lab, 4 * most, 2 * most).await;
+                let peer = async {
+                    client.send(Message::binary(vec![1; most])).await.unwrap();
+                    client.send(message).await.unwrap();
+                    assert_eq!(crate::testing::next(&mut client).await, Err((code, String::new())));
+                };
+                tokio::join!(carry(&lab, server, tcp), peer);
+                let mut arrived = Vec::new();
+                destination.read_to_end(&mut arrived).await.unwrap();
+                assert_eq!(arrived, vec![1; most]);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_without_progress_ends_the_tunnel() {
+        let lab = Lab::new();
+        for stalled_client in [true, false] {
+            let (server, mut client, tcp, mut destination) = ends(&lab, 32, 1).await;
+            let peer = async {
+                if stalled_client {
+                    let _ = destination.write_all(&[1; 256]).await;
+                    return Some(client);
+                }
+                client.send(Message::binary(vec![2; 8])).await.unwrap();
+                assert_eq!(destination.read_u8().await.unwrap(), 2);
+                // The client disappears, and the destination reads no more.
+                None
+            };
+            let start = Instant::now();
+            let (said, _held) = tokio::join!(carry(&lab, server, tcp), peer);
+            assert!(["Disconnect", "Close(1011, \"\")"].contains(&said.as_str()), "{said}");
+            assert!(start.elapsed() < lab.config.limits.write_stall + Duration::from_secs(15));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_progress_is_progress_and_the_last_bytes_come_before_the_close() {
+        let lab = Lab::new();
+        let (server, mut client, tcp, mut destination) = ends(&lab, 2, 1).await;
+        let peers = async {
+            client.send(Message::binary(b"slow".to_vec())).await.unwrap();
+            for byte in b"slow" {
+                sleep(lab.config.limits.write_stall / 2).await;
+                assert_eq!(destination.read_u8().await.unwrap(), *byte);
+            }
+            destination.write_all(b"x").await.unwrap();
+            destination.shutdown().await.unwrap();
+            assert_eq!(client.next().await.unwrap().unwrap(), Message::binary(vec![b'x']));
+            assert_eq!(crate::testing::next(&mut client).await, Err((1000, String::new())));
+        };
+        tokio::join!(carry(&lab, server, tcp), peers);
+    }
+
+    #[tokio::test]
+    async fn early_data_or_a_close_interrupts_a_partial_ok() {
+        let lab = Lab::new();
+        for (frame, wanted) in [
+            (Message::binary(vec![1]), Ending::Close(1002, "")),
+            (Message::Close(None), Ending::ReplyToClose),
+        ] {
+            let (mut server, mut client, _tcp, _destination) = ends(&lab, 8, 1).await;
+            let mut begun = false;
+            let send = poll_fn(|cx| poll_ok(&mut server, &mut begun, cx));
+            tokio::pin!(send);
+            assert!(futures_util::FutureExt::now_or_never(send.as_mut()).is_none());
+            client.send(frame).await.unwrap();
+            assert_eq!(send.await, Err(wanted));
+            assert!(begun);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_ends_drops_what_still_waits_in_the_websocket() {
+        for block in [false, true] {
+            let lab = Lab::new();
+            let relay = lab.relay(Node::default());
+            let key = Signer::new(1).public();
+            relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
+            // One byte can enter the transport. The rest is still in the WebSocket library.
+            let (socket, mut client) = duplex(1);
+            let (tcp, mut destination) = duplex(1024);
+            let ws = relay_socket(&lab.config, Box::new(socket)).await;
+            let session = relay.usage.session(&key).unwrap();
+            let opened = Opened { tcp, session, claim: claim(&key, Some(HOST.parse().unwrap())) };
+            let peer = async {
+                destination.write_all(b"queued payload").await.unwrap();
+                assert_eq!(client.read_u8().await.unwrap(), 0x82);
+                // That read only wakes the relay. The pass ends before it polls the write again.
+                if block {
+                    relay.administer(Admin::Block(HOST.into())).await.unwrap();
+                } else {
+                    relay.revoke(&key).unwrap();
+                }
+                let mut rest = Vec::new();
+                client.read_to_end(&mut rest).await.unwrap();
+                assert!(rest.is_empty());
+            };
+            tokio::join!(relay.forward(ws, opened), peer);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_ends_before_any_byte_of_a_message_went_out_gets_its_close() {
+        for block in [false, true] {
+            let lab = Lab::new();
+            let relay = lab.relay(Node::default());
+            let key = Signer::new(1).public();
+            relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
+            // The transport has no room from the beginning.
+            let (mut socket, mut client) = duplex(1);
+            socket.write_all(b"x").await.unwrap();
+            let (tcp, mut destination) = duplex(14);
+            let ws = relay_socket(&lab.config, Box::new(socket)).await;
+            let session = relay.usage.session(&key).unwrap();
+            let opened = Opened { tcp, session, claim: claim(&key, Some(HOST.parse().unwrap())) };
+            let peer = async {
+                destination.write_all(b"queued payload").await.unwrap();
+                // There is room for this once the relay has the rest, which it then tries to send.
+                destination.write_all(b"!").await.unwrap();
+                if block {
+                    relay.administer(Admin::Block(HOST.into())).await.unwrap();
+                } else {
+                    relay.revoke(&key).unwrap();
+                }
+                let mut seen = Vec::new();
+                client.read_to_end(&mut seen).await.unwrap();
+                let reason: &[u8] = if block { b"destination" } else { b"pass" };
+                assert_eq!(seen, [b"x\x88", &[2 + reason.len() as u8, 3, 0xf0][..], reason].concat());
+            };
+            tokio::join!(relay.forward(ws, opened), peer);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removal_ends_what_was_there_even_if_the_host_is_back_at_once() {
+        let lab = Lab::new();
+        let relay = lab.relay(Node::default());
+        let key = Signer::new(1).public();
+        relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
+        let before = claim(&key, Some(HOST.parse().unwrap()));
+        let mut ended = std::pin::pin!(relay.terminated(&before));
+        assert!(futures_util::FutureExt::now_or_never(ended.as_mut()).is_none());
+        // All of this before the connection looks again.
+        let (pass, host) = (key.clone(), HOST.to_owned());
+        relay.administer(Admin::Remove { pass: pass.clone(), host: host.clone() }).await.unwrap();
+        relay.administer(Admin::Allow { pass, host }).await.unwrap();
+        relay.action(&Signer::new(1).control(&["record", HOST]), VISITOR).await.unwrap();
+        assert!(held(&relay.state).allowed(&key, HOST, relay.now()).is_ok());
+        assert_eq!(ended.await, Refusal::Destination);
+        let after = Claim { removals: 1, ..claim(&key, None) };
+        assert!(relay.standing(&held(&relay.state), &after).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_clock_set_forward_ends_what_has_expired() {
+        let lab = Lab::new();
+        let relay = lab.relay(Node::default());
+        let key = Signer::new(1).public();
+        relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
+        let claim = claim(&key, None);
+        let ended = relay.terminated(&claim);
+        tokio::pin!(ended);
+        assert!(timeout(Duration::from_secs(3600), ended.as_mut()).await.is_err());
+        lab.world.now.fetch_add(86400, std::sync::atomic::Ordering::Relaxed);
+        let patience = relay.limits.maintenance_poll * 2;
+        assert_eq!(timeout(patience, ended).await, Ok(Refusal::Pass));
+    }
+}

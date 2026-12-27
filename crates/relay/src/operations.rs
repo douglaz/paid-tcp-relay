@@ -1,0 +1,603 @@
+//! What keeps a running relay sound: its certificate, the copies of its ledger, and the readiness it
+//! reports on a loopback address.
+
+use crate::{
+    admin,
+    config::{Tls, mounted_secret},
+    control::respond,
+    ledger,
+    lnd::Invoices,
+    log,
+    net::{self, provider},
+    policy::Inventory,
+    relay::{NodeState, Relay, held},
+    timing::Limits,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    io::Read,
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UnixListener},
+    time::{Instant, MissedTickBehavior, interval, sleep, timeout},
+};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        client::{WebPkiServerVerifier, danger::ServerCertVerifier},
+        pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
+    },
+};
+
+struct Certificate {
+    acceptor: TlsAcceptor,
+    fingerprint: [u8; 32],
+    until: u64,
+}
+
+/// The relay's certificate, read again now and then. A new pair replaces the old one only once it is
+/// found usable for the relay's own name.
+pub struct RotatingTls {
+    files: Tls,
+    name: ServerName<'static>,
+    verifier: Arc<WebPkiServerVerifier>,
+    certificate: Mutex<Certificate>,
+}
+
+fn bounded(mut input: impl Read) -> Result<Vec<u8>, ()> {
+    let mut nonempty = Vec::new();
+    input.by_ref().take(65537).read_to_end(&mut nonempty).map_err(|_| ())?;
+    (1..=65536).contains(&nonempty.len()).then_some(nonempty).ok_or(())
+}
+
+fn pair_paths(files: &Tls) -> std::io::Result<Tls> {
+    let Some(parent) = files.cert.parent().filter(|p| Some(*p) == files.key.parent()) else {
+        return Ok(files.clone());
+    };
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    let dir = parent.canonicalize()?;
+    let (cert, key) = (files.cert.file_name(), files.key.file_name());
+    let (Some(cert), Some(key)) = (cert, key) else {
+        return Ok(files.clone());
+    };
+    let (cert_link, key_link) = (dir.join(cert), dir.join(key));
+    let projected = |file: &Path, name: &std::ffi::OsStr| {
+        std::fs::read_link(file).is_ok_and(|target| target == Path::new("..data").join(name))
+    };
+    let dir = match (projected(&cert_link, cert), projected(&key_link, key)) {
+        // Kubernetes flips this symlink once, then can unlink the previous directory.
+        // If either open loses that race, the candidate is discarded on this poll.
+        (true, true) => dir.join(std::fs::read_link(dir.join("..data"))?),
+        (false, false) => dir,
+        _ => return Err(std::io::ErrorKind::InvalidData.into()),
+    };
+    Ok(Tls { cert: dir.join(cert), key: dir.join(key) })
+}
+
+impl Certificate {
+    fn read(
+        files: &Tls,
+        name: &ServerName<'_>,
+        verifier: &WebPkiServerVerifier,
+        previous: Option<&Self>,
+    ) -> Result<Option<Self>, ()> {
+        let files = pair_paths(files).map_err(|_| ())?;
+        let pem = bounded(File::open(&files.cert).map_err(|_| ())?)?;
+        let key = bounded(mounted_secret(&files.key).map_err(|_| ())?)?;
+        let mut digest = Sha256::new();
+        digest.update(Sha256::digest(&pem));
+        digest.update(Sha256::digest(&key));
+        let fingerprint = digest.finalize().into();
+        if previous.is_some_and(|old| old.fingerprint == fingerprint) {
+            return Ok(None);
+        }
+        let chain = CertificateDer::pem_slice_iter(&pem).collect::<Result<Vec<_>, _>>().map_err(|_| ())?;
+        let (leaf, intermediates) = chain.split_first().ok_or(())?;
+        let now = UnixTime::now();
+        let parsed_now = i64::try_from(now.as_secs()).map_err(|_| ())?;
+        let mut until = u64::MAX;
+        for cert in &chain {
+            let (remainder, parsed) = x509_parser::parse_x509_certificate(cert).map_err(|_| ())?;
+            let validity = parsed.validity();
+            if !remainder.is_empty()
+                || !validity
+                    .is_valid_at(x509_parser::time::ASN1Time::from_timestamp(parsed_now).map_err(|_| ())?)
+            {
+                return Err(());
+            }
+            until = until.min(u64::try_from(validity.not_after.timestamp()).map_err(|_| ())?);
+        }
+        verifier.verify_server_cert(leaf, intermediates, name, &[], now).map_err(|_| ())?;
+        let key = PrivateKeyDer::from_pem_slice(&key).map_err(|_| ())?;
+        let acceptor = net::acceptor(chain, key).map_err(|_| ())?;
+        Ok(Some(Self { acceptor, fingerprint, until }))
+    }
+}
+
+impl RotatingTls {
+    /// `trust` is the PEM bundle the certificate must chain to, in place of the system's.
+    pub fn new(files: &Tls, url: &str, trust: Option<&Path>) -> Result<Self, String> {
+        let bad_pair = "tls_cert and tls_key are not a current certificate chain for url and its key";
+        let uri = url.parse::<http::Uri>().map_err(|_| bad_pair)?;
+        let host = uri.host().ok_or(bad_pair)?.to_owned();
+        let name = ServerName::try_from(host).map_err(|_| bad_pair)?;
+        let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(net::roots(trust)?), provider())
+            .build()
+            .map_err(|_| bad_pair)?;
+        let certificate =
+            Certificate::read(files, &name, &verifier, None).map_err(|_| bad_pair)?.ok_or(bad_pair)?;
+        Ok(Self { files: files.clone(), name, verifier, certificate: Mutex::new(certificate) })
+    }
+
+    fn reload(&self) -> bool {
+        let mut certificate = held(&self.certificate);
+        match Certificate::read(&self.files, &self.name, &self.verifier, Some(&certificate)) {
+            Ok(Some(new)) => {
+                *certificate = new;
+                true
+            }
+            Ok(None) => true,
+            Err(()) => false,
+        }
+    }
+
+    pub fn acceptor(&self) -> TlsAcceptor {
+        held(&self.certificate).acceptor.clone()
+    }
+
+    fn valid(&self, now: u64) -> bool {
+        held(&self.certificate).until > now
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InventoryStatus {
+    Current,
+    Expiring,
+    Expired,
+    Invalid,
+}
+impl InventoryStatus {
+    fn read(path: &Path, now: u64, warning: Duration) -> Self {
+        match Inventory::load(path) {
+            Err(_) => Self::Invalid,
+            Ok(inventory) if inventory.valid_until <= now => Self::Expired,
+            Ok(inventory) if inventory.valid_until - now <= warning.as_secs() => Self::Expiring,
+            Ok(_) => Self::Current,
+        }
+    }
+
+    fn message(self, warning: Duration) -> String {
+        match self {
+            Self::Current => "current".into(),
+            Self::Expiring => format!("expires within {} days", warning.as_secs().div_ceil(86400)),
+            Self::Expired => "expired".into(),
+            Self::Invalid => "invalid".into(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Operations {
+    tls_reload_failed: AtomicBool,
+    backup_status: Mutex<Option<bool>>,
+    newest_status: Mutex<Option<bool>>,
+    copied: Arc<Mutex<Copied>>,
+    /// Held by whoever writes `newest.json`.
+    newest_turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// What `newest.json` holds.
+#[derive(Default)]
+struct Copied {
+    /// The number of its last change; 0 until this process has written it.
+    number: u64,
+    /// The payment hashes of its open quotes.
+    quotes: BTreeSet<String>,
+}
+
+impl Operations {
+    pub fn copied_since_start(&self) -> bool {
+        held(&self.copied).number > 0
+    }
+}
+
+const READINESS_HEAD_LIMIT: usize = 1024;
+
+/// Asks a running relay how it is, for a service manager.
+pub async fn probe(listen: SocketAddr, check: &str, limits: &Limits) -> Result<(), String> {
+    let route = match check {
+        "live" => "healthz",
+        "ready" => "readyz",
+        _ => return Err("--probe must be live or ready".into()),
+    };
+    let request = format!("GET /{route} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let exchange = async {
+        let mut stream = TcpStream::connect(listen).await?;
+        stream.write_all(request.as_bytes()).await?;
+        let mut reply = String::new();
+        stream.take(2048).read_to_string(&mut reply).await?;
+        Ok::<_, std::io::Error>(reply)
+    };
+    let failed = "the relay does not answer on readiness_listen";
+    let reply = timeout(limits.handshake_timeout, exchange).await.map_err(|_| failed)?.map_err(|_| failed)?;
+    let (head, body) = reply.split_once("\r\n\r\n").ok_or(failed)?;
+    let status: Value = serde_json::from_str(body).map_err(|_| failed)?;
+    println!("{status}");
+    head.starts_with("HTTP/1.1 200 ").then_some(()).ok_or("the relay is not ready".into())
+}
+
+impl<B: Invoices> Relay<B> {
+    pub fn local_listeners(&self) -> Result<(TcpListener, UnixListener), String> {
+        let tcp = std::net::TcpListener::bind(self.config.readiness_listen)
+            .and_then(|listener| {
+                listener.set_nonblocking(true)?;
+                TcpListener::from_std(listener)
+            })
+            .map_err(|e| format!("readiness_listen cannot be bound ({e})"))?;
+        Ok((tcp, admin::listener(&self.config.state_dir)?))
+    }
+
+    fn inventory_status(&self) -> InventoryStatus {
+        InventoryStatus::read(&self.config.inventory_file, self.now(), self.limits.inventory_warning)
+    }
+
+    fn health_details(&self, tls: &RotatingTls) -> (u16, Value) {
+        let inventory = self.inventory_status();
+        let (durable, missing, unanswered) = {
+            let state = held(&self.state);
+            (state.durable, state.missing.union(&state.unknown).count(), state.unanswered())
+        };
+        let node = match *self.node.borrow() {
+            NodeState::Checking => "checking",
+            NodeState::Unavailable => "unavailable",
+            NodeState::Ready => "verified",
+            NodeState::WrongNode => "wrong node",
+        };
+        let interfaces = (self.machine.interfaces)().is_some();
+        let tls_valid = tls.valid(self.now());
+        let ready = durable
+            && tls_valid
+            && interfaces
+            && matches!(inventory, InventoryStatus::Current | InventoryStatus::Expiring)
+            && !self.wrong_node();
+        let copies = [&self.operations.backup_status, &self.operations.newest_status].map(|s| *held(s));
+        let copies = match copies {
+            _ if copies.contains(&Some(false)) => "failed",
+            [Some(true), Some(true)] => "ok",
+            _ => "pending",
+        };
+        let sales = match (self.sales_open(), self.config.sales_enabled) {
+            (true, _) => "open",
+            (_, true) => "paused",
+            _ => "off",
+        };
+        let tls = match (tls_valid, self.operations.tls_reload_failed.load(Relaxed)) {
+            (false, _) => "expired",
+            (_, true) => "retained previous pair",
+            _ => "ok",
+        };
+        let details = json!({
+            "ready": ready,
+            "ledger": if durable { "ok" } else { "unavailable" },
+            "copies": copies,
+            "inventory": inventory.message(self.limits.inventory_warning),
+            "interfaces": if interfaces { "ok" } else { "unavailable" },
+            "lnd": node,
+            "missing_invoices": missing,
+            "unanswered_quotes": unanswered,
+            "sales": sales,
+            "tls": tls,
+        });
+        (if ready { 200 } else { 503 }, details)
+    }
+
+    pub async fn readiness(&self, listener: TcpListener, tls: &RotatingTls) {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let _ = timeout(self.limits.handshake_timeout, async {
+                let mut request = [0; READINESS_HEAD_LIMIT];
+                let mut len = 0;
+                while !request[..len].windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut request[len..]).await {
+                        Ok(n) if n > 0 => len += n,
+                        _ => return,
+                    }
+                }
+                let (code, body) = if request[..len].starts_with(b"GET /readyz HTTP/1.1\r\n") {
+                    self.health_details(tls)
+                } else if request[..len].starts_with(b"GET /healthz HTTP/1.1\r\n") {
+                    (200, json!({"alive": true}))
+                } else {
+                    (404, json!({}))
+                };
+                respond(&mut stream, code, "", &body).await;
+            })
+            .await;
+        }
+    }
+
+    pub async fn refresh(&self, tls: &RotatingTls) {
+        let mut tick = interval(self.limits.maintenance_poll);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut last = InventoryStatus::Current;
+        loop {
+            tick.tick().await;
+            held(&self.state).pace.prune(Instant::now());
+            let status = self.inventory_status();
+            if status != last && status != InventoryStatus::Current {
+                let message = status.message(self.limits.inventory_warning);
+                log(format_args!("destination inventory {message}"));
+            }
+            last = status;
+            self.operations.tls_reload_failed.store(!tls.reload(), Relaxed);
+        }
+    }
+
+    /// Whether `newest.json` holds a quote. If it does not, this writes it and waits a little.
+    pub async fn quote_copied(&self, hash: &str) -> bool {
+        self.copied(|copied| copied.quotes.contains(hash)).await
+    }
+
+    /// The same for every change up to now.
+    pub async fn changes_copied(&self) -> bool {
+        let number = held(&self.state).number();
+        self.copied(|copied| copied.number >= number).await
+    }
+
+    async fn copied(&self, enough: impl Fn(&Copied) -> bool) -> bool {
+        let copied = || enough(&held(&self.operations.copied));
+        copied() || {
+            let _ = timeout(self.limits.copy_timeout, self.write_newest(&enough)).await;
+            copied()
+        }
+    }
+
+    /// Writes the state as it is now to `newest.json`, unless somebody did while this waited to and that is
+    /// `enough`. A write goes on when nobody waits for it any more. The next one waits for its end, so that
+    /// an older state never replaces a newer one.
+    async fn write_newest(&self, enough: impl Fn(&Copied) -> bool) -> bool {
+        let turn = self.operations.newest_turn.clone().lock_owned().await;
+        let copied = self.operations.copied.clone();
+        if enough(&held(&copied)) {
+            return true;
+        }
+        let newest = {
+            let mut state = held(&self.state);
+            if self.store_number(&mut state).is_err() {
+                return false;
+            }
+            ledger::Newest {
+                starts: state.starts.clone(),
+                passes: state.book.clone(),
+                blocked: state.blocked.clone(),
+                removed: state.removed.clone(),
+                missing: state.missing.clone(),
+            }
+        };
+        let dir = self.config.backup_dir.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            newest.write(&dir)?;
+            let number = newest.starts.last().map_or(0, |start| start.number);
+            let quotes = newest.passes.into_values().filter_map(|pass| pass.pending);
+            let quotes = quotes.map(|quote| quote.hash).collect();
+            *held(&copied) = Copied { number, quotes };
+            Ok::<_, ()>(())
+        });
+        written.await.is_ok_and(|result| result.is_ok())
+    }
+
+    /// Keeps `newest.json` at the last change. What fails is tried again.
+    pub async fn follow_changes(&self) {
+        let mut changes = held(&self.state).changes.subscribe();
+        loop {
+            changes.borrow_and_update();
+            let ok = timeout(self.limits.copy_timeout, self.write_newest(|_| false)).await == Ok(true);
+            *held(&self.operations.newest_status) = Some(ok);
+            tokio::select! {
+                _ = changes.changed() => {}
+                _ = sleep(self.limits.maintenance_poll), if !ok => {}
+            }
+        }
+    }
+
+    pub async fn backup(&self) {
+        let mut tick = interval(self.limits.backup_interval);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let records = {
+                let state = held(&self.state);
+                let (passes, blocked) = (state.book.clone(), state.blocked.clone());
+                state.durable.then(|| (ledger::Snapshot { passes, blocked }, state.removed.clone()))
+            };
+            let (dir, keep) = (self.config.backup_dir.clone(), self.limits.backup_keep);
+            let copied = tokio::task::spawn_blocking(move || {
+                ledger::private_dir(&dir)?;
+                let (snapshot, removed) = records.ok_or(())?;
+                ledger::copy(&dir, &snapshot, &removed, keep)
+            });
+            let ok = copied.await.is_ok_and(|result| result.is_ok());
+            *held(&self.operations.backup_status) = Some(ok);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        admin::Admin,
+        lnd::InvoiceError,
+        testing::{Dir, INVOICE_LIFETIME, Lab, NOW, Node, Signer, VISITOR, write_private},
+    };
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
+    use std::os::unix::fs::symlink;
+
+    /// A directory as Kubernetes projects one: the files lead through one link that is switched at once.
+    struct Projected {
+        dir: Dir,
+        issuer: CertifiedIssuer<'static, KeyPair>,
+    }
+
+    impl Projected {
+        fn publish(&self, version: &str, cert: &str, key: &KeyPair) {
+            let dir = self.dir.folder(version);
+            std::fs::write(dir.join("cert"), cert).unwrap();
+            write_private(&dir.join("key"), key.serialize_pem());
+            let next = self.dir.0.join("..next");
+            symlink(version, &next).unwrap();
+            std::fs::rename(next, self.dir.0.join("..data")).unwrap();
+        }
+
+        /// A certificate for the relay without the one that signed it, and its key.
+        fn pair(&self) -> (String, KeyPair) {
+            let key = KeyPair::generate().unwrap();
+            let params = CertificateParams::new(vec!["relay.example".into()]).unwrap();
+            (params.signed_by(&key, &self.issuer).unwrap().pem(), key)
+        }
+    }
+
+    #[test]
+    fn a_new_pair_replaces_the_old_one_only_when_it_is_whole() {
+        let params = |name: &str| {
+            let mut params = CertificateParams::default();
+            params.distinguished_name.push(DnType::CommonName, name);
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params
+        };
+        let root = CertifiedIssuer::self_signed(params("root"), KeyPair::generate().unwrap()).unwrap();
+        let issuer =
+            CertifiedIssuer::signed_by(params("between"), KeyPair::generate().unwrap(), &root).unwrap();
+        let store = Projected { dir: Dir::new(), issuer };
+        let path = |name: &str| store.dir.0.join(name);
+        std::fs::write(path("root.pem"), root.pem()).unwrap();
+        for name in ["cert", "key"] {
+            symlink(format!("..data/{name}"), path(name)).unwrap();
+        }
+        let files = Tls { cert: path("cert"), key: path("key") };
+        let (first, second) = (store.pair(), store.pair());
+        let whole = |leaf: &str| leaf.to_owned() + &store.issuer.pem();
+        store.publish("1", &whole(&first.0), &first.1);
+        let open = |url| RotatingTls::new(&files, url, Some(&path("root.pem")));
+        assert!(open("wss://other.example/").is_err());
+        let tls = open("wss://relay.example/").unwrap();
+        let print = || held(&tls.certificate).fingerprint;
+        let original = print();
+        // Another key than the certificate's, and a chain with a gap.
+        store.publish("2", &whole(&second.0), &first.1);
+        assert!(!tls.reload() && print() == original);
+        store.publish("3", &second.0, &second.1);
+        assert!(!tls.reload() && print() == original);
+        store.publish("4", &whole(&second.0), &second.1);
+        assert!(tls.reload() && print() != original);
+    }
+
+    #[tokio::test]
+    async fn readiness_tells_what_is_wrong_and_only_the_essential_makes_it_fail() {
+        let lab = Lab::new();
+        let relay = lab.relay(Node::default());
+        let tls = RotatingTls::new(&lab.config.tls, &lab.config.url, Some(&lab.world.trust)).unwrap();
+        let health = || relay.health_details(&tls);
+        relay.reconcile_once().await.unwrap();
+        let (code, report) = health();
+        assert_eq!((code, &report["sales"], &report["copies"]), (200, &json!("open"), &json!("pending")));
+        // Both kinds of copies count.
+        let settled = async |status: &Mutex<Option<bool>>, wanted: bool| {
+            while *held(status) != Some(wanted) {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let (kept, newest) = (&relay.operations.backup_status, &relay.operations.newest_status);
+        tokio::select! { _ = relay.backup() => {}, _ = settled(kept, true) => {} }
+        assert_eq!(health().1["copies"], "pending");
+        tokio::select! { _ = relay.follow_changes() => {}, _ = settled(newest, true) => {} }
+        assert_eq!(health().1["copies"], "ok");
+        let blocker = lab.config.paid.backup_dir.join("newest.json.new");
+        std::fs::create_dir(&blocker).unwrap();
+        tokio::select! { _ = relay.follow_changes() => {}, _ = settled(newest, false) => {} }
+        assert_eq!(health().1["copies"], "failed");
+        std::fs::remove_dir(blocker).unwrap();
+
+        let hash = "cd".repeat(32);
+        held(&relay.state).missing.insert(hash.clone());
+        held(&relay.state).unknown.extend([hash.clone(), "ab".repeat(32)]);
+        relay.invoice_result::<()>(Err(InvoiceError::Unavailable)).unwrap_err();
+        // The copies cannot be made while others can read the directory.
+        let open = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&lab.config.paid.backup_dir, open).unwrap();
+        lab.inventory(NOW + 86400);
+        tokio::select! { _ = relay.backup() => {}, _ = settled(kept, false) => {} }
+        let (code, report) = health();
+        let wanted = json!({
+            "ready": true, "ledger": "ok", "copies": "failed", "inventory": "expires within 14 days",
+            "interfaces": "ok", "lnd": "unavailable", "missing_invoices": 2,
+            "unanswered_quotes": 0, "sales": "paused", "tls": "ok",
+        });
+        assert_eq!((code, &report), (200, &wanted));
+
+        lab.inventory(NOW);
+        assert_eq!((health().0, &health().1["inventory"]), (503, &json!("expired")));
+        lab.inventory(NOW + 86400);
+        assert_eq!(health().0, 200);
+        *lab.world.interfaces.lock().unwrap() = None;
+        assert_eq!((health().0, &health().1["interfaces"]), (503, &json!("unavailable")));
+    }
+
+    #[tokio::test]
+    async fn an_open_quote_counts_until_the_node_was_clear_about_it() {
+        let lab = Lab::new();
+        let tls = RotatingTls::new(&lab.config.tls, &lab.config.url, Some(&lab.world.trust)).unwrap();
+        let relay = lab.relay(Node::default());
+        relay.reconcile_once().await.unwrap();
+        for n in [1, 2] {
+            let answer = relay.purchase(&Signer::new(n).public(), true, VISITOR).await.unwrap();
+            assert_eq!(answer.0, 402);
+        }
+        drop(relay);
+        let relay = lab.relay(Node::default());
+        let counts = || {
+            let report = relay.health_details(&tls).1;
+            ["unanswered_quotes", "missing_invoices"].map(|name| report[name].as_u64().unwrap())
+        };
+        assert_eq!(counts(), [2, 0]);
+        // The sweep ends and the node is verified, whatever it says about a single quote.
+        for (answer, missing) in
+            [(Err(InvoiceError::Invalid), 0), (Ok(Some(NOW + 1)), 0), (Err(InvoiceError::Missing), 2)]
+        {
+            relay.invoices.answers(answer);
+            relay.reconcile_once().await.unwrap();
+            assert_eq!(relay.health_details(&tls).1["lnd"], "verified");
+            assert_eq!(counts(), [2, missing], "{answer:?}");
+        }
+        // The operator decides one, which stays on record for good, and the node knows the other again.
+        lab.world.now.fetch_add(INVOICE_LIFETIME + 1, Relaxed);
+        relay.administer(Admin::Settle { hash: format!("{:064x}", 1), paid_at: None }).await.unwrap();
+        assert_eq!(counts(), [1, 2]);
+        relay.invoices.answers(Ok(None));
+        relay.reconcile_once().await.unwrap();
+        assert_eq!(counts(), [0, 1]);
+        relay.invoices.answers(Err(InvoiceError::Invalid));
+        relay.reconcile_once().await.unwrap();
+        assert_eq!(counts(), [0, 1]);
+        // A node that forgets the invoice after that takes its word back.
+        relay.invoices.answers(Err(InvoiceError::Missing));
+        relay.reconcile_once().await.unwrap();
+        assert_eq!(counts(), [1, 2]);
+    }
+}

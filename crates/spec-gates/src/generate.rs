@@ -100,6 +100,7 @@ fn answers() -> Value {
         (&["GET"] as &[&str], 200, json!({"status": "none", "terms": terms, "limits": limits})),
         (&["GET"], 200, json!({"status": "none", "terms": terms, "limits": fewer_limits})),
         (offer, 200, json!({"status": "none", "terms": terms})),
+        (&["GET"], 200, json!({"status": "unavailable", "reason": "sales-off", "limits": limits})),
         (offer, 200, unavailable("sales-off")),
         (offer, 200, unavailable("sales-paused")),
         (&["buy"], 200, unavailable("purchase-limit")),

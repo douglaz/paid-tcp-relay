@@ -1,10 +1,15 @@
 # AGENTS.md
 
-Specifications only. `crates/spec-gates/` holds the gates that check them; `.github/workflows/` runs
-the same program. Nothing that implements the relay belongs here. This set is written so that a relay, a
+A specification and one program that implements it. `00` to `06`, `CONTEXT.md`, `bundle/`, `fixtures/`
+and `docs/adr/` are the specification; `crates/spec-gates/` holds the gates that check it, and
+`.github/workflows/` runs the same program. This set is written so that a relay, a
 client library or a consumer's integration in any language can be checked against it without
-reading any other repository; an implementation records its own status, roadmap and defects in
-its own repository, against the identifiers here (`OVR-5`).
+reading any other repository, or the program in this one.
+
+`crates/relay/` is the program, `paid-tcp-relay`. The specification decides (`OVR-5`): when the two differ,
+change the program, or change the rule first, on its own merits and in its own commit. The program's
+status, roadmap and defects are beads, cited against the identifiers here, and never sentences in the
+specification.
 
 ## Gates
 
@@ -12,10 +17,11 @@ its own repository, against the identifiers here (`OVR-5`).
 you report done. Run it unpiped — a pipe reports the pipeline's status, not the gate's. Name one gate
 instead of `all` to run it alone.
 
-After changing a fixture, a rule a fixture exercises, the workflow or `crates/`, also run, each under
-`nix develop --command`: `cargo fmt --all --check`,
+After changing a fixture, a rule a fixture exercises, `bundle/timing.toml`, the workflow or `crates/`, also
+run, each under `nix develop --command`: `cargo fmt --all --check`,
 `cargo clippy --locked --workspace --all-targets -- -D warnings` and
-`cargo test --locked --workspace`.
+`cargo test --locked --workspace`. After changing `Cargo.lock`, write the relay's licence texts again with
+`cargo run --locked -p notices`.
 
 Green is evidence only because the workflow breaks a document on every run and asserts the gates
 reject it — one negative-control step per gate that has one, and `.github/workflows/gates.yml`
@@ -36,14 +42,24 @@ identifier and never restates it (`OVR-1`). **Arguments have owners too** — re
 in a second document is how a second normative copy gets written.
 
 **Cite the list; let it hold the number.** A count written into prose is wrong the first time either
-end moves. Every cadence and cap lives in `bundle/timing.toml` by name; a rule cites the name
+end moves. Every cadence and cap of the specification lives in `bundle/timing.toml` by name; a rule cites the name
 (`OPR-7`).
 
-**No implementation status.** Nothing here says what is built. A requirement no implementation
-satisfies is still a requirement; its gap is recorded in that implementation's repository.
+**No implementation status.** No sentence of the specification says what is built. A requirement no
+implementation satisfies is still a requirement; its gap is recorded with that implementation.
 
 **Completion:** every sentence asserting what another requirement says carries its quote, and every
 list or count names its source instead of restating it.
+
+## Writing the relay
+
+- **A figure of the specification is read from `bundle/timing.toml`**, which is compiled in. A limit the
+  specification does not name goes into `crates/relay/limits.toml` with its default (`OPR-7`).
+- **The files in the state directory outlive the program.** An earlier version refuses a member it does not
+  know, so new data gets a file of its own. `crates/relay/tests/live/` holds files that version wrote.
+- **A test needs no network beyond loopback, no privilege and no waiting.** `Machine` supplies the clock, the
+  resolver, the interfaces and the dial; `crates/relay/src/testing.rs` has the stand-ins.
+- **The relay prints nothing about a connection** (`OPR-5`), not even in an error message.
 
 ## Consumers
 
@@ -72,7 +88,8 @@ Single-context: `CONTEXT.md` and `docs/adr/` at the root. See `docs/agents/domai
 - Identifiers, withdrawn ids → `README.md`, *Requirement conventions*.
 - Vocabulary, overloaded and banned words → `CONTEXT.md`.
 - Decisions and what was rejected to reach them → `docs/adr/`.
+- Running the program → `docs/operating-the-relay.md`.
 - What an implementation must demonstrate → `05-conformance-checklist.md`.
 - What is still undecided → `06-open-findings.md`.
 - The wire fixtures every implementation loads → `fixtures/wire/` and `fixtures/control/`.
-- Every cadence and cap, by name → `bundle/timing.toml`.
+- Every cadence and cap of the specification, by name → `bundle/timing.toml`.

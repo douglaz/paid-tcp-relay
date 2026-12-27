@@ -836,7 +836,7 @@ def toyCtx (v : Profile) : Ctx where
   host := "h"
   port := 22
   authSkew := 600
-  authTimeout := 30
+  authTimeout := 5
   dialTimeout := 15
 
 def toyAddr : Addr := .v4 ⟨ip 8 8 8 8, by decide⟩

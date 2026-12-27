@@ -1,0 +1,48 @@
+# The limits this program enforces and the specification does not name, with their defaults. The
+# figures the specification names are in bundle/timing.toml, and no configuration changes those.
+#
+# This file is compiled in. An operator changes a limit by giving it another value under [limits] in
+# the configuration; docs/operating-the-relay.md says what to weigh.
+
+[limits]
+# Sales
+invoice_lifetime = "15m"            # how long a new invoice can be paid
+max_pending = 256                   # invoices waiting for payment; at this many, no new one is made
+settlement_poll = "10s"             # how often each of them is looked up at the node
+node_timeout = "4s"                 # one exchange with the Lightning node
+
+# Connections
+total_connections = 128             # tunnels get what the next limit leaves of these
+unauthenticated_connections = 32    # connections that have not reached OK, and those to /pass
+unauthenticated_per_visitor = 12
+unauthenticated_reserve = 8         # the last of those places, only for visitors that hold none
+sessions_per_pass = 8               # connections one pass holds at once, published in the offer
+proxy_timeout = "2s"                # accept to the first TLS byte, a PROXY header included
+handshake_timeout = "5s"            # the TLS handshake; also one exchange on a local socket
+request_timeout = "10s"             # the HTTP request, up to its answer or the upgrade
+request_max_bytes = 16384           # the head of that request
+
+# Visitors. A visitor is one IPv4 address or one IPv6 /64.
+visitor_connections = 240           # per visitor_window
+visitor_window = "60s"
+visitor_purchases = 10              # new invoices, per purchase_window
+purchase_window = "10m"
+visitor_entries = 8192              # visitors remembered at once
+paced_destinations = 16384          # pass budgets kept at once (DST-3)
+
+# Tunnels
+message_max_bytes = 65536           # one data message from a client
+session_bytes_per_second = 524288   # one connection, both directions together, published in the offer
+total_bytes_per_second = 8388608
+write_stall = "60s"                 # a write that makes no progress for this long ends the tunnel
+send_timeout = "10s"                # one handshake frame, refusal or Close
+keepalive_idle = "90s"              # TCP keepalive on both sides of a tunnel
+keepalive_interval = "15s"
+keepalive_probes = 6
+
+# Upkeep
+maintenance_poll = "5s"             # how often the certificate and the inventory are read again
+inventory_warning = "14d"           # how long before its end an inventory is reported
+copy_timeout = "1s"                 # how long an invoice or a revocation waits for its copy
+backup_interval = "5m"
+backup_keep = 8
