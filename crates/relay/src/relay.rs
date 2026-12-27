@@ -48,6 +48,9 @@ pub struct State {
     /// Payment hashes of open quotes that the node said, since the start, can still be paid, and
     /// did not forget since. With each, when it said so last.
     pub answered: BTreeMap<String, Instant>,
+    /// By payment hash, the length of each pass that the operator settled by hand since the start. The quote that
+    /// named it is gone, and a command that is repeated has to find its own result.
+    pub lengths: BTreeMap<String, u64>,
     /// Whether the node failed to make the last invoice it was asked for, although it answers.
     pub no_invoices: bool,
     /// Since when a change is being written.
@@ -107,6 +110,12 @@ impl State {
             return Err(Refusal::Address);
         }
         Ok(pass.expires)
+    }
+
+    /// Whether the open quote of a key is still the one with this payment hash.
+    pub fn quoted(&self, key: &str, hash: &str) -> bool {
+        let pass = self.records.passes.get(key);
+        pass.and_then(|pass| pass.pending.as_ref()).is_some_and(|quote| quote.hash == hash)
     }
 
     pub fn is_removed(&self, key: &str, host: &str) -> bool {
@@ -284,6 +293,7 @@ impl<B: Invoices> Relay<B> {
                 issuing: BTreeSet::new(),
                 unknown: BTreeSet::new(),
                 answered: BTreeMap::new(),
+                lengths: BTreeMap::new(),
                 no_invoices: false,
                 writing: None,
                 removals: BTreeMap::new(),
@@ -404,13 +414,15 @@ impl<B: Invoices> Relay<B> {
                 InvoiceError::Invalid | InvoiceError::Missing => return,
             };
             let _state = held(&self.state);
-            if !self.wrong_node() {
+            let known = self.wrong_node();
+            // Each sight of another node counts, so that a probe that began before it cannot end the pause.
+            if !known || node == NodeState::WrongNode {
                 self.node.send_replace(node);
-                if node == NodeState::WrongNode {
-                    log(format_args!(
-                        "the node at lnd_host is not the one expected_node_pubkey names: sales pause"
-                    ));
-                }
+            }
+            if !known && node == NodeState::WrongNode {
+                log(format_args!(
+                    "the node at lnd_host is not the one expected_node_pubkey names: sales pause"
+                ));
             }
         })
     }
@@ -479,8 +491,11 @@ impl<B: Invoices> Relay<B> {
                 since = Instant::now();
                 let lapsed = std::mem::take(&mut *held(&lapsed));
                 // Nothing counts that another node may have said. What is not stored is asked about again.
-                if !lapsed.is_empty() && !self.wrong_node() {
-                    let _ = self.store(&self.writer().await?, Edit::Tidy(lapsed.into())).await;
+                if !lapsed.is_empty() {
+                    let writer = self.writer().await?;
+                    if !self.wrong_node() {
+                        let _ = self.store(&writer, Edit::Tidy(lapsed.into())).await;
+                    }
                 }
             }
             if failed {
@@ -574,7 +589,7 @@ impl<B: Invoices> Relay<B> {
             // Whoever had the turn before may have decided it.
             let state = held(&self.state);
             let pass = state.records.passes.get(key).filter(|_| state.durable).ok_or(())?;
-            if pass.pending.as_ref().is_none_or(|quote| quote.hash != invoice.hash) {
+            if !state.quoted(key, &invoice.hash) {
                 return Ok(pass.clone());
             }
             // The word of a moment ago still holds.
@@ -586,41 +601,45 @@ impl<B: Invoices> Relay<B> {
         let result = self.asking().await.settlement(&invoice.hash, invoice.sats, &invoice.invoice).await;
         if result == Err(InvoiceError::Missing) {
             let mut state = held(&self.state);
-            state.unknown.insert(invoice.hash.clone());
-            state.answered.remove(&invoice.hash);
+            if state.quoted(key, &invoice.hash) {
+                state.unknown.insert(invoice.hash.clone());
+                state.answered.remove(&invoice.hash);
+            }
         }
         let settlement = self.invoice_result(result)?;
         held(&self.state).unknown.remove(&invoice.hash);
         if let Some(lapsed) = lapsed.filter(|_| settlement == Some(0)) {
             let was = held(&self.state).records.passes.get(key).cloned().ok_or(())?;
+            if was.pending.as_ref().is_none_or(|quote| quote.hash != invoice.hash) {
+                return Ok(was);
+            }
             let left =
                 Pass { pending: None, expires: 0, bound_invoice: Some(invoice.hash.clone()), ..was.clone() };
             held(lapsed).push(Tidied { key: key.into(), was, left: Some(left.clone()) });
             return Ok(left);
         }
-        let writer = match settlement {
-            Some(_) => Some(self.writer().await?),
-            None => None,
-        };
-        let pass = {
-            let mut state = held(&self.state);
-            if !state.durable || self.wrong_node() {
-                return Err(());
-            }
-            if settlement.is_none() {
-                state.answered.insert(invoice.hash.clone(), Instant::now());
-            }
-            state.records.passes.get(key).cloned().ok_or(())?
-        };
-        match writer.zip(settlement) {
-            Some((writer, at)) => self.conclude(&writer, key, pass, at).await,
-            None => Ok(pass),
+        if let Some(at) = settlement {
+            return self.conclude(&self.writer().await?, key, &invoice.hash, at).await;
         }
+        let mut state = held(&self.state);
+        if !state.durable || self.wrong_node() {
+            return Err(());
+        }
+        if state.quoted(key, &invoice.hash) {
+            state.answered.insert(invoice.hash.clone(), Instant::now());
+        }
+        state.records.passes.get(key).cloned().ok_or(())
     }
 
-    /// Ends a quote: paid at `at`, or lapsed unpaid when that is 0.
-    pub async fn conclude(&self, writer: &Writer, key: &str, mut pass: Pass, at: u64) -> Result<Pass, ()> {
-        let invoice = pass.pending.take().ok_or(())?;
+    /// Ends the quote with this payment hash: paid at `at`, or lapsed unpaid when that is 0. Meanwhile the key can
+    /// have another quote or none, and then it keeps what it has.
+    pub async fn conclude(&self, writer: &Writer, key: &str, hash: &str, at: u64) -> Result<Pass, ()> {
+        let mut pass = {
+            let state = held(&self.state);
+            let known = state.records.passes.get(key).filter(|_| state.durable && !self.wrong_node());
+            known.cloned().ok_or(())?
+        };
+        let Some(invoice) = pass.pending.take_if(|quote| quote.hash == hash) else { return Ok(pass) };
         pass.expires = match at {
             0 => 0,
             at if at <= self.now() => at.checked_add(invoice.length).ok_or(())?,

@@ -286,16 +286,20 @@ Unix seconds. `find` reads the passes. It cannot tell whether or when anyone con
 | 6 | no relay can be reached |
 | 7 | the change is not stored, or it is not known whether it is: repeat the command |
 | 8 | the change is in force, but `newest.json` does not hold it yet: repeat the command |
-| 9 | the relay's records speak against it, as the message says |
+| 9 | the relay's records or the node speak against it, as the message says |
 
 `give` refuses a payment hash that the ledger holds for another key, and a key that ever had a pass (`PAS-11`). It
 refuses as well when no tunnel is left for one more pass. It goes beyond `active_passes`, and sales then pause for
 longer. While the relay has a quote for the invoice, use `settle-paid` instead.
 
-`revoke`, `give`, `remove` and `block` take effect at once, and are `Applied.` only when `newest.json` holds them as well. If
-that copy cannot be written in time, the command says that the change is in force and asks you to repeat it. Do so
-until it is `Applied.`: a restore before then would undo the change. A holder's own `revoke` is refused in that case,
-although the pass has ended, and can be repeated too.
+`revoke`, `give`, `remove`, `block`, `settle-paid` and `settle-unpaid` take effect at once, and are `Applied.` only when
+`newest.json` holds them as well. If that copy cannot be written in time, the command says that the change is in force
+and asks you to repeat it. Do so until it is `Applied.`: a restore before then would undo the change. A holder's own
+`revoke` is refused in that case, although the pass has ended, and can be repeated too.
+
+A `settle-paid` that is repeated needs the same `--paid-at`. With another one, or after the other decision, it is refused
+with 9 and nothing changes. After a restart the relay compares the time by the present `length_secs`. If that was
+changed meanwhile, the refusal names the end of the pass, by which you can check it yourself.
 
 ## Payments that need a decision
 

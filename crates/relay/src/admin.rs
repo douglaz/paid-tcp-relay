@@ -124,7 +124,6 @@ async fn read<T: DeserializeOwned>(stream: &mut UnixStream, limit: u64) -> Resul
 impl<B: Invoices> Relay<B> {
     pub async fn administer(&self, command: Admin) -> Reply {
         match command {
-            Admin::Settle { hash, paid_at } => self.settle_by_hand(&hash, paid_at).await,
             Admin::Find(host) => {
                 let state = held(&self.state);
                 let holders = state.records.passes.iter().filter(|(_, pass)| pass.hosts.contains(&host));
@@ -140,9 +139,17 @@ impl<B: Invoices> Relay<B> {
                 let unknown = quotes.filter(|(_, quote)| state.unknown.contains(&quote.hash));
                 Ok(unknown.map(|(key, quote)| format!("{} {key}", quote.hash)).collect())
             }
-            // What the operator refused, and what somebody paid for, must outlast the state directory (`PAS-10`).
-            lasting @ (Admin::Revoke(_) | Admin::Block(_) | Admin::Remove { .. } | Admin::Give { .. }) => {
-                let reply = self.change(lasting).await?;
+            // What the operator refused or decided, and what somebody paid for, must outlast the state directory
+            // (`PAS-10`).
+            lasting @ (Admin::Revoke(_)
+            | Admin::Block(_)
+            | Admin::Remove { .. }
+            | Admin::Give { .. }
+            | Admin::Settle { .. }) => {
+                let reply = match lasting {
+                    Admin::Settle { hash, paid_at } => self.settle_by_hand(&hash, paid_at).await?,
+                    other => self.change(other).await?,
+                };
                 self.changes_copied().await.then_some(reply).ok_or(failed(Why::Uncopied, UNCOPIED))
             }
             other => self.change(other).await,
@@ -278,23 +285,18 @@ impl<B: Invoices> Relay<B> {
     /// Asks the node about the quote now, and goes on only if it does not know the invoice. An earlier answer
     /// may be out of date. Nobody else decides the quote meanwhile, because this holds its turn.
     async fn settle_by_hand(&self, hash: &str, paid_at: Option<u64>) -> Reply {
-        let waiting = |state: &State| -> Result<(String, Pass, Invoice), Failed> {
-            let mut quotes = state
-                .records
-                .passes
-                .iter()
-                .filter_map(|(key, pass)| Some((key, pass, pass.pending.as_ref()?)));
-            let (key, pass, quote) = quotes
-                .find(|(_, _, quote)| quote.hash == hash)
-                .ok_or(failed(Why::UnknownKey, "no quote is waiting for that payment hash"))?;
-            // Any answer that the node does know it takes it off this list.
-            if !state.unknown.contains(hash) {
-                return Err(failed(Why::Refused, KNOWN));
-            }
-            Ok((key.clone(), pass.clone(), quote.clone()))
+        let waiting = |state: &State| -> Option<(String, Invoice)> {
+            let passes = state.records.passes.iter();
+            let mut quotes = passes.filter_map(|(key, pass)| Some((key, pass.pending.as_ref()?)));
+            quotes.find(|(_, quote)| quote.hash == hash).map(|(key, quote)| (key.clone(), quote.clone()))
         };
         let _turn = self.turn(hash, 1).await;
-        let (key, pass, quote) = waiting(&held(&self.state))?;
+        let found = waiting(&held(&self.state));
+        let Some((key, quote)) = found else { return self.settled(hash, paid_at) };
+        // Any answer that the node does know it takes it off this list.
+        if !held(&self.state).unknown.contains(hash) {
+            return Err(failed(Why::Refused, KNOWN));
+        }
         if paid_at.is_some_and(|at| at == 0 || at > self.now()) {
             return Err(failed(
                 Why::Input,
@@ -319,13 +321,39 @@ impl<B: Invoices> Relay<B> {
             let message = "another node than the expected one answered meanwhile, and nothing was settled";
             return Err(failed(Why::Refused, message));
         }
-        let settle = async {
-            if paid_at.is_none() {
-                self.store(&writer, Edit::Missing(hash.into())).await?;
+        // An earlier command can have decided it meanwhile, once a slow volume had taken that.
+        if held(&self.state).quoted(&key, hash) {
+            let settle = async {
+                match paid_at {
+                    None => self.store(&writer, Edit::Missing(hash.into())).await?,
+                    Some(_) => drop(held(&self.state).lengths.insert(hash.into(), quote.length)),
+                }
+                self.conclude(&writer, &key, hash, paid_at.unwrap_or(0)).await
+            };
+            settle.await.map_err(|()| self.unstored())?;
+        }
+        self.settled(hash, paid_at)
+    }
+
+    /// Whether a quote that is no longer open was decided as this command says. The operator may have to repeat it.
+    fn settled(&self, hash: &str, paid_at: Option<u64>) -> Reply {
+        let state = held(&self.state);
+        let missing = state.records.missing.contains(hash);
+        let mut passes = state.records.passes.values();
+        let paid = passes.find(|pass| pass.began() && pass.bound_invoice.as_deref() == Some(hash));
+        // One from before this start had the length that is sold, as far as anybody can tell now.
+        let length = state.lengths.get(hash).copied().unwrap_or(self.config.length_secs);
+        match (paid_at, paid) {
+            (Some(at), Some(pass)) if at.checked_add(length) == Some(pass.expires) => Ok(Vec::new()),
+            (None, None) if missing => Ok(Vec::new()),
+            (_, Some(pass)) => {
+                let message =
+                    format!("that invoice was settled as paid, and its pass ends at {}", pass.expires);
+                Err(failed(Why::Refused, message))
             }
-            self.conclude(&writer, &key, pass, paid_at.unwrap_or(0)).await
-        };
-        settle.await.map(|_| Vec::new()).map_err(|()| self.unstored())
+            (Some(_), None) if missing => Err(failed(Why::Refused, "that invoice was settled as never paid")),
+            _ => Err(failed(Why::UnknownKey, "no quote is waiting for that payment hash")),
+        }
     }
 
     pub async fn admin(&self, listener: UnixListener) {
@@ -599,7 +627,6 @@ mod tests {
         }
         lab.world.now.store(until + 1, Relaxed);
         relay.administer(settle(1, None)).await.unwrap();
-        assert!(relay.administer(settle(1, None)).await.is_err());
         // Who still wanted to ask the node about it need not any more.
         assert!(relay.settle(&keys[1], &quote(1), None).await.unwrap().pending.is_none());
         assert_eq!(relay.administer(Admin::Unknown).await, Ok(vec![]));

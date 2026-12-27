@@ -781,6 +781,106 @@ async fn no_copy_brings_a_row_back_while_its_removal_is_being_stored() {
 }
 
 #[tokio::test]
+async fn an_answer_about_an_old_quote_leaves_the_new_one_alone() {
+    let hash = |n: usize| format!("{n:064x}");
+    for asked in ["a holder", "a round", "the operator"] {
+        for answer in [Ok(None), Ok(Some(0)), Ok(Some(NOW)), Err(InvoiceError::Missing)] {
+            let lab = Lab::new();
+            let relay = lab.relay(Node::default());
+            relay.reconcile_once().await.unwrap();
+            let key = Signer::new(1).public();
+            assert_eq!(relay.purchase(&key, true, VISITOR).await.unwrap().0, 402);
+            let old = held(&relay.state).records.passes[&key].pending.clone().unwrap();
+            if asked == "the operator" {
+                held(&relay.state).unknown.insert(hash(1));
+            }
+            relay.invoices.answers(answer);
+            let together = std::sync::Mutex::default();
+            let mut late = std::pin::pin!(async {
+                match asked {
+                    "a holder" => drop(relay.settle(&key, &old, None).await),
+                    "a round" => drop(relay.settle(&key, &old, Some(&together)).await),
+                    _ => {
+                        let by_hand = Admin::Settle { hash: hash(1), paid_at: Some(NOW) };
+                        assert!(relay.administer(by_hand).await.is_err());
+                    }
+                }
+            });
+            assert!(late.as_mut().now_or_never().is_none());
+            // Meanwhile the quote lapses and the key buys again.
+            let lapsed = ledger::Pass { bound_invoice: Some(hash(1)), ..Default::default() };
+            relay.update(&key, |_, _| Ok(lapsed)).await.unwrap();
+            relay.invoices.answers(Ok(None));
+            let new = relay.purchase(&key, true, VISITOR).await.unwrap();
+            assert_eq!((new.0, &new.1["id"]), (402, &json!(hash(2))));
+            let before = held(&relay.state).number();
+            late.await;
+            assert!(held(&together).is_empty());
+            let state = held(&relay.state);
+            assert!(state.quoted(&key, &hash(2)) && state.number() == before, "{asked}: {answer:?}");
+            assert!(state.unknown.is_empty() && state.answered.keys().eq([&hash(2)]));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_probe_from_before_another_sight_of_the_wrong_node_ends_no_pause() {
+    let lab = Lab::new();
+    let relay = lab.relay(Node::default());
+    let wrong = || relay.invoice_result::<()>(Err(InvoiceError::WrongNode)).unwrap_err();
+    wrong();
+    *relay.invoices.delay.lock().unwrap() = Duration::from_secs(1);
+    let mut probe = std::pin::pin!(relay.reconcile_once());
+    assert!(probe.as_mut().now_or_never().is_none());
+    wrong();
+    assert!(probe.await.is_err() && relay.wrong_node());
+    assert!(relay.reconcile_once().await.is_ok() && relay.sales_open());
+}
+
+#[tokio::test]
+async fn a_settlement_by_hand_is_acknowledged_only_once_it_is_copied_and_can_be_repeated() {
+    let lab = Lab::new();
+    let mut relay = lab.relay(Node::default());
+    relay.reconcile_once().await.unwrap();
+    let keys = [1, 2].map(|n| Signer::new(n).public());
+    for key in &keys {
+        assert_eq!(relay.purchase(key, true, VISITOR).await.unwrap().0, 402);
+    }
+    let length = std::mem::replace(&mut relay.config.length_secs, 5);
+    relay.invoices.answers(Err(InvoiceError::Missing));
+    relay.reconcile_once().await.unwrap();
+    lab.world.now.fetch_add(crate::testing::INVOICE_LIFETIME + 1, Relaxed);
+    let settle = async |n: usize, paid_at: Option<u64>| {
+        let command = Admin::Settle { hash: format!("{:064x}", n + 1), paid_at };
+        relay.administer(command).await.map(drop).map_err(|failed| failed.why)
+    };
+    let blockers = [lab.config.paid.backup_dir.join("newest.json.new"), lab.state("passes.json.new")];
+    for (n, paid_at) in [(0, Some(NOW)), (1, None)] {
+        fs::create_dir(&blockers[0]).unwrap();
+        for _ in 0..2 {
+            assert_eq!(settle(n, paid_at).await, Err(Why::Uncopied));
+        }
+        fs::remove_dir(&blockers[0]).unwrap();
+        // The repeat writes nothing to the ledger, and here it could not.
+        fs::create_dir(&blockers[1]).unwrap();
+        assert_eq!(settle(n, paid_at).await, Ok(()));
+        for other in [Some(NOW - 1), Some(NOW), None].into_iter().filter(|other| *other != paid_at) {
+            assert_eq!(settle(n, other).await, Err(Why::Refused), "{other:?}");
+        }
+        fs::remove_dir(&blockers[1]).unwrap();
+    }
+    let last: Newest = load(&lab.config.paid.backup_dir.join(NEWEST)).unwrap().unwrap();
+    assert_eq!(last.passes[&keys[0]].expires, NOW + length);
+    assert!(last.passes[&keys[1]].pending.is_none() && last.missing.contains(&format!("{:064x}", 2)));
+    drop(relay);
+    // After a start the length is the one that is sold.
+    let relay = lab.relay(Node::default());
+    let settle =
+        async |paid_at| relay.administer(Admin::Settle { hash: format!("{:064x}", 1), paid_at }).await;
+    assert!(settle(Some(NOW)).await.is_ok() && settle(Some(NOW - 1)).await.is_err());
+}
+
+#[tokio::test]
 async fn a_refusal_is_acknowledged_only_once_the_copy_volume_holds_it() {
     let lab = Lab::new();
     let relay = lab.relay(Node::default());
