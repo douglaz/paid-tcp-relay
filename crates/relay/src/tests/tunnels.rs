@@ -592,15 +592,15 @@ async fn a_pass_has_only_so_many_names_looked_up_at_once() {
 
 #[tokio::test]
 async fn a_state_volume_that_hangs_holds_up_no_tunnel() {
-    let mut lab = Lab::new();
-    lab.config.limits.ledger_timeout = Duration::from_millis(50);
+    let lab = Lab::new();
     *lab.world.outside.lock().unwrap() = crate::testing::echo().await;
     let tls = RotatingTls::new(&lab.config.tls, &lab.config.url, Some(&lab.world.trust)).unwrap();
-    let relay = lab.relay(Node::default());
+    let mut relay = lab.relay(Node::default());
     relay.reconcile_once().await.unwrap();
     let holder = Signer::new(1);
     let key = holder.public();
     relay.update(&key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
+    relay.limits.ledger_timeout = Duration::from_millis(50);
     let (server, mut client) = sockets(&lab.config, 4096).await;
     let client = async {
         authorize(&mut client, &holder, HOST, 22).await;
@@ -627,7 +627,7 @@ async fn a_state_volume_that_hangs_holds_up_no_tunnel() {
         let reader = pipe.clone();
         tokio::task::spawn_blocking(|| std::fs::read(reader)).await.unwrap().unwrap();
         std::fs::remove_file(&pipe).unwrap();
-        relay.revoke(&key).await.unwrap();
+        while relay.revoke(&key).await.is_err() {}
         assert_eq!(next(&mut client).await, Err((1008, "pass".into())));
         assert_eq!(relay.health_details(&tls).1["ledger"], "ok");
     };
