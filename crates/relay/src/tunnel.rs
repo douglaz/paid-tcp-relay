@@ -230,10 +230,8 @@ impl<B: Invoices> Relay<B> {
         if let Poll::Ready(ending) = poll_fn(|cx| Poll::Ready(poll_early(ws, cx))).await {
             return Err(ending.into());
         }
-        let (key, tag) = auth::verify(&event, &self.url, &challenge, self.now(), "destination")?;
-        if tag != ["destination", host, &port.to_string()] {
-            return Err(Refusal::Auth.into());
-        }
+        let destination = ["destination", host, &port.to_string()];
+        let key = auth::connection(&event, &self.url, &challenge, self.now(), destination)?;
         held(&self.state).allowed(&key, host, self.now())?;
         let deadline = Instant::now() + timing().dial_timeout;
 

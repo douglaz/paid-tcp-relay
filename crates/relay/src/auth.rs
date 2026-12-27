@@ -4,7 +4,8 @@
 use crate::timing::timing;
 use data_encoding::HEXLOWER;
 use secp256k1::{XOnlyPublicKey, schnorr};
-use serde_json::{Value, json};
+use serde::de::{Deserializer, Error, MapAccess, Visitor};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 const AUTH_KIND: u64 = 22242;
@@ -78,37 +79,74 @@ fn only_tag(event: &Value, name: &str) -> Option<Vec<String>> {
     tag.as_array()?.iter().map(|part| part.as_str().map(str::to_owned)).collect()
 }
 
-/// Checks 1 and 2 of `WIR-6`, and the same ones of `WIR-16`. Returns the signer's key and the
-/// `purpose` tag.
-pub fn verify(
-    event: &Value,
-    relay: &str,
-    challenge: &str,
-    now: u64,
-    purpose: &str,
-) -> Result<(String, Vec<String>), Refusal> {
-    authentic(event, relay, challenge, now, purpose).ok_or(Refusal::Auth)
+/// Reads an event: one JSON object. One that repeats a member is none, because its readers could disagree
+/// about what was signed.
+pub fn event(text: &[u8]) -> Option<Value> {
+    struct Members;
+    impl<'de> Visitor<'de> for Members {
+        type Value = Map<String, Value>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object without repeated members")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut members = Map::new();
+            while let Some((name, value)) = map.next_entry()? {
+                if members.insert(name, value).is_some() {
+                    return Err(A::Error::custom("a member is repeated"));
+                }
+            }
+            Ok(members)
+        }
+    }
+    let mut input = serde_json::Deserializer::from_slice(text);
+    let members = input.deserialize_map(Members).ok()?;
+    input.end().ok()?;
+    Some(members.into())
 }
 
-fn authentic(
+/// What an AUTH and a control event have in common, but for the signature.
+fn addressed(event: &Value, relay: &str, now: u64) -> Option<bool> {
+    let shape = event["kind"].as_u64() == Some(AUTH_KIND)
+        && only_tag(event, "relay")? == ["relay", relay]
+        && event["created_at"].as_u64()?.abs_diff(now) <= timing().auth_skew.as_secs();
+    Some(shape)
+}
+
+fn signer(event: &Value, challenge: &str) -> Option<String> {
+    let bound = only_tag(event, "challenge")? == ["challenge", challenge] && signed(event)?;
+    bound.then_some(event["pubkey"].as_str()?.to_owned())
+}
+
+/// Checks 1 and 2 of `WIR-6` for an AUTH, and nothing they do not name. Returns the signer's key.
+pub fn connection(
     event: &Value,
     relay: &str,
     challenge: &str,
     now: u64,
-    purpose: &str,
-) -> Option<(String, Vec<String>)> {
+    destination: [&str; 3],
+) -> Result<String, Refusal> {
+    let shape = || Some(addressed(event, relay, now)? && only_tag(event, "destination")? == destination);
+    let shape = shape().is_some_and(|sound| sound && event["content"].is_string());
+    shape.then(|| signer(event, challenge)).flatten().ok_or(Refusal::Auth)
+}
+
+/// The checks of `WIR-16`, whose event has its seven members and three tags and no more. Returns the
+/// signer's key and the `pass` tag.
+pub fn control(event: &Value, relay: &str, now: u64) -> Result<(String, Vec<String>), Refusal> {
     const MEMBERS: [&str; 7] = ["id", "pubkey", "created_at", "kind", "tags", "content", "sig"];
-    let members = event.as_object()?;
-    let shape = members.len() == MEMBERS.len()
-        && MEMBERS.iter().all(|name| members.contains_key(*name))
-        && event["kind"].as_u64() == Some(AUTH_KIND)
-        && event["content"] == ""
-        && event["tags"].as_array()?.len() == 3
-        && only_tag(event, "relay")? == ["relay", relay]
-        && only_tag(event, "challenge")? == ["challenge", challenge]
-        && event["created_at"].as_u64()?.abs_diff(now) <= timing().auth_skew.as_secs();
-    let tag = only_tag(event, purpose)?;
-    (shape && signed(event)?).then_some((event["pubkey"].as_str()?.to_owned(), tag))
+    let verified = || {
+        let members = event.as_object()?;
+        let shape = members.len() == MEMBERS.len()
+            && MEMBERS.iter().all(|name| members.contains_key(*name))
+            && event["content"] == ""
+            && event["tags"].as_array()?.len() == 3
+            && addressed(event, relay, now)?;
+        let tag = only_tag(event, "pass")?;
+        Some((shape.then(|| signer(event, "pass-control-v1"))??, tag))
+    };
+    verified().ok_or(Refusal::Auth)
 }
 
 /// The NIP-01 id over the event's own fields as received.
@@ -137,59 +175,98 @@ mod tests {
     const NOW: u64 = 1_800_000_000;
 
     #[test]
-    fn checks_one_and_two_refuse_every_departure() {
+    fn each_event_answers_to_its_own_rules_and_to_no_others() {
+        const HOST: [&str; 3] = ["destination", "a.example", "22"];
         let signer = Signer::new(7);
-        let sign = |tags: Value| signer.event(NOW, tags);
-        let good = sign(json!([["relay", URL], ["challenge", "c1"], ["destination", "a.example", "22"]]));
-        let check = |event: &Value| verify(event, URL, "c1", NOW, "destination");
-        let wanted = ["destination", "a.example", "22"].map(str::to_owned).to_vec();
-        assert_eq!(check(&good), Ok((signer.public(), wanted)));
-        let skew = timing().auth_skew.as_secs();
-        assert!(verify(&good, URL, "c1", NOW + skew, "destination").is_ok());
+        let own = |last: Value| signer.event(NOW, json!([["relay", URL], ["challenge", "c1"], last]));
+        let controlled = |tags: Value| signer.event(NOW, tags);
+        let pass = json!(["pass", "status"]);
+        let auth = own(json!(HOST));
+        let order = controlled(json!([["relay", URL], ["challenge", "pass-control-v1"], pass]));
+        let connects = |event: &Value| connection(event, URL, "c1", NOW, HOST).is_ok();
+        let controls = |event: &Value| control(event, URL, NOW).is_ok();
+        assert_eq!(connection(&auth, URL, "c1", NOW, HOST), Ok(signer.public()));
+        assert_eq!(control(&order, URL, NOW), Ok((signer.public(), vec!["pass".into(), "status".into()])));
+        // Neither works as the other (`WIR-20`).
+        assert!(!controls(&auth) && !connects(&order));
 
-        let edited = |edit: &dyn Fn(&mut Value)| {
-            let mut event = good.clone();
+        let signed_again = |event: &Value, edit: &dyn Fn(&mut Value)| {
+            let mut event = event.clone();
             edit(&mut event);
+            let id = event_id(&event);
+            event["id"] = HEXLOWER.encode(&id).into();
+            event["sig"] = signer.sign(&id).into();
             event
         };
-        let upper = |name: &'static str| {
-            edited(&|event| event[name] = event[name].as_str().unwrap().to_uppercase().into())
-        };
-        for (what, event) in [
-            ("a changed destination", edited(&|event| event["tags"][2][1] = "b.example".into())),
-            ("an eighth member", edited(&|event| event["extra"] = 1.into())),
-            ("an uppercase id", upper("id")),
-            ("an uppercase key", upper("pubkey")),
-            ("an uppercase signature", upper("sig")),
-            ("no signature", edited(&|event| event["sig"] = Value::Null)),
-            ("another signer's signature", {
-                let other = Signer::new(8).event(NOW, good["tags"].clone());
-                edited(&|event| event["sig"] = other["sig"].clone())
+        let add = |event: &mut Value, tag: Value| event["tags"].as_array_mut().unwrap().push(tag);
+        type Edit<'a> = &'a dyn Fn(&mut Value);
+        // Signed over whatever it holds: whether an AUTH with it stands, which no control event does.
+        let cases: [(&str, bool, Edit); 11] = [
+            ("a tag of another name", true, &|event| add(event, json!(["client", "x"]))),
+            ("an eighth member", true, &|event| event["extra"] = 1.into()),
+            ("content", true, &|event| event["content"] = "\u{1}x".into()),
+            ("no content", false, &|event| event["content"] = Value::Null),
+            ("a second relay tag", false, &|event| add(event, json!(["relay", "wss://b.example/"]))),
+            ("a second challenge tag", false, &|event| add(event, json!(["challenge", "c0"]))),
+            ("a second purpose", false, &|event| {
+                let again = event["tags"][2].clone();
+                add(event, again)
             }),
-            ("a second challenge tag", {
-                sign(json!([["relay", URL], ["challenge", "c1"], ["challenge", "c0"]]))
-            }),
-            ("a second relay tag", {
-                let tags = json!([["relay", URL], ["relay", "wss://b.example/"], ["challenge", "c1"]]);
-                sign(tags)
-            }),
-            ("a fourth tag", {
-                let mut tags = good["tags"].clone();
-                tags.as_array_mut().unwrap().push(json!(["client", "x"]));
-                sign(tags)
-            }),
-            ("no object", json!([])),
-        ] {
-            assert_eq!(check(&event), Err(Refusal::Auth), "{what}");
+            ("another purpose", false, &|event| event["tags"][2] = json!(["other", "a.example", "22"])),
+            ("a longer relay tag", false, &|event| event["tags"][0] = json!(["relay", URL, "x"])),
+            ("another kind", false, &|event| event["kind"] = 1.into()),
+            ("a time in quotes", false, &|event| event["created_at"] = NOW.to_string().into()),
+        ];
+        for (what, stands, edit) in cases {
+            assert_eq!(connects(&signed_again(&auth, edit)), stands, "{what}");
+            assert!(!controls(&signed_again(&order, edit)), "{what}");
         }
-        for (url, challenge, now, purpose) in [
-            ("wss://other.example/", "c1", NOW, "destination"),
-            (URL, "c2", NOW, "destination"),
-            (URL, "c1", NOW + skew + 1, "destination"),
-            (URL, "c1", NOW - skew - 1, "destination"),
-            (URL, "c1", NOW, "pass"),
+        for (what, tag) in [("host", json!(["destination", "b.example", "22"])), ("port", json!(HOST[..2]))] {
+            assert!(!connects(&own(tag)), "another {what}");
+        }
+
+        // Changed after it was signed.
+        let upper = |event: &mut Value, name: &str| {
+            event[name] = event[name].as_str().unwrap().to_uppercase().into();
+        };
+        let cases: [(&str, Edit); 6] = [
+            ("a tag", &|event| add(event, json!(["client", "x"]))),
+            ("an uppercase id", &|event| upper(event, "id")),
+            ("an uppercase key", &|event| upper(event, "pubkey")),
+            ("an uppercase signature", &|event| upper(event, "sig")),
+            ("no signature", &|event| event["sig"] = Value::Null),
+            ("another signer", &|event| event["pubkey"] = Signer::new(8).public().into()),
+        ];
+        for (what, edit) in cases {
+            let (mut auth, mut order) = (auth.clone(), order.clone());
+            edit(&mut auth);
+            edit(&mut order);
+            assert!(!connects(&auth) && !controls(&order), "{what}");
+        }
+        assert!(!connects(&json!([])) && !controls(&json!([])));
+
+        let skew = timing().auth_skew.as_secs();
+        for (url, challenge, now, stands) in [
+            (URL, "c1", NOW + skew, true),
+            (URL, "c1", NOW - skew, true),
+            (URL, "c1", NOW + skew + 1, false),
+            (URL, "c1", NOW - skew - 1, false),
+            (URL, "c2", NOW, false),
+            ("wss://other.example/", "c1", NOW, false),
         ] {
-            assert_eq!(verify(&good, url, challenge, now, purpose), Err(Refusal::Auth));
+            assert_eq!(connection(&auth, url, challenge, now, HOST).is_ok(), stands);
+            assert_eq!(control(&order, url, now).is_ok(), stands || challenge == "c2");
+        }
+    }
+
+    #[test]
+    fn an_event_that_repeats_a_member_is_none() {
+        let text = Signer::new(7).control(&["status"]).to_string();
+        assert_eq!(event(text.as_bytes()), serde_json::from_str(&text).unwrap());
+        let repeated = text.replacen('{', r#"{"kind":22242,"#, 1);
+        assert!(serde_json::from_str::<Value>(&repeated).is_ok());
+        for wrong in [&repeated, &format!("{text}{text}"), "[]", ""] {
+            assert_eq!(event(wrong.as_bytes()), None, "{wrong}");
         }
     }
 }

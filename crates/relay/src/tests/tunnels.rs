@@ -8,8 +8,8 @@ use crate::{
     lnd::tests::{at, peer},
     relay::held,
     testing::{
-        HOST, Lab, NOW, Name, Node, Outside, Served, Signer, attempt, authorize, destination, next, pass,
-        places, resolver, sockets,
+        HOST, Lab, NOW, Name, Node, Outside, Served, Signer, URL, attempt, authorize, destination, next,
+        pass, places, resolver, sockets,
     },
     timing::timing,
 };
@@ -139,8 +139,71 @@ async fn only_the_two_paths_are_served() {
         (format!("Content-Length: +{}\r\n", event.len()), "403"),
         (format!("Content-Length: {}\r\n", timing().control_max_bytes + 1), "403"),
     ] {
-        let (head, _) = served.request(&format!("POST /pass HTTP/1.1\r\n{headers}\r\n{event}")).await;
+        let request = format!("POST /pass HTTP/1.1\r\nHost: relay.example\r\n{headers}\r\n{event}");
+        let (head, _) = served.request(&request).await;
         assert_eq!(&head[9..12], code, "{headers}");
+    }
+    // An event that says a member twice.
+    let twice = event.replacen('{', r#"{"content":"","#, 1);
+    let request = format!("Host: relay.example\r\nContent-Length: {}\r\n\r\n{twice}", twice.len());
+    let (head, _) = served.request(&format!("POST /pass HTTP/1.1\r\n{request}")).await;
+    assert_eq!(&head[9..12], "403");
+}
+
+#[tokio::test]
+async fn a_request_names_this_relay_in_any_spelling_and_no_other() {
+    for (url, own, others) in [
+        (
+            "wss://relay.example/",
+            &["relay.example", "Relay.EXAMPLE", "relay.example:443", "relay.example:"][..],
+            &[
+                "other.example",
+                "relay.example.",
+                "relay.example:8443",
+                "relay.example:x",
+                "u@relay.example",
+                "",
+            ][..],
+        ),
+        ("wss://relay.example:8443/", &["relay.example:8443", "RELAY.example:8443"], &["relay.example"]),
+    ] {
+        let mut lab = Lab::new();
+        lab.config.url = url.into();
+        let served = lab.serve().await;
+        // A record is refused as well, but only for this key, so the answer to a status tells them apart.
+        let tags = json!([["relay", url], ["challenge", "pass-control-v1"], ["pass", "status"]]);
+        let event = Signer::new(1).event(NOW, tags).to_string();
+        let length = format!("Content-Length: {}\r\n", event.len());
+        let host = |name: &&str| (format!("Host: {name}\r\n"), true);
+        let refused =
+            [String::new(), format!("Host: {0}\r\nHost: {0}\r\n", own[0])].map(|line| (line, false));
+        let others = others.iter().map(|name| (host(name).0, false)).chain(refused);
+        for (line, ours) in own.iter().map(host).chain(others) {
+            for request in [
+                format!("GET /pass HTTP/1.1\r\n{line}\r\n"),
+                format!("POST /pass HTTP/1.1\r\n{line}{length}\r\n{event}"),
+            ] {
+                let (head, body) = served.request(&request).await;
+                assert_eq!(&head[9..12], if ours { "200" } else { "403" }, "{line}");
+                assert_eq!(body == r#"{"status":"refused"}"#, !ours, "{line} {body}");
+            }
+            let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                           Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+            let mut stream = served.tls().await;
+            let request = format!("GET /v2/tcp/8.8.8.8/22 HTTP/1.1\r\n{line}{upgrade}\r\n");
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let (mut reply, frame) = (Vec::new(), |reply: &[u8]| {
+                reply
+                    .windows(4)
+                    .position(|end| end == b"\r\n\r\n")
+                    .and_then(|end| reply.get(end + 4).copied())
+            });
+            while frame(&reply).is_none() {
+                assert_ne!(stream.read_buf(&mut reply).await.unwrap(), 0);
+            }
+            // The first frame is the challenge, a text, or a Close.
+            assert_eq!(frame(&reply), Some(if ours { 0x81 } else { 0x88 }), "{line}");
+        }
     }
 }
 
@@ -216,6 +279,22 @@ async fn the_checks_run_in_their_order_and_nothing_is_dialed_before_the_last() {
         tokio::join!(answer, relay.tunnel(server, HOST, "22", places(&relay))).0,
         Refusal::Auth.reason()
     );
+    // An AUTH may say more than it has to, but nothing twice. Without a pass it gets one check further.
+    for (repeat, wanted) in [(false, Refusal::Pass), (true, Refusal::Auth)] {
+        let (server, mut client) = sockets(&lab.config, 4096).await;
+        let answer = async {
+            let challenge = next(&mut client).await.unwrap()["challenge"].take();
+            let tags =
+                json!([["relay", URL], ["challenge", challenge], ["destination", HOST, "22"], ["x", "y"]]);
+            let mut text = Signer::new(3).event(NOW, tags).to_string();
+            if repeat {
+                text = text.replacen('{', r#"{"kind":22242,"#, 1);
+            }
+            client.send(Message::text(text)).await.unwrap();
+            next(&mut client).await.unwrap()["reason"].take()
+        };
+        assert_eq!(tokio::join!(answer, relay.tunnel(server, HOST, "22", places(&relay))).0, wanted.reason());
+    }
 }
 
 #[tokio::test(start_paused = true)]

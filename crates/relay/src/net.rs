@@ -1,6 +1,9 @@
 //! Transport plumbing: TLS, and the WebSocket with a watch on what a client has begun to send.
 
-use crate::timing::{Limits, timing};
+use crate::{
+    auth,
+    timing::{Limits, timing},
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::{
@@ -164,7 +167,7 @@ pub async fn auth_message(ws: &mut Ws) -> Result<Value, Ending> {
         Poll::Pending if ws.get_ref().binary => Poll::Ready(Err(Ending::Close(1002, ""))),
         Poll::Pending => Poll::Pending,
         Poll::Ready(Some(Ok(Message::Text(text)))) if text.len() <= timing().auth_max_bytes => {
-            Poll::Ready(Ok(serde_json::from_str(&text).unwrap_or(Value::Null)))
+            Poll::Ready(Ok(auth::event(text.as_bytes()).unwrap_or(Value::Null)))
         }
         Poll::Ready(Some(Ok(Message::Text(_)))) => Poll::Ready(Err(Ending::Close(1009, ""))),
         Poll::Ready(other) => Poll::Ready(Err(ended(other))),

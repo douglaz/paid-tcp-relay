@@ -1,7 +1,7 @@
 //! Every file under `fixtures/` against this relay. A file this test does not know fails it.
 
 use crate::{
-    auth::{Refusal, public_key, signed, verify},
+    auth::{Refusal, connection, public_key, signed},
     lnd::InvoiceError,
     testing::{
         Lab, Name, Node, Outside, Signer, World, authorize, next, pass, places, resolver, sockets, vacated,
@@ -143,7 +143,7 @@ async fn every_fixture_has_the_outcome_its_readme_states() {
     for event in &events {
         assert_eq!(signed(event), Some(true));
         // An announcement is no AUTH.
-        assert!(verify(event, BASE, "", CLOCK, "destination").is_err());
+        assert!(connection(event, BASE, "", CLOCK, ["destination", "203.0.113.10", "22"]).is_err());
     }
     assert!(fixtures.0.is_empty(), "no test for {:?}", fixtures.0);
 }

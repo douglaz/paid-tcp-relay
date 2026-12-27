@@ -64,8 +64,12 @@ impl Signer {
             json!({"pubkey": public, "created_at": created_at, "kind": 22242, "tags": tags, "content": ""});
         let id = event_id(&event);
         event["id"] = HEXLOWER.encode(&id).into();
-        event["sig"] = schnorr::sign_with_aux_rand(&id, &self.0, &[0; 32]).to_string().into();
+        event["sig"] = self.sign(&id).into();
         event
+    }
+
+    pub fn sign(&self, id: &[u8; 32]) -> String {
+        schnorr::sign_with_aux_rand(id, &self.0, &[0; 32]).to_string()
     }
 
     /// A control event at `URL` and `NOW`.

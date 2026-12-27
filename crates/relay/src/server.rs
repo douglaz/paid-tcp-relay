@@ -110,13 +110,12 @@ impl<B: Invoices> Relay<B> {
             self.http(&mut stream, &head, visitor).await;
             return None;
         }
-        let authority = self.url.strip_prefix("wss://")?.trim_end_matches('/');
+        // Any other host, or a query, asks for something that is not here.
+        let ours = self.addressed(&head);
         let path = OnceLock::new();
         #[allow(clippy::result_large_err)] // the library's signature
         let callback = |request: &Request, response: Response| {
-            // Any other host, or a query, asks for something that is not here.
-            let ours = request.headers().get("host").is_some_and(|host| host == authority)
-                && request.uri().query().is_none();
+            let ours = ours && request.uri().query().is_none();
             let _ = path.set(if ours { request.uri().path().to_owned() } else { String::new() });
             Ok(response)
         };
