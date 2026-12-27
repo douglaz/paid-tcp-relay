@@ -223,6 +223,11 @@ impl Operations {
     pub fn copied_since_start(&self) -> bool {
         held(&self.copied).number > 0
     }
+
+    /// Keeps whether the last reload of the certificate failed, and tells whether that is news.
+    fn fails_now(&self, failed: bool) -> bool {
+        !self.tls_reload_failed.swap(failed, Relaxed) && failed
+    }
 }
 
 const READINESS_HEAD_LIMIT: usize = 1024;
@@ -376,7 +381,11 @@ impl<B: Invoices> Relay<B> {
                 log(format_args!("destination inventory {message}"));
             }
             last = status;
-            self.operations.tls_reload_failed.store(!tls.reload(), Relaxed);
+            if self.operations.fails_now(!tls.reload()) {
+                log(format_args!(
+                    "tls_cert and tls_key cannot be used as they are now: the last usable pair stays"
+                ));
+            }
         }
     }
 
@@ -679,6 +688,13 @@ mod tests {
             let (code, report) = relay.health_details(&tls);
             assert_eq!((code, &report["resolver"]), (200, &json!(wanted)));
         }
+    }
+
+    #[test]
+    fn a_failed_reload_is_news_once() {
+        let operations = Operations::default();
+        let news = [false, true, true, false, true].map(|failed| operations.fails_now(failed));
+        assert_eq!(news, [false, true, false, false, true]);
     }
 
     #[tokio::test]
