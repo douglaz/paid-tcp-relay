@@ -65,6 +65,7 @@ pub struct Limits {
     pub unauthenticated_per_visitor: usize,
     pub unauthenticated_reserve: usize,
     pub sessions_per_pass: usize,
+    pub first_tunnels: usize,
     #[serde(deserialize_with = "duration")]
     pub proxy_timeout: Duration,
     #[serde(deserialize_with = "duration")]
@@ -130,8 +131,8 @@ impl Limits {
         let defaults = include_str!("../limits.toml");
         let mut table =
             toml::from_str::<Defaults>(defaults).expect("the compiled-in limits are sound").limits;
-        let [passes_chosen, reserve_chosen] =
-            ["active_passes", "pending_reserve"].map(|name| changes.contains_key(name));
+        let [passes_chosen, reserve_chosen, first_chosen] =
+            ["active_passes", "pending_reserve", "first_tunnels"].map(|name| changes.contains_key(name));
         for (name, value) in changes {
             let Some(default) = table.get(&name) else {
                 return Err(format!("limits.{name} is not a limit of this program"));
@@ -176,6 +177,15 @@ impl Limits {
                 ));
             }
             limits.active_passes = limits.tunnels();
+        }
+        // More than these are left for the further tunnels of a pass.
+        if !first_chosen {
+            limits.first_tunnels = limits.first_tunnels.min(limits.tunnels() / 8);
+        } else if limits.first_tunnels >= limits.tunnels() {
+            return Err(format!(
+                "limits.first_tunnels must be below {}, the number of tunnels",
+                limits.tunnels()
+            ));
         }
         Ok(limits)
     }
@@ -230,7 +240,9 @@ mod tests {
             (limits.active_passes, with("active_passes = 128").ok().unwrap().active_passes),
             (85, 128)
         );
-        assert_eq!(with("total_connections = 40").ok().unwrap().active_passes, 8);
+        let small = with("total_connections = 40").ok().unwrap();
+        assert_eq!((small.active_passes, small.first_tunnels, limits.first_tunnels), (8, 1, 16));
+        assert_eq!(with("total_connections = 40\nfirst_tunnels = 7").ok().unwrap().first_tunnels, 7);
         assert_eq!(
             (limits.pending_reserve, with("max_pending = 256").ok().unwrap().pending_reserve),
             (512, 64)
@@ -251,6 +263,7 @@ mod tests {
             ("unauthenticated_reserve = 32", "unauthenticated_reserve must be below"),
             ("total_connections = 32", "and that below total_connections"),
             ("active_passes = 129", "limits.active_passes must be at most 128"),
+            ("total_connections = 40\nfirst_tunnels = 8", "limits.first_tunnels must be below 8"),
             ("max_pending = 256\npending_reserve = 256", "limits.pending_reserve must be below"),
         ] {
             let error = with(text).err().unwrap();

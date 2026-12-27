@@ -144,7 +144,7 @@ async fn only_paid_passes_hold_places_and_each_finds_its_first_tunnel() {
     // Six tunnels, for at most three passes.
     (limits.total_connections, limits.unauthenticated_connections) = (10, 4);
     limits.unauthenticated_reserve = 1;
-    (limits.active_passes, limits.sessions_per_pass) = (3, 4);
+    (limits.active_passes, limits.sessions_per_pass, limits.first_tunnels) = (3, 4, 1);
     let mut relay = lab.relay(Node::default());
     relay.reconcile_once().await.unwrap();
     let signers = [1, 2, 3, 4].map(Signer::new);
@@ -163,21 +163,22 @@ async fn only_paid_passes_hold_places_and_each_finds_its_first_tunnel() {
     };
     let mut taken: Vec<_> = (0..4).map(|_| take(0).unwrap()).collect();
     assert!(take(0).is_none());
-    taken.extend([take(1).unwrap(), take(1).unwrap()]);
-    // Every tunnel is taken, and then both are paid: one pass more than are sold.
+    taken.push(take(1).unwrap());
+    // The last tunnel is for a pass that is yet to be paid, and further tunnels alone stop no sale.
+    assert!(take(1).is_none() && relay.sales_open());
+    // Both are paid: one pass more than are sold.
     relay.invoices.answers(Ok(Some(NOW)));
     for key in &keys[2..] {
         assert_eq!(relay.purchase(key, false, VISITOR).await.unwrap().1["status"], "active");
     }
     assert_eq!(relay.published().1["reason"], "sales-paused");
-    relay.update(&keys[2], |_, _| Ok(pass(&[HOST]))).await.unwrap();
-    assert_eq!(crate::testing::attempt(&relay, &lab.config, &signers[2], HOST, 22).await.0, "pace");
-    // Each tunnel that gets free goes to a pass that has none.
-    for new in [2, 3] {
-        drop(taken.remove(0));
-        assert!(take(0).is_none() && take(1).is_none());
-        taken.push(take(new).unwrap());
-    }
+    // One of them finds the tunnel that was left, and the other the next one that gets free.
+    taken.push(take(2).unwrap());
+    relay.update(&keys[3], |_, _| Ok(pass(&[HOST]))).await.unwrap();
+    assert_eq!(crate::testing::attempt(&relay, &lab.config, &signers[3], HOST, 22).await.0, "pace");
+    drop(taken.remove(0));
+    assert!([0, 1, 2].iter().all(|n| take(*n).is_none()));
+    taken.push(take(3).unwrap());
     // Who leaves can come back, and nobody else takes that place.
     drop(taken.pop());
     assert!([0, 1, 2].iter().all(|n| take(*n).is_none()));

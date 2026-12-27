@@ -177,16 +177,22 @@ Two rules keep a tunnel for each active pass. Both count paid passes only: an un
 - **At `active_passes` the sales pause.** A new key is answered `sales-paused` then, and also while no tunnel is left
   for one more pass.
 - **A pass that holds a tunnel gets another only from what is left over.** It is refused with `pace` while the free
-  tunnels are no more than the active passes that hold none.
+  tunnels are no more than the active passes that hold none and `first_tunnels` together.
 
 So `active_passes` cannot be above the number of tunnels, and `check-config` refuses such a value. Without a value of
 your own it follows a smaller number of tunnels by itself. The closer it is to that number, the more passes you can
 sell and the fewer tunnels one pass can count on beyond its first.
 
 A quote that was shown can always be paid, so quotes that are paid at the same time can take the number of passes above
-`active_passes`. Up to the number of tunnels, each pass still has one. Above it, a pass that holds none is refused with
-`pace` while every tunnel is taken. It gets the next one that ends, before any pass that holds one already, and its
-client has to ask again for that. No tunnel is ended to make room. The sales go on once enough passes have expired.
+`active_passes`. `first_tunnels` is for them: further tunnels leave that many free, so as many passes can be paid at
+once and each finds a tunnel. When more are paid at once while all the other tunnels are taken, those beyond that number
+are refused with `pace` for now. They get the next tunnels that end, before any pass that holds one already, and their
+clients have to ask again for that. The room fills up again as tunnels end, before anyone gets a further one. No tunnel
+is ended to make room. Once there are more active passes than tunnels, not
+every pass can have one at the same time. The sales go on once enough passes have expired.
+
+Without a value of your own, `first_tunnels` is at most an eighth of the tunnels. It has to be below their number. The
+higher it is, the more passes can be paid at once, and the fewer further tunnels there are.
 
 ### Open quotes
 
@@ -197,7 +203,9 @@ The relay keeps these counts in memory, for the window only (`OPR-5`).
 
 The last `pending_reserve` places are for networks that asked for no invoice within `purchase_window`. While only those
 are left, each network gets one new invoice in a window, so buyers behind one shared network may have to wait for each
-other. Two things to keep when you change these figures:
+other. The relay counts at most `visitor_entries` networks by themselves in a window. All others share one count, which
+goes up to `visitor_entries` too, and get none of the last places, because the relay cannot tell which of them asked
+before. Two things to keep when you change these figures:
 
 - `purchase_window` stays longer than `invoice_lifetime`. Otherwise one network can hold more than one of the last
   places.

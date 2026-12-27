@@ -51,7 +51,8 @@ impl Usage {
     /// Counts a connection. Only an IPv6 network has so many visitors that it needs a count of its own.
     pub fn visitor(&self, address: IpAddr) -> bool {
         let wide = address.to_canonical().is_ipv6();
-        self.charge(&self.visitors, address, wide.then_some(self.limits.network_connections))
+        let share = Share { most: self.limits.network_connections, others: self.limits.visitor_entries };
+        self.charge(&self.visitors, address, wide.then_some(share))
     }
 
     /// A place for a visitor. The last free ones go only to visitors that hold none.
@@ -68,14 +69,17 @@ impl Usage {
     }
 
     /// Counts a new invoice while `open` others wait for payment. The last places for one go only to networks that
-    /// asked for none lately.
+    /// asked for none lately, and of a network without a count of its own nobody knows that.
     pub fn purchase(&self, address: IpAddr, open: usize) -> bool {
         let scarce = open + self.limits.pending_reserve >= self.limits.max_pending;
-        let most = if scarce { 1 } else { self.limits.network_purchases };
-        self.charge(&self.purchases, address, Some(most))
+        let share = match scarce {
+            true => Share { most: 1, others: 0 },
+            false => Share { most: self.limits.network_purchases, others: self.limits.visitor_entries },
+        };
+        self.charge(&self.purchases, address, Some(share))
     }
 
-    fn charge(&self, counts: &Mutex<Counts>, address: IpAddr, of_network: Option<usize>) -> bool {
+    fn charge(&self, counts: &Mutex<Counts>, address: IpAddr, of_network: Option<Share>) -> bool {
         let mut counts = held(counts);
         let before = counts.deadline();
         let allowed = counts.take(address, of_network, Instant::now());
@@ -115,20 +119,22 @@ impl Usage {
 
     /// Whether a tunnel stays free when each of the `active` passes that holds none takes one.
     pub fn spare<'a>(&self, active: impl IntoIterator<Item = &'a str>) -> bool {
-        self.spared(&held(&self.sessions), active)
+        self.spared(&held(&self.sessions), active, 0)
     }
 
+    /// The same with `more` tunnels besides.
     fn spared<'a>(
         &self,
         sessions: &HashMap<String, usize>,
         active: impl IntoIterator<Item = &'a str>,
+        more: usize,
     ) -> bool {
         let waiting = active.into_iter().filter(|key| !sessions.contains_key(*key)).count();
-        self.limits.tunnels() > sessions.values().sum::<usize>() + waiting
+        self.limits.tunnels() > sessions.values().sum::<usize>() + waiting + more
     }
 
     /// One of the connections a pass may hold at once. The first one only needs a free tunnel. Another one leaves
-    /// one for each of the `active` passes that holds none.
+    /// one for each of the `active` passes that holds none, and `first_tunnels` for those that are yet to be paid.
     pub fn session<'a>(
         &self,
         key: &str,
@@ -136,8 +142,11 @@ impl Usage {
     ) -> Result<Session<'_>, Refusal> {
         let mut sessions = held(&self.sessions);
         let free = match sessions.get(key) {
-            None => self.spared(&sessions, []),
-            Some(count) => *count < self.limits.sessions_per_pass && self.spared(&sessions, active),
+            None => self.spared(&sessions, [], 0),
+            Some(count) => {
+                *count < self.limits.sessions_per_pass
+                    && self.spared(&sessions, active, self.limits.first_tunnels)
+            }
         };
         if !free {
             return Err(Refusal::Pace);
@@ -169,6 +178,14 @@ fn network(address: IpAddr) -> IpAddr {
     }
 }
 
+/// How often one network may do a thing in a window.
+#[derive(Clone, Copy)]
+struct Share {
+    most: usize,
+    /// The same for all networks together that have no count of their own.
+    others: usize,
+}
+
 /// How often visitors, and the networks around them, did one thing lately. It keeps no more of them than `OPR-5`
 /// allows: an address, a count and the end of its window, in memory.
 struct Counts {
@@ -184,10 +201,11 @@ impl Counts {
 
     /// Counts once more, unless the visitor or its network has had its share. What is refused counts for neither, so
     /// one visitor uses up nothing of its neighbours' by asking too often.
-    fn take(&mut self, address: IpAddr, of_network: Option<usize>, now: Instant) -> bool {
+    fn take(&mut self, address: IpAddr, of_network: Option<Share>, now: Instant) -> bool {
         let (visitor, network) = (visitor(address), network(address));
-        let allowed = self.visitors.room(visitor, self.cap, now)
-            && of_network.is_none_or(|most| self.networks.room(network, most, now));
+        let of_visitor = Share { most: self.cap, others: self.visitors.entries };
+        let allowed = self.visitors.room(visitor, of_visitor, now)
+            && of_network.is_none_or(|share| self.networks.room(network, share, now));
         if allowed {
             self.visitors.count(visitor, now);
             if of_network.is_some() {
@@ -256,12 +274,12 @@ impl<K: Copy + Eq + Hash> Windows<K> {
         own.then_some(key)
     }
 
-    /// Whether `key` may count once more, up to `most`. The shared count goes up to the number of entries.
-    fn room(&mut self, key: K, most: usize, now: Instant) -> bool {
+    /// Whether `key` may count once more.
+    fn room(&mut self, key: K, share: Share, now: Instant) -> bool {
         self.prune(now);
         let place = self.place(key);
-        let most = if place.is_some() { most } else { self.entries };
-        self.counts.get(&place).is_none_or(|count| *count < most)
+        let most = if place.is_some() { share.most } else { share.others };
+        self.counts.get(&place).copied().unwrap_or(0) < most
     }
 
     fn count(&mut self, key: K, now: Instant) {
@@ -388,6 +406,19 @@ mod tests {
         assert_eq!(others.count(), entries);
         // An IPv4 network has no count for connections.
         assert!(held(&usage.visitors).networks.counts.keys().flatten().all(IpAddr::is_ipv6));
+    }
+
+    #[test]
+    fn a_network_without_a_count_of_its_own_gets_no_reserved_place() {
+        let mut limits = defaults();
+        limits.visitor_entries = 3;
+        let (usage, scarce) = (Usage::new(&limits), limits.max_pending - limits.pending_reserve);
+        let ask = |network: u8, open: usize| usage.purchase([192, 0, network, 1].into(), open);
+        assert!(ask(1, 0) && ask(2, scarce) && !ask(2, scarce) && ask(3, scarce));
+        assert!(!ask(4, scarce));
+        // While there are others, the networks beyond the table share a count.
+        assert!(ask(4, 0) && ask(5, 0) && ask(6, 0) && !ask(7, 0));
+        assert!(!ask(4, scarce));
     }
 
     #[test]

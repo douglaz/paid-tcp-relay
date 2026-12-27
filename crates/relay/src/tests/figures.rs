@@ -44,11 +44,13 @@ async fn tunnels(count: usize) {
     let passes = hosts.chunks(4).zip(1..).map(|(hosts, n)| {
         (Signer::new(n).public(), pass(&hosts.iter().map(String::as_str).collect::<Vec<_>>()))
     });
+    // Every pass opens as many as it can, so two more tunnels than that have to be there.
     let limits = format!(
-        "total_connections = {}\nunauthenticated_connections = {}\nunauthenticated_per_visitor = {TOGETHER}\n\
+        "first_tunnels = 1\ntotal_connections = {}\nunauthenticated_connections = {}\n\
+         unauthenticated_per_visitor = {TOGETHER}\n\
          visitor_connections = 1000000\nsession_bytes_per_second = 4000000000\n\
          total_bytes_per_second = 4000000000",
-        count + 2 * TOGETHER,
+        count + 2 + 2 * TOGETHER,
         2 * TOGETHER
     );
     let process = Process::with(passes.collect(), false, false, &limits).await;
