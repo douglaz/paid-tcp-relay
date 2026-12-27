@@ -150,7 +150,7 @@ impl<B: Invoices> Relay<B> {
             return None;
         }
         if alive(&head) {
-            respond(&mut stream, 200, "", &json!({"alive": true})).await;
+            self.unless_stopped(respond(&mut stream, 200, "", &json!({"alive": true}))).await;
             return None;
         }
         // Any other host, or a query, asks for something that is not here.

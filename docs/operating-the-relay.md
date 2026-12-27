@@ -234,9 +234,9 @@ expired by it end within `clock_poll`.
 ## Watch it
 
 `paid-tcp-relay health --config paid.toml --probe live` succeeds while the process answers, and `--probe ready`
-while it can serve tunnels. `readiness_listen` answers the same as `GET /healthz` and `GET /readyz`. The public
-listener has only `GET /healthz`, for whoever wants to know from outside whether the relay answers. It says nothing
-about the relay's state, and not that a tunnel can be opened now.
+while it can serve tunnels. `readiness_listen` answers the same as `GET /healthz` and `GET /readyz`. Of
+these two, the public listener has only `GET /healthz`, for whoever wants to know from outside whether the relay
+answers. It says nothing about the relay's state, and not that a tunnel can be opened now.
 
 | Member | Good value | Otherwise |
 |---|---|---|
