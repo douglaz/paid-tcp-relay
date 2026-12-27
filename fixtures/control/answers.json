@@ -31,6 +31,40 @@
         "dial_pace": {
           "min_spacing_secs": 1,
           "window_secs": 900,
+          "window_cap": 200,
+          "address_cap": 800,
+          "reserved_dials": 20
+        }
+      }
+    }
+  },
+  {
+    "to": [
+      "GET"
+    ],
+    "code": 200,
+    "body": {
+      "status": "none",
+      "terms": {
+        "length_secs": 2592000,
+        "max_destinations": 4,
+        "operator": "Ex\u00e4mple \"Relay\"",
+        "price_sat": 250000
+      },
+      "limits": {
+        "ports": [
+          [
+            1,
+            65535
+          ]
+        ],
+        "families": [
+          "ipv4",
+          "ipv6"
+        ],
+        "dial_pace": {
+          "min_spacing_secs": 1,
+          "window_secs": 900,
           "window_cap": 200
         }
       }

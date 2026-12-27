@@ -6,9 +6,15 @@
 
 [relay]                    # placeholders
 auth_skew = "10m"          # AUTH event created_at must be within this of the relay's clock (WIR-5)
-min_spacing = "1s"         # per recorded host, all ports: minimum interval between dials (DST-3)
-window = "15m"             # per recorded host, all ports: the pacing window (DST-3)
-window_cap = 200           # per recorded host, all ports: dials allowed per window (DST-3)
+min_spacing = "1s"         # per pass and recorded host, all ports: minimum interval between dials (DST-3)
+window = "15m"             # the pacing window, for every count below (DST-3)
+window_cap = 200           # per pass and recorded host, all ports: dials allowed per window (DST-3)
+# window_cap times the default max_destinations. A pass whose names all lead to one address reaches this only
+# by filling the budget of every one of that many hosts. A pass sold with more hosts can reach it with one to spare.
+address_cap = 800          # per numeric address, all passes and names: from here only reserved dials start (DST-3)
+# Enough to open a few sessions and retry them while others hold the address at its ceiling. Every pass
+# adds this many to what an address can receive, so it stays far below window_cap.
+reserved_dials = 20        # per pass and numeric address: dials per window the ceiling never refuses (DST-3)
 
 # Decided defaults for what a pass is sold with, not placeholders. An operator may set others and
 # publishes the ones in force before purchase (PAS-8, WIR-19).

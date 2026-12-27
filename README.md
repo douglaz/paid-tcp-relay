@@ -47,6 +47,7 @@ destination policy and pacing; the prose here is authoritative.
 | `0004` | `/v2/` defines connection binding and termination; `/v1/` is preserved |
 | `0005` | Operated-path privacy, explicit environment exclusions and bound conformance evidence |
 | `0006` | One HTTPS endpoint and one signed event shape buy, record and revoke |
+| `0007` | Each pass has its own dial budget; each address has a ceiling over all passes, with a reserved share for each |
 
 ## Where this came from
 

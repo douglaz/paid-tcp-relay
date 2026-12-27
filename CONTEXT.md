@@ -58,8 +58,21 @@ The set of hosts recorded against a pass, each added under the relay key's signa
 _Avoid_: allowlist, ACL
 
 **Pacing**:
-The rate bound on dials to one recorded host, shared by all its ports: a minimum spacing and a
-windowed cap (`DST-3`), named in `bundle/timing.toml`. The anti-abuse control that replaced a port restriction (`ADR-0003`).
+The bounds on when a dial may start: a pass budget and an address ceiling, with a reserved share
+(`DST-3`), named in `bundle/timing.toml`. The anti-abuse control that replaced a port restriction (`ADR-0003`).
+
+**Pass budget**:
+One pass's own pace to one recorded host, shared by all its ports and by no other pass: a minimum
+spacing and a windowed cap (`DST-3`).
+_Avoid_: quota (a pass has none, `F7`)
+
+**Address ceiling**:
+The windowed count of dials to one numeric address, over all passes and all names, from which only a
+reserved share still starts one (`DST-3`).
+_Avoid_: host budget, global cap
+
+**Reserved share**:
+The first dials of each pass to an address in a window, which the address ceiling never refuses (`DST-3`).
 
 **Relay operator**:
 Whoever runs a relay: a consumer's publisher by default, a holder for themselves, or a third

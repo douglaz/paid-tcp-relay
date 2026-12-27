@@ -1,6 +1,6 @@
 # Audit: the Lean model against the specification text
 
-Specification revision: `95ef2ab`; A-03, A-06, A-09 and A-11 to A-17 were closed after it. Line numbers refer to that revision; the findings were first
+Specification revision: `95ef2ab`; A-03, A-05, A-06, A-09 and A-11 to A-17 were closed after it. Line numbers refer to that revision; the findings were first
 raised against `a32fe8d`. Theorem names are relative to `RelayFormal`. Severity runs from P0 (loss or
 compromise) to P3 (no change in behaviour); none is a P0, because this repository holds text and no
 running relay.
@@ -22,7 +22,7 @@ No P1 is open.
 | A-10 | P2 | **closed** | "Paid quota" and "billed" had no definition | proved, in part reading |
 | A-02 | P2 | **closed** | The registries lack multicast, IPv4-compatible and site-local rows | proved |
 | A-03 | P2 | **closed** | One cloud metadata endpoint is at a public address, outside every address table | proved |
-| A-05 | P2 | open | Pacing scope across passes and across DNS names is unstated | proved |
+| A-05 | P2 | **closed** | Pacing scope across passes and across DNS names was unstated | proved |
 | A-06 | P2 | **closed** | Sliding or aligned window was unstated; aligned gives twice the cap | proved |
 | A-09 | P2 | **closed** | No count was given for the `challenge` tag, so `WIR-9` did not follow from `WIR-6` | proved |
 | A-11 | P2 | **closed**, by stating it | `/v1/`: a live connection outlives its pass | proved |
@@ -73,14 +73,17 @@ and `DST-4` refuses `::/96`. `Destination.forbidden_ipv4_class_refused` and
 
 ### A-04. One budget per host (`03-destination-policy.md:29`)
 
-`DST-3` now says both bounds "are kept per recorded host".
+`DST-3` now keeps a pass's budget per recorded host: "Dials to different ports of one host MUST share one
+spacing and one window". The theorems hold for any key of that kind, and `DST-3`'s is the pass and the
+host (A-05). `Pacing.pass_port_sweep_bound` is the bound for one pass beside all others.
 
 - `Pacing.port_choice_is_irrelevant`: aim every attempt of any schedule at one fixed port instead of
   the ports it chose, and the same attempts are admitted at the same times.
 - `Pacing.port_sweep_bound`, `Pacing.port_sweep_takes_time`: `k` distinct ports of a host need
   `k <= m * window_cap` over `m` windows, and more than `k - 1` spacings.
 - `Pacing.port_sweep_cap_exact`, `Pacing.published_port_sweep_cap`: the cap is attained and never
-  exceeded. With the published figures a window reaches 200 distinct ports and never 201.
+  exceeded. With the published figures one pass reaches 200 distinct ports of a host in a window and never
+  201.
 
 `Pacing.port_keyed_pacing_admits_instant_sweep` stays as the reason for the rule.
 
@@ -161,17 +164,32 @@ model answers `address` to an empty answer list; it has no resolver and so no DN
 
 `DST-6` wanted the registries "pinned at a stated revision" and none was stated. It now names 2025-10.
 
-## Open: pacing
+## Closed: pacing
 
 ### A-05. Whose budget? (`01-wire-protocol.md:68`, `03-destination-policy.md:29`)
 
-`WIR-6` speaks of "the pass's pacing and window cap"; `DST-3` counts "per recorded host, as the record
-is", and `OPR-1` says "paced per recorded host". Whether pacing counts per pass or per host is open,
-and so is the same question for several DNS names that resolve to one address
-(`Pacing.pass_keyed_pacing_multiplies`, `Pacing.name_keyed_pacing_multiplies`). The A-04 theorems hold
-for either choice.
+`WIR-6` spoke of "the pass's pacing and window cap" and `DST-3` counted per recorded host. One key does not
+serve: `n` passes, or `n` names for one address, have `n` budgets
+(`Pacing.pass_keyed_pacing_multiplies`, `Pacing.name_keyed_pacing_multiplies`). `DST-3` now counts a dial
+twice, in a budget per pass and recorded host and under a ceiling per address, with a reserved share for
+each pass; `ADR-0007` has the reasons. `SharedPacing.lean` models that step. For every reachable state,
+whatever the passes do and across restarts and pruning:
 
-## Closed: pacing
+- `Pacing.shared_refines_pacing`: the dials that start are ones the pacer of `Pacing.lean` can have
+  admitted with the pass and the host as its key. `Pacing.pass_host_spacing` and
+  `Pacing.pass_host_window` are its two bounds.
+- `Pacing.reserve_is_kept`: outside the wait after a restart, a pass that has started fewer than
+  `reserved_dials` dials to an address in the window gets the answer of its own budget, computed from its
+  own dials alone.
+- `Pacing.address_window_dialers`: no window holds more than `address_cap + passes * reserved_dials` dials
+  to an address, `passes` being the number of passes that dialed it in that window, each counted once
+  (`Pacing.dialers_nodup`). `Pacing.address_window_by_pass` counts for each pass only what it used of its
+  share.
+
+`Pacing.ceiling_without_reserve_locks_out` stays as the reason for the reserved share. Without one, a pass
+that keeps its own budget on four names for one address fills the ceiling, and a pass that never dialed is
+refused its first dial; with one, the same run is possible and that dial starts.
+`Pacing.published_ceiling_needs_the_reserve` has the published figures: 800 dials in 200 seconds.
 
 ### A-06. What kind of window? (`03-destination-policy.md:28`)
 
@@ -241,8 +259,8 @@ is not modelled.
 
 These follow from the rules as written and are not defects.
 
-- **A full port scan takes over 81 hours.** All 65535 ports of one host cannot be dialed inside 327
-  windows of 15 minutes (`Pacing.full_port_sweep_exceeds_327_windows`). `ADR-0003` opened all ports
+- **A full port scan takes one pass over 81 hours.** All 65535 ports of one recorded host cannot be dialed
+  inside 327 windows of 15 minutes (`Pacing.full_port_sweep_exceeds_327_windows`). `ADR-0003` opened all ports
   for an outside-in scan; a consumer planning one needs this number.
 - **A restart can stop dialing for a window.** The conservative refusal `DST-3` asks for is sound if
   the relay waits one `relay.window` after losing its state, 15 minutes at the published figure. The
@@ -271,7 +289,12 @@ These follow from the rules as written and are not defects.
   code or an empty Close, is not modelled.
 - `Session.lean` decides pass expiry and deadlines when an input arrives, a timer tick included. That
   an implementation wakes up in time is not proved.
-- `Session.lean` asks an abstract pacer; `Pacing.lean` proves a pacer. The two are not composed.
+- `Session.lean` asks an abstract pacer; `Pacing.lean` and `SharedPacing.lean` prove one. The two are not
+  composed.
+- The answers of a name reach the model already in `DST-5`'s order, IPv4 before IPv6. That a relay puts them
+  in it is not modelled; `CNF-13` tests it.
+- `SharedPacing.lean` takes the address a dial counts under as given. That an IPv6 form is counted as the
+  IPv4 address it reaches, and that the address is the one dialed, is not modelled there.
 - Pacing assumes a monotone clock and one serialized pacer, as `DST-3` requires across replicas.
 - The two `fixtures/refusals/` vectors named under A-01 and A-08 were transcribed by hand; a change to
   those files does not fail this build.

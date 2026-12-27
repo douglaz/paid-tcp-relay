@@ -19,8 +19,9 @@ their keys, and MUST hold nothing that could. What it can link is the destinatio
 (`OPR-6`).
 
 **PAS-3** A pass is the relay's record for one key: the destinations the key may reach, when
-the pass expires, and how fast it may dial (`DST-3`). **The pass is what the relay remembers;
-the key is what the holder proves.** Nothing bearer exists: there is no string a holder
+the pass expires, and how fast it may dial (`DST-3`). That pace is the pass's own, shared with no other
+pass; the ceiling of an address is the relay's and no part of the record. **The pass is what the relay
+remembers; the key is what the holder proves.** Nothing bearer exists: there is no string a holder
 presents, so there is nothing to store, leak or paste. A relay MUST refuse a key with no pass,
 an expired pass, or a revoked pass with reason `pass` (`WIR-7`).
 
@@ -56,6 +57,8 @@ offered to others, not of the protocol.
 operator sets and MUST publish to holders before purchase, so a holder knows what a pass buys.
 A pass buys its recorded destinations and a dial pace until it expires; no rule here meters or caps
 the bytes it carries or the connections it holds open (`F7`).
+Of that pace, other passes can never take the reserved share `DST-3` keeps for each pass at each address.
+Beyond it, a dial also needs room under the address's ceiling, which all passes share.
 The defaults are `relay.pass_expiry` and `relay.max_destinations`. An operator MAY set others; the
 figures it publishes in its terms (`WIR-19`) are the ones that hold for a pass bought under them.
 

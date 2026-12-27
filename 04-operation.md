@@ -7,8 +7,8 @@ Who runs the relay, what it retains, what it learns, and its timing. Moved from 
 **OPR-1** The relay MUST NOT be a generic open proxy. A WebSocket-to-arbitrary-TCP bridge with
 no authentication is abused within days of being reachable. What makes this relay defensible is
 the combination, never any one part: access is paid (`PAS-1`), a pass reaches only recorded
-destinations (`DST-1`), capped in number (`PAS-8`), paced per recorded host (`DST-3`), and
-revocable the moment abuse is seen (`PAS-5`). Payment alone does not satisfy this: a relay
+destinations (`DST-1`), capped in number (`PAS-8`), paced per recorded host and held to a ceiling per
+address over all passes (`DST-3`), and revocable the moment abuse is seen (`PAS-5`). Payment alone does not satisfy this: a relay
 forwarding wherever it is told is a paid proxy rather than an open one.
 
 **OPR-2** The relay carries raw TCP only, and a consumer SHOULD be **direct-first**: the relay is
@@ -47,7 +47,8 @@ refusal or byte-transfer events, including per-workload network/connection-track
 collected by the hosting platform. Liveness, readiness, build identity, resource capacity and
 certificate-expiry values not derived from those events MAY be retained. Event-derived values
 may exist only as in-memory current-window pacing state and MUST NOT be exported to a
-collector or store. For pacing across restart, see `DST-3`. Pass records are not permission to
+collector or store. That state is what `DST-3` needs to decide: the start or expiry times of
+the dials in the current window, kept per pass and host, per address, and per pass and address. For pacing across restart, see the same rule. Pass records are not permission to
 retain connection history, including through public version history or indiscriminate backups.
 
 The operator's declaration MUST name the actual operated traffic, collection and storage paths,
@@ -83,4 +84,4 @@ MUST say so wherever it offers first-use trust.
 
 **OPR-10** **Publisher announcement and moves.** An operator offering publisher-key discovery MUST publish WIR-14 with its long-lived publisher discovery key P, separate from every holder's relay key. The publisher MUST dedicate the WIR-14 event address to this schema and not reuse it for another application. It MUST mirror each current announcement, including an empty withdrawal, to every endpoint in the compiled discovery starting set required by the consumer. Those endpoints MUST serve the announcement publicly without the subscriber authenticating as P. The publisher MUST keep at least one independently hosted discovery endpoint usable across a TCP-service domain move and republish before the announcement expires. A compiled starting-set change requires a new consumer build; announcement content cannot change that starting set. Each newly issued replacement announcement, including an empty withdrawal or expiration renewal, MUST have a `created_at` strictly greater than every earlier announcement issued at this address, and an expiration no earlier than any announcement it supersedes. The publisher MUST NOT future-date an announcement to obtain that ordering. Retransmission mirrors the same signed event; extending its signed expiration requires a newly signed successor. These duties prevent timestamp-tie loss and a successor expiring before a still-valid predecessor; they do not prove that a reader has received the newest event.
 
-Every listed TCP URL MUST be operated by the same operator and serve the same pass records, destination sets, expiry and retirement state, and current-window pacing state and safe admission barriers. For pacing admission, see DST-3. Concurrent aliases share that state; a domain move preserves it. A new URL never creates a new pass or resets a limit. If continuity cannot be maintained, the publisher MUST withdraw the default rather than advertise unrelated pass state. This duty does not require an old TCP URL to remain live. Discovery availability and what a fresh restore can establish remain bounded by the consumer's validity checks.
+Every listed TCP URL MUST be operated by the same operator and serve the same pass records, destination sets, expiry and retirement state, and current-window pacing state, the counts per address over all passes included, and safe admission barriers. For pacing admission, see DST-3. Concurrent aliases share that state; a domain move preserves it. A new URL never creates a new pass or resets a limit. If continuity cannot be maintained, the publisher MUST withdraw the default rather than advertise unrelated pass state. This duty does not require an old TCP URL to remain live. Discovery availability and what a fresh restore can establish remain bounded by the consumer's validity checks.

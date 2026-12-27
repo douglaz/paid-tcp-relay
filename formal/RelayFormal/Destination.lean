@@ -477,7 +477,8 @@ theorem uncovered_port_refused (p : Policy) (port : Nat) (a : Addr)
 
 /-! ## DNS answers (`DST-5`, `WIR-11`) -/
 
-/-- All answers must be admitted; the first is dialed. A name that yields no answer is the empty list,
+/-- All answers must be admitted; the first is dialed. The list is in the order `DST-5` gives, IPv4 answers
+before IPv6 ones: ordering what the resolver returned is the relay's step before this one. A name that yields no answer is the empty list,
 which `DST-5` refuses as `address` (finding A-12). -/
 def admitAnswers (p : Policy) (port : Nat) : List Addr → Option Addr
   | [] => none

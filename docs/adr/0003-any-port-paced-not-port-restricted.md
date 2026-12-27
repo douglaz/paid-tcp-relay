@@ -1,7 +1,7 @@
 # 0003 — A recorded destination is reachable on any port; pacing replaces the port restriction
 
 **Status:** accepted 2026-09-24, on creation of this set. Moved from the first amendment of
-tau-web's ADR 0025. Owner of `DST-2` and `DST-3`.
+tau-web's ADR 0025. Owner of `DST-2` and `DST-3`; whose budget a dial counts against is `ADR-0007`.
 
 ## Decision
 
@@ -35,7 +35,7 @@ of those limits. That is priced here so nobody mistakes it for a cryptographic b
 
 ## Consequences
 
-- `DST-3`'s figures — minimum spacing, window, window cap — are named in `bundle/timing.toml`
+- `DST-3`'s figures are named in `bundle/timing.toml`
   and are the anti-abuse control, not politeness.
 - The destination cap is named there too, `relay.max_destinations`: a default the operator may change
   and must publish (`PAS-8`).
