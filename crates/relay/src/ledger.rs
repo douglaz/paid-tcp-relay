@@ -2,10 +2,11 @@
 //!
 //! `passes.json`, `blocked.json`, `missing.json` and the copies called `ledger-…` have a fixed form,
 //! and their readers refuse a member they do not know. Anything new gets a file of its own, which an
-//! earlier version does not open: `removed.json` and its copies, `number.json`, and `newest.json` beside
+//! earlier version does not open: `removed.json` and its copies, `starts.json`, and `newest.json` beside
 //! the copies.
 
 use crate::settings::Settings;
+use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -70,17 +71,48 @@ pub struct Snapshot {
 /// The file beside the numbered copies that holds the state after its last change.
 pub const NEWEST: &str = "newest.json";
 
-/// The file in the state directory with the number of its last change. It is written after the change, and
-/// `newest.json` after both, so a stop in between never makes the state look older than the copy.
-pub const NUMBER: &str = "number.json";
+/// The file in the state directory that says which starts of the program led to this state, and how far. It is
+/// written after each change, and `newest.json` after both, so a stop in between never makes the state look
+/// older than the copy.
+pub const STARTS: &str = "starts.json";
+
+/// How many starts are kept. A state directory that started more often than this since the last `newest.json`
+/// has to be compared by hand.
+const STARTS_KEPT: usize = 256;
+
+/// One start of the program. Two directories that come from one state differ from their next start on, however
+/// many changes each has seen.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Start {
+    pub id: String,
+    /// The number of its last change. It goes on from one start to the next.
+    pub number: u64,
+}
+
+/// The starts behind the state directory, from old to new.
+pub fn starts(state_dir: &Path) -> Result<Vec<Start>, ()> {
+    Ok(load(&state_dir.join(STARTS))?.unwrap_or_default())
+}
+
+/// Adds the start of now. It counts as a change, in case the last one before it was stored without its number.
+pub fn start(starts: &mut Vec<Start>) -> Result<(), ()> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| ())?;
+    let number = starts.last().map_or(0, |last| last.number) + 1;
+    starts.push(Start { id: HEXLOWER.encode(&id), number });
+    starts.drain(..starts.len().saturating_sub(STARTS_KEPT));
+    Ok(())
+}
 
 /// All that a relay cannot learn again from anyone. A buyer sees an invoice only once its quote is in here,
 /// so that a restored relay knows every invoice that can be paid (`PAS-11`).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Newest {
-    /// The number of the last change in here. A state directory with a lower one is out of date.
-    pub number: u64,
+    /// The starts behind this state. A state directory whose own do not lead at least this far is out of date,
+    /// or comes from another restore.
+    pub starts: Vec<Start>,
     pub passes: Book,
     pub blocked: BTreeSet<String>,
     pub removed: Removed,
@@ -138,14 +170,10 @@ fn copies(dir: &Path, kind: &str) -> Result<Vec<(u64, PathBuf)>, ()> {
     Ok(copies)
 }
 
-/// The number of the last change in the state directory; 0 where none was ever written.
-pub fn number(state_dir: &Path) -> Result<u64, ()> {
-    Ok(load(&state_dir.join(NUMBER))?.unwrap_or(0))
-}
-
-/// Whether the state is older than `newest.json`, or records are missing here that a kept copy holds or may
-/// hold. Starting would forget them, and the next copies would replace the good ones. The relay never takes back any of these records, so an
-/// empty file counts as missing, and so does a single key that `newest.json` has.
+/// Whether the state does not follow from `newest.json`, or records are missing here that a kept copy holds or
+/// may hold. Starting would forget them, and the next copies would replace the good ones. The relay never takes
+/// back any of these records, so an empty file counts as missing, and so does a single key that `newest.json`
+/// has.
 pub fn lost(config: &Settings) -> Result<bool, ()> {
     let (state, dir) = (&config.state_dir, &config.backup_dir);
     let book = load::<Book>(&state.join("passes.json"))?.unwrap_or_default();
@@ -157,7 +185,9 @@ pub fn lost(config: &Settings) -> Result<bool, ()> {
     let newest = match load::<Newest>(&dir.join(NEWEST)) {
         Ok(None) => false,
         Ok(Some(copy)) => {
-            copy.number > number(state)?
+            let starts = starts(state)?;
+            let follows = |last: &Start| starts.iter().any(|s| s.id == last.id && s.number >= last.number);
+            !copy.starts.last().is_none_or(follows)
                 || copy.passes.keys().any(|key| !book.contains_key(key))
                 || blocked && !copy.blocked.is_empty()
                 || removed && !copy.removed.is_empty()
@@ -229,7 +259,7 @@ mod tests {
         type Case<'a> = (&'a [(&'a str, &'a str)], [Option<&'a str>; 3], bool);
         let newest = |passes: &str, blocked: &str, removed: &str, missing: &str| {
             format!(
-                r#"{{"number":0,"passes":{passes},"blocked":{blocked},"removed":{removed},"missing":{missing}}}"#
+                r#"{{"starts":[],"passes":{passes},"blocked":{blocked},"removed":{removed},"missing":{missing}}}"#
             )
         };
         let other = passes.replace(&key, &Signer::new(2).public());

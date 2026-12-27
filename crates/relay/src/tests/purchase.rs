@@ -2,7 +2,7 @@
 
 use crate::{
     admin::Admin,
-    ledger::{self, NEWEST, NUMBER, Newest, load},
+    ledger::{self, NEWEST, Newest, STARTS, load},
     lnd::{InvoiceError, Invoices},
     relay::{Relay, held},
     testing::{HOST, Lab, NOW, Node, Signer, VISITOR, pass, vacated, write_private},
@@ -259,7 +259,7 @@ async fn every_change_reaches_the_copy_volume() {
 /// The state directory as it stands, and as somebody puts it back.
 struct Files(BTreeMap<&'static str, Vec<u8>>);
 
-const STATE: [&str; 5] = ["passes.json", "blocked.json", "removed.json", "missing.json", NUMBER];
+const STATE: [&str; 5] = ["passes.json", "blocked.json", "removed.json", "missing.json", STARTS];
 
 impl Files {
     fn of(lab: &Lab) -> Self {
@@ -322,7 +322,7 @@ async fn a_state_directory_behind_the_copy_does_not_start() {
         assert!(!starts(&lab));
         assert_eq!(fs::read(&newest).unwrap(), copy);
         // Without its number, as an earlier version leaves it, a state is no newer.
-        fs::remove_file(lab.state(NUMBER)).unwrap();
+        fs::remove_file(lab.state(STARTS)).unwrap();
         assert!(!starts(&lab));
         Files::from(&copy).put(&lab);
         assert!(starts(&lab));
@@ -330,9 +330,52 @@ async fn a_state_directory_behind_the_copy_does_not_start() {
 }
 
 #[tokio::test]
+async fn a_directory_set_aside_for_a_restore_does_not_start_again() {
+    let lab = Lab::new();
+    let newest = lab.config.paid.backup_dir.join(NEWEST);
+    let key = Signer::new(1).public();
+    let relay = lab.relay(Node::default());
+    relay.reconcile_once().await.unwrap();
+    assert_eq!(relay.purchase(&key, true, VISITOR).await.unwrap().0, 402);
+    relay.invoices.answers(Ok(Some(0)));
+    relay.purchase(&key, true, VISITOR).await.unwrap();
+    assert!(relay.changes_copied().await);
+    let copy = fs::read(&newest).unwrap();
+    // The directory goes on for long without a copy.
+    for _ in 0..20 {
+        relay.update(&Signer::new(2).public(), |_, _| Ok(pass(&[HOST]))).unwrap();
+    }
+    drop(relay);
+    let aside = Files::of(&lab);
+    // Restored from `newest.json`, and from a numbered copy, which knows no start.
+    for numbered in [false, true] {
+        let mut restored = Files::from(&copy);
+        write_private(&newest, &copy);
+        if numbered {
+            fs::remove_file(&newest).unwrap();
+            restored.0.remove(STARTS);
+        }
+        restored.put(&lab);
+        let relay = lab.relay(Node::default());
+        relay.reconcile_once().await.unwrap();
+        assert_eq!(relay.purchase(&key, true, VISITOR).await.unwrap().0, 402);
+        // The other pass is sold again, so that both directories have the same keys.
+        relay.update(&Signer::new(2).public(), |_, _| Ok(pass(&[HOST]))).unwrap();
+        assert!(relay.changes_copied().await);
+        drop(relay);
+        let (now, last) = (Files::of(&lab), fs::read(&newest).unwrap());
+        aside.put(&lab);
+        assert!(!starts(&lab));
+        assert_eq!(fs::read(&newest).unwrap(), last);
+        now.put(&lab);
+        assert!(starts(&lab));
+    }
+}
+
+#[tokio::test]
 async fn a_stop_between_two_writes_never_blocks_the_start() {
     // Each of the writes in turn is the first that does not happen any more.
-    for stopped in ["removed.json", "missing.json", "passes.json", NUMBER, NEWEST] {
+    for stopped in ["removed.json", "missing.json", "passes.json", STARTS, NEWEST] {
         let lab = Lab::new();
         let copies = &lab.config.paid.backup_dir;
         let relay = lab.relay(Node::default());
@@ -352,7 +395,7 @@ async fn a_stop_between_two_writes_never_blocks_the_start() {
         assert!(relay.administer(remove).await.is_err() || stopped == "missing.json");
         lab.world.now.fetch_add(3600, Relaxed);
         let _ = relay.administer(Admin::Settle { hash: format!("{:064x}", 1), paid_at: None }).await;
-        if [NUMBER, NEWEST].contains(&stopped) {
+        if [STARTS, NEWEST].contains(&stopped) {
             assert!(!relay.changes_copied().await);
             assert!(!held(&relay.state).book[&holder].hosts.contains(HOST));
             assert_eq!(fs::read(copies.join(NEWEST)).unwrap(), copy);
@@ -406,7 +449,7 @@ async fn a_refusal_is_acknowledged_only_once_the_copy_volume_holds_it() {
         fs::remove_dir(&blockers[1]).unwrap();
         assert_eq!(Files::of(&lab).0, before.0);
         let last: Newest = load(&lab.config.paid.backup_dir.join(NEWEST)).unwrap().unwrap();
-        assert_eq!(serde_json::to_vec(&last.number).unwrap(), before.0[NUMBER]);
+        assert_eq!(serde_json::to_vec(&last.starts).unwrap(), before.0[STARTS]);
     }
     let last: Newest = load(&lab.config.paid.backup_dir.join(NEWEST)).unwrap().unwrap();
     assert!([0, 3].iter().all(|n| last.passes[&holders[*n].public()].revoked));

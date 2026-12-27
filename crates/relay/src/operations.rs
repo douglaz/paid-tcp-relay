@@ -349,7 +349,7 @@ impl<B: Invoices> Relay<B> {
 
     /// The same for every change up to now.
     pub async fn changes_copied(&self) -> bool {
-        let number = held(&self.state).number;
+        let number = held(&self.state).number();
         self.copied(|copied| copied.number >= number).await
     }
 
@@ -376,7 +376,7 @@ impl<B: Invoices> Relay<B> {
                 return false;
             }
             ledger::Newest {
-                number: state.number,
+                starts: state.starts.clone(),
                 passes: state.book.clone(),
                 blocked: state.blocked.clone(),
                 removed: state.removed.clone(),
@@ -387,9 +387,10 @@ impl<B: Invoices> Relay<B> {
         let written = tokio::task::spawn_blocking(move || {
             let _turn = turn;
             newest.write(&dir)?;
+            let number = newest.starts.last().map_or(0, |start| start.number);
             let quotes = newest.passes.into_values().filter_map(|pass| pass.pending);
             let quotes = quotes.map(|quote| quote.hash).collect();
-            *held(&copied) = Copied { number: newest.number, quotes };
+            *held(&copied) = Copied { number, quotes };
             Ok::<_, ()>(())
         });
         written.await.is_ok_and(|result| result.is_ok())

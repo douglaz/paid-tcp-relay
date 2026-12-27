@@ -226,13 +226,13 @@ The state directory holds these files:
 | `blocked.json` | the blocked destinations |
 | `removed.json` | the destinations taken off single passes |
 | `missing.json` | the payment hashes of invoices the node did not know |
-| `number.json` | the number of the last change, which goes up with every one |
+| `starts.json` | a random mark for each of the last 256 starts of the program, and how many changes were stored by then |
 
 The program writes two kinds of copies to `backup_dir`:
 
 | File | Content | Written |
 |---|---|---|
-| `newest.json` | all five files, as its members `passes`, `blocked`, `removed`, `missing` and `number` | after every change |
+| `newest.json` | all five files, as its members `passes`, `blocked`, `removed`, `missing` and `starts` | after every change |
 | `ledger-N.json`, `removed-N.json` | the passes and the blocks; the removals, if there are any | at the interval and in the number `limits.toml` gives |
 
 A buyer is shown an invoice only once `newest.json` holds its quote. So it knows every invoice that anyone can pay.
@@ -247,7 +247,7 @@ To restore:
    ```sh
    umask 077
    mkdir new-state
-   for part in passes blocked removed missing number; do jq -e ".$part" newest.json > "new-state/$part.json"; done
+   for part in passes blocked removed missing starts; do jq -e ".$part" newest.json > "new-state/$part.json"; done
    ```
 3. Point `state_dir` to it and start the relay. Sales are still off.
 4. Wait until `--probe ready` shows `"lnd":"verified"` and `"unanswered_quotes":0`. The node has then said of every
@@ -259,7 +259,7 @@ To restore:
 **If `newest.json` is missing or is not valid JSON**, the second choice is the `ledger-N.json` with the highest number
 that is valid. In step 2, write its `passes` and `blocked` to files of those names, copy `removed-N.json` of the same
 number to `removed.json`, if there is one, and take `missing.json` from the old state directory if you can. Leave
-`number.json` out: the count begins again. Move an unusable `newest.json` out of `backup_dir`. Such a copy lacks
+`starts.json` out. Move an unusable `newest.json` out of `backup_dir`. Such a copy lacks
 everything that happened after it was made:
 
 - **Quotes and passes.** The relay does not know an invoice made since, although it can be paid, and it would sell the
@@ -268,9 +268,9 @@ everything that happened after it was made:
 - **Records.** Holders have to record destinations again that they added since.
 - **Revocations, removals and blocks.** A pass revoked since is active again. Repeat the ones you know of.
 
-The program refuses to start when `newest.json` has a higher number than the state directory, or when the state lacks
-records that a copy holds. An empty volume, or an old one, therefore never replaces good copies. A state directory
-without `number.json` counts as 0. To begin again without the old records, move all the copies away first.
+The program refuses to start when the state directory is older than `newest.json`, when it is one that was set aside for
+a restore and `newest.json` comes from the restored one, or when it lacks records that a copy holds. So such a directory
+or an empty volume never replaces good copies. To begin again without the old records, move all the copies away first.
 
 ## Going back to the earlier version
 
@@ -290,12 +290,12 @@ Before going back:
    requires the last and refuses the others.
 2. Note the content of `removed.json`. The earlier version does not read it. The destinations stay off their
    passes, but a holder can record one again there. Block a destination that must stay refused.
-3. Leave `removed.json`, `number.json` and the `removed-N.json` files where they are. When this program
+3. Leave `removed.json`, `starts.json` and the `removed-N.json` files where they are. When this program
    runs again, it takes those destinations off the passes once more.
 4. Move `newest.json` out of `backup_dir`. The earlier version leaves it alone and does not keep it up to date, so it
    would not be the newest state for long. This program writes it anew when it starts.
 
 When you come back to this program, make sure that no `newest.json` from before is in `backup_dir`. It lacks what the
-earlier version sold, and the earlier version does not raise the number, so the two cannot be told apart by it.
+earlier version sold, and the earlier version does not count its changes, so this program could not notice.
 
 A quote decided by hand stays decided in both versions.
