@@ -232,10 +232,13 @@ impl Lab {
 
     /// Starts the whole program on a loopback port.
     pub async fn serve(&self) -> Served<'_> {
+        self.serve_until(std::future::pending()).await
+    }
+
+    pub async fn serve_until(&self, stop: impl Future<Output = ()> + Send + 'static) -> Served<'_> {
         let listener = TcpListener::bind(self.config.listen).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let forever = std::future::pending();
-        let task = server::start(listener, &self.config, self.world.machine(), forever).unwrap();
+        let task = server::start(listener, &self.config, self.world.machine(), stop).unwrap();
         Served { address, trust: &self.world.trust, task: Some(task) }
     }
 }

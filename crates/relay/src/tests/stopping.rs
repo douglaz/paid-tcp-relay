@@ -3,15 +3,18 @@
 use crate::{
     admin::{Admin, listener, send},
     ledger::{NEWEST, Newest, load},
-    lnd::InvoiceError,
+    lnd::{
+        InvoiceError,
+        tests::{at, peer},
+    },
     relay::Relay,
-    testing::{HOST, Lab, NOW, Node, Signer, VISITOR, pass},
+    testing::{HOST, Held, Lab, NOW, Name, Node, Signer, StoppedClock, VISITOR, pass, resolver},
 };
-use serde_json::Value;
-use std::time::Duration;
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
 use tokio::{
     io::AsyncReadExt,
-    time::{Instant, sleep, timeout},
+    time::{Instant, advance, sleep, timeout},
 };
 
 /// One request to `/pass` on a connection of its own, and the answer.
@@ -22,7 +25,7 @@ async fn post(relay: &Relay<Node>, signer: &Signer, operation: &[&str]) -> Value
     let request =
         format!("POST /pass HTTP/1.1\r\nHost: relay.example\r\nContent-Length: {length}\r\n\r\n{event}");
     let (mut near, mut far) = tokio::io::duplex(1 << 16);
-    relay.http(&mut near, request.as_bytes(), VISITOR).await;
+    relay.http(&mut near, request.as_bytes(), VISITOR, Instant::now() + relay.limits.request_timeout).await;
     drop(near);
     let mut reply = String::new();
     far.read_to_string(&mut reply).await.unwrap();
@@ -78,6 +81,30 @@ async fn a_request_in_hand_gets_its_answer_and_nothing_begins_after_it() {
         }
         assert!(relay.update(&buyer.public(), |_, _| Ok(pass(&[HOST]))).await.is_err());
     }
+}
+
+/// `request_timeout` is for the request. What the relay does about it goes on, also through a stop.
+#[tokio::test(start_paused = true)]
+async fn a_request_in_hand_at_the_end_of_its_time_gets_its_answer_in_a_stop() {
+    let _clock = StoppedClock::new();
+    let (mut lab, slow, holder) = (Lab::new(), Arc::new(Held::default()), Signer::new(1));
+    let node = peer(&lab).await;
+    at(&mut lab, &node);
+    lab.world.resolver = resolver(&[("slow.example", Name::Later(slow.clone(), HOST))]).await;
+    lab.config.limits.request_timeout = Duration::from_secs(1);
+    lab.relay(Node::default()).update(&holder.public(), |_, _| Ok(pass(&[]))).await.unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let mut served = lab.serve_until(async { stopped.await.unwrap() }).await;
+    let meanwhile = async {
+        slow.asked(2).await;
+        advance(lab.config.limits.request_timeout).await;
+        stop.send(()).unwrap();
+        slow.permits.add_permits(2);
+    };
+    let record = holder.control(&["record", "slow.example"]);
+    let (answer, ()) = tokio::join!(served.post(&record), meanwhile);
+    assert_eq!(answer, (200, json!({"status": "recorded"})));
+    assert_eq!(served.task.take().unwrap().await.unwrap(), Ok(()));
 }
 
 #[tokio::test(start_paused = true)]

@@ -31,7 +31,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UnixListener},
-    sync::OwnedMutexGuard,
+    sync::{OwnedMutexGuard, watch},
     time::{Instant, MissedTickBehavior, interval, sleep, timeout, timeout_at},
 };
 use tokio_rustls::{
@@ -193,9 +193,9 @@ impl InventoryStatus {
 #[derive(Default)]
 pub struct Operations {
     tls_reload_failed: AtomicBool,
-    backup_status: Mutex<Option<bool>>,
-    newest_status: Mutex<Option<bool>>,
-    resolver_status: Mutex<Option<bool>>,
+    backup_status: watch::Sender<Option<bool>>,
+    newest_status: watch::Sender<Option<bool>>,
+    resolver_status: watch::Sender<Option<bool>>,
     copied: Arc<Mutex<Copied>>,
     /// Held by whoever writes `newest.json`.
     pub newest_turn: Arc<tokio::sync::Mutex<()>>,
@@ -288,7 +288,7 @@ impl<B: Invoices> Relay<B> {
             && tls_valid
             && interfaces
             && matches!(inventory, InventoryStatus::Current | InventoryStatus::Expiring);
-        let copies = [&self.operations.backup_status, &self.operations.newest_status].map(|s| *held(s));
+        let copies = [&self.operations.backup_status, &self.operations.newest_status].map(|s| *s.borrow());
         let copies = match copies {
             _ if copies.contains(&Some(false)) => "failed",
             [Some(true), Some(true)] => "ok",
@@ -315,7 +315,7 @@ impl<B: Invoices> Relay<B> {
             "copies": copies,
             "inventory": inventory.message(self.limits.inventory_warning),
             "interfaces": if interfaces { "ok" } else { "unavailable" },
-            "resolver": match *held(&self.operations.resolver_status) {
+            "resolver": match *self.operations.resolver_status.borrow() {
                 Some(true) => "ok",
                 Some(false) => "unavailable",
                 None => "pending",
@@ -364,7 +364,7 @@ impl<B: Invoices> Relay<B> {
         loop {
             tick.tick().await;
             let answers = dns::answers(self.machine.resolver).await;
-            *held(&self.operations.resolver_status) = Some(answers);
+            self.operations.resolver_status.send_replace(Some(answers));
         }
     }
 
@@ -517,7 +517,7 @@ impl<B: Invoices> Relay<B> {
         loop {
             changes.borrow_and_update();
             let ok = timeout(self.limits.copy_timeout, self.write_newest(|_| false)).await == Ok(true);
-            *held(&self.operations.newest_status) = Some(ok);
+            self.operations.newest_status.send_replace(Some(ok));
             tokio::select! {
                 _ = changes.changed() => {}
                 _ = sleep(self.limits.maintenance_poll), if !ok => {}
@@ -550,7 +550,7 @@ impl<B: Invoices> Relay<B> {
         loop {
             tick.tick().await;
             let ok = self.copy().await.is_ok();
-            *held(&self.operations.backup_status) = Some(ok);
+            self.operations.backup_status.send_replace(Some(ok));
         }
     }
 }
@@ -634,10 +634,8 @@ mod tests {
         let (code, report) = health();
         assert_eq!((code, &report["sales"], &report["copies"]), (200, &json!("open"), &json!("pending")));
         // Both kinds of copies count.
-        let settled = async |status: &Mutex<Option<bool>>, wanted: bool| {
-            while *held(status) != Some(wanted) {
-                sleep(Duration::from_millis(1)).await;
-            }
+        let settled = async |status: &watch::Sender<Option<bool>>, wanted: bool| {
+            status.subscribe().wait_for(|status| *status == Some(wanted)).await.unwrap();
         };
         let (kept, newest) = (&relay.operations.backup_status, &relay.operations.newest_status);
         tokio::select! { _ = relay.backup() => {}, _ = settled(kept, true) => {} }
@@ -687,12 +685,8 @@ mod tests {
             lab.world.resolver = resolver(&[("", answer)]).await;
             let relay = lab.relay(Node::default());
             let tls = RotatingTls::new(&lab.config.tls, &lab.config.url, Some(&lab.world.trust)).unwrap();
-            let asked = async {
-                while held(&relay.operations.resolver_status).is_none() {
-                    sleep(Duration::from_millis(1)).await;
-                }
-            };
-            tokio::select! { _ = relay.watch_resolver() => {}, _ = asked => {} }
+            let mut status = relay.operations.resolver_status.subscribe();
+            tokio::select! { _ = relay.watch_resolver() => {}, _ = status.changed() => {} }
             let (code, report) = relay.health_details(&tls);
             assert_eq!((code, &report["resolver"]), (200, &json!(wanted)));
         }
