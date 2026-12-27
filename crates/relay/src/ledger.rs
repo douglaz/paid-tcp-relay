@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -311,14 +311,26 @@ pub fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, ()
     if !path.try_exists().map_err(|_| ())? {
         return Ok(None);
     }
-    serde_json::from_reader(crate::config::owner_only(path).map_err(|_| ())?).map(Some).map_err(|_| ())
+    get(crate::config::owner_only(path).map_err(|_| ())?).map(Some)
+}
+
+/// Reads a file in one piece, however many records it has.
+fn get<T: serde::de::DeserializeOwned>(mut file: impl Read) -> Result<T, ()> {
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|_| ())?;
+    serde_json::from_slice(&bytes).map_err(|_| ())
+}
+
+/// Writes one in one piece.
+fn put(mut file: impl Write, data: &impl Serialize) -> Result<(), ()> {
+    file.write_all(&serde_json::to_vec(data).map_err(|_| ())?).map_err(|_| ())
 }
 
 pub fn replace(dir: &Path, name: &str, data: &impl Serialize) -> Result<(), ()> {
     let tmp = dir.join(format!("{name}.new"));
-    let mut file =
+    let file =
         File::options().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(|_| ())?;
-    file.write_all(&serde_json::to_vec(data).map_err(|_| ())?).map_err(|_| ())?;
+    put(&file, data)?;
     file.sync_all().map_err(|_| ())?;
     fs::rename(tmp, dir.join(name)).map_err(|_| ())
 }
@@ -559,6 +571,36 @@ mod tests {
         write_private(&lab.config.paid.backup_dir.join(NEWEST), "{");
         write_private(&lab.config.paid.backup_dir.join("ledger-00000000000000000001.json"), "{");
         assert_eq!(lab.config.check_state(), Err(LOST.into()));
+    }
+
+    #[test]
+    fn a_file_is_written_and_read_in_one_piece_however_many_records_it_has() {
+        struct Counted<T>(T, usize);
+        impl Write for Counted<Vec<u8>> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Read for Counted<&[u8]> {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                self.0.read(bytes)
+            }
+        }
+        for records in [1, 1000] {
+            let book: Book = (0..records).map(|n| (format!("{n:064x}"), Pass::default())).collect();
+            let mut file = Counted(Vec::new(), 0);
+            put(&mut file, &book).unwrap();
+            assert_eq!(file.1, 1);
+            let mut stored = Counted(file.0.as_slice(), 0);
+            assert_eq!(get::<Book>(&mut stored), Ok(book));
+            // The buffer grows a few times when nobody says how long the file is.
+            assert!(stored.1 < 40, "{}", stored.1);
+        }
     }
 
     #[test]
