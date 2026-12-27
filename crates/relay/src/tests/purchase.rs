@@ -722,23 +722,62 @@ async fn the_destinations_of_an_ended_pass_go_and_its_end_stays() {
     relay.administer(Admin::Remove { pass: keys[0].clone(), host: "1.1.1.1".into() }).await.unwrap();
     relay.revoke(&keys[1]).await.unwrap();
     let hosts = || keys.each_ref().map(|key| held(&relay.state).records.passes[key].hosts.len());
-    let mut round = Round::default();
-    let mut at = async |time: u64| {
+    let at = async |time: u64, block: u64| {
         lab.world.now.store(time, Relaxed);
-        relay.tidy_once(&mut round).await.unwrap();
+        relay.invoices.block.store(block, Relaxed);
+        for _ in 0..3 {
+            relay.tidy_once(&mut Round::default()).await.unwrap();
+        }
         hosts()
     };
     let due = NOW + 86400 + relay.limits.ended_hosts.as_secs();
-    assert_eq!(at(due - 1).await, [1, 1, 1]);
-    // A clock that is wrong for one round takes nothing.
-    assert_eq!(at(due + 1000 * 86400).await, [1, 1, 1]);
-    assert_eq!(at(due - 1).await, [1, 1, 1]);
-    assert_eq!(at(due).await, [1, 1, 1]);
-    assert_eq!(at(due).await, [0, 0, 1]);
+    assert_eq!(at(due - 1, due).await, [1, 1, 1]);
+    // A clock that is wrong takes nothing, however long, as long as the newest block does not say the same.
+    for block in [due - 1, 0] {
+        assert_eq!(at(due + 1000 * 86400, block).await, [1, 1, 1]);
+    }
+    relay.invoices.silent.store(true, Relaxed);
+    assert_eq!(at(due + 1000 * 86400, due + 1000 * 86400).await, [1, 1, 1]);
+    relay.invoices.silent.store(false, Relaxed);
+    assert_eq!(at(due, due + 1000 * 86400).await, [0, 0, 1]);
     for (key, status) in keys.iter().zip(["expired", "revoked", "active"]) {
         assert_eq!(relay.purchase(key, true, VISITOR).await.unwrap().1["status"], status);
     }
     assert!(held(&relay.state).is_removed(&keys[0], "1.1.1.1"));
+}
+
+#[tokio::test]
+async fn no_copy_brings_a_row_back_while_its_removal_is_being_stored() {
+    let lab = Lab::new();
+    let mut relay = lab.relay(Node::default());
+    relay.reconcile_once().await.unwrap();
+    let [gone, other] = [1, 2].map(|n| Signer::new(n).public());
+    relay.update(&other, |_, _| Ok(pass(&[HOST]))).await.unwrap();
+    assert_eq!(relay.purchase(&gone, true, VISITOR).await.unwrap().0, 402);
+    relay.invoices.answers(Ok(Some(0)));
+    relay.purchase(&gone, false, VISITOR).await.unwrap();
+    let copied = || {
+        let last: Newest = load(&lab.config.paid.backup_dir.join(NEWEST)).unwrap().unwrap();
+        last.passes.contains_key(&gone)
+    };
+    assert!(relay.changes_copied().await && copied());
+    // Opening this for writing waits until somebody reads.
+    let pipe = lab.state("passes.json.new");
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    relay.limits.ledger_timeout = Duration::from_millis(50);
+    assert!(relay.tidy_once(&mut Round::default()).await.is_err());
+    // The state still has the row, and whoever makes a copy now waits.
+    let _ = tokio::time::timeout(Duration::from_millis(100), relay.follow_changes()).await;
+    let seen = (held(&relay.state).records.passes.contains_key(&gone), copied());
+    tokio::task::spawn_blocking(|| fs::read(pipe)).await.unwrap().unwrap();
+    assert_eq!(seen, (true, false));
+    // The write ended in a failure, because a pipe cannot be synced, and the copies go on.
+    let until = async {
+        while !copied() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! { _ = relay.follow_changes() => {}, _ = until => {} }
 }
 
 #[tokio::test]
@@ -790,8 +829,8 @@ async fn a_refusal_is_acknowledged_only_once_the_copy_volume_holds_it() {
 struct Interrupted(AtomicUsize, Node);
 
 impl Invoices for Interrupted {
-    async fn verify(&self) -> Result<(), InvoiceError> {
-        Ok(())
+    async fn verify(&self) -> Result<u64, InvoiceError> {
+        self.1.verify().await
     }
 
     async fn issue(&self, sats: u64) -> Result<(String, String), InvoiceError> {

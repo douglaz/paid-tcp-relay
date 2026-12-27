@@ -22,7 +22,9 @@ use tokio_rustls::{
 
 /// The node that sells the passes' invoices.
 pub trait Invoices: Send + Sync {
-    async fn verify(&self) -> Result<(), InvoiceError>;
+    /// Checks that it is the expected one. Returns the time of the newest block it knows, in Unix seconds; 0 if it
+    /// names none.
+    async fn verify(&self) -> Result<u64, InvoiceError>;
     /// A new invoice: its payment hash and its text.
     async fn issue(&self, sats: u64) -> Result<(String, String), InvoiceError>;
     /// When an invoice was paid, in Unix seconds; 0 when it ended unpaid, `None` while it can still be
@@ -106,6 +108,8 @@ struct Empty {}
 struct Node {
     #[prost(string, tag = "1")]
     identity_pubkey: String,
+    #[prost(int64, tag = "13")]
+    best_header_timestamp: i64,
 }
 
 #[derive(Clone, Message)]
@@ -240,7 +244,7 @@ impl Lnd {
 
     async fn checked<R>(
         &self,
-        call: impl AsyncFnOnce(h2::client::SendRequest<Bytes>) -> Result<R, InvoiceError>,
+        call: impl AsyncFnOnce(h2::client::SendRequest<Bytes>, Node) -> Result<R, InvoiceError>,
     ) -> Result<R, InvoiceError> {
         let mut verified = false;
         let result = timeout(self.patience, async {
@@ -261,7 +265,7 @@ impl Lnd {
                     return Err(WrongNode);
                 }
                 verified = true;
-                call(sender).await
+                call(sender, node).await
             };
             tokio::select! {
                 biased;
@@ -386,8 +390,8 @@ impl Lnd {
 }
 
 impl Invoices for Lnd {
-    async fn verify(&self) -> Result<(), InvoiceError> {
-        self.checked(async |_| Ok(())).await
+    async fn verify(&self) -> Result<u64, InvoiceError> {
+        self.checked(async |_, node| Ok(node.best_header_timestamp.try_into().unwrap_or(0))).await
     }
 
     async fn issue(&self, sats: u64) -> Result<(String, String), InvoiceError> {
@@ -396,7 +400,7 @@ impl Invoices for Lnd {
             expiry: self.invoice_lifetime.as_secs() as i64,
             memo: "paid-tcp-relay pass".into(),
         };
-        self.checked(async |sender| {
+        self.checked(async |sender, _| {
             let issued: Issued = self.unary(sender.clone(), "AddInvoice", invoice).await?;
             let payment = issued.payment_request;
             if issued.r_hash.len() != 32
@@ -414,7 +418,7 @@ impl Invoices for Lnd {
 
     async fn settlement(&self, hash: &str, sats: u64, payment: &str) -> Result<Option<u64>, InvoiceError> {
         let r_hash = HEXLOWER.decode(hash.as_bytes()).map_err(|_| InvoiceError::Invalid)?;
-        let v = self.checked(async |sender| self.lookup(sender, &r_hash, sats, payment).await).await?;
+        let v = self.checked(async |sender, _| self.lookup(sender, &r_hash, sats, payment).await).await?;
         match v.state {
             0 | 3 => Ok(None),
             2 => Ok(Some(0)),
@@ -427,7 +431,7 @@ impl Invoices for Lnd {
 
     async fn ended(&self, hash: &str) -> Result<bool, InvoiceError> {
         let r_hash = HEXLOWER.decode(hash.as_bytes()).map_err(|_| InvoiceError::Invalid)?;
-        Ok(self.checked(async |sender| self.status(sender, &r_hash).await).await?.state == 2)
+        Ok(self.checked(async |sender, _| self.status(sender, &r_hash).await).await?.state == 2)
     }
 }
 
@@ -483,7 +487,7 @@ pub mod tests {
                     OtherIdentity => OTHER.into(),
                     _ => IDENTITY.into(),
                 };
-                frame(Node { identity_pubkey })
+                frame(Node { identity_pubkey, best_header_timestamp: NOW as i64 })
             }
             "/lnrpc.Lightning/AddInvoice" => {
                 let request = NewInvoice::decode(&data[5..]).unwrap();
@@ -606,6 +610,11 @@ pub mod tests {
             let calls = std::mem::take(&mut *peer.calls.lock().unwrap());
             calls.iter().map(|call| call.rsplit('/').next().unwrap().to_owned()).collect()
         };
+        assert_eq!(client.verify().await, Ok(NOW));
+        // LND's number for the field, which the peer here would not contradict.
+        let node = Node { identity_pubkey: String::new(), best_header_timestamp: 1 };
+        assert_eq!(node.encode_to_vec(), [13 << 3, 1]);
+        methods();
         let (hash, text) = client.issue(5000).await.unwrap();
         assert_eq!(hash, "01".repeat(32));
         assert_eq!(client.settlement(&hash, 5000, &text).await, Ok(None));

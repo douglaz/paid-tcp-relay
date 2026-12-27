@@ -17,7 +17,7 @@ use crate::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs::File,
     io::Read,
     net::SocketAddr,
@@ -215,8 +215,6 @@ struct Copied {
 pub struct Round {
     /// The payment hashes of which the node did not say that they ended unpaid. It is not asked again.
     kept: BTreeSet<String>,
-    /// The keys whose destinations were due to go.
-    over: BTreeSet<String>,
 }
 
 impl Operations {
@@ -479,30 +477,32 @@ impl<B: Invoices> Relay<B> {
         old.truncate(records.passes.len() - 1.min(records.passes.len()));
         let forgotten = !old.is_empty();
 
-        // The destinations of a pass that ended a while ago. The clock has to say so in two rounds, because a
-        // pass goes on when a clock that was wrong is set right.
+        // The destinations of a pass that ended a while ago. They do not come back, but a pass goes on when a clock
+        // that was wrong is set right. So the newest block has to be that late, too.
         let kept_for = self.limits.ended_hosts.as_secs();
-        let over = |pass: &Pass| pass.began() && pass.expires.saturating_add(kept_for) <= self.now();
-        let over = records.passes.iter().filter(|(_, pass)| !pass.hosts.is_empty() && over(pass));
-        let over: BTreeMap<_, _> = over.collect();
-        for (key, pass) in over.iter().filter(|(key, _)| round.over.contains(**key)) {
-            let left = Some(Pass { hosts: BTreeSet::new(), ..(*pass).clone() });
-            old.push(Tidied { key: (*key).clone(), was: (*pass).clone(), left });
+        let over = |pass: &Pass, now: u64| {
+            !pass.hosts.is_empty() && pass.began() && pass.expires.saturating_add(kept_for) <= now
+        };
+        let now = self.now();
+        if records.passes.values().any(|pass| over(pass, now)) {
+            let now = now.min(self.newest_block().await.unwrap_or(0));
+            for (key, pass) in records.passes.iter().filter(|(_, pass)| over(pass, now)) {
+                let left = Some(Pass { hosts: BTreeSet::new(), ..pass.clone() });
+                old.push(Tidied { key: key.clone(), was: pass.clone(), left });
+            }
         }
-        round.over = over.into_keys().cloned().collect();
         if old.is_empty() {
             return Ok(());
         }
         let old = Arc::new(old);
-        // `newest.json` lets a row go first, so that the state never lacks one that the copy has.
+        // `newest.json` lets a row go first, so that the state never lacks one that the copy has. The write of the
+        // state keeps the turn to its end, however long that takes, so that no copy puts the row back before.
         let mut turn = self.operations.newest_turn.clone().lock_owned().await;
         if forgotten {
             let old = old.clone();
             turn = self.put_newest(turn, move |records| records.tidy(&old)).await?;
         }
-        let stored = self.store(&self.writer().await?, Edit::Tidy(old)).await;
-        drop(turn);
-        stored
+        self.store(&self.writer().await?.after(turn), Edit::Tidy(old)).await
     }
 
     /// Keeps `newest.json` at the last change. What fails is tried again.

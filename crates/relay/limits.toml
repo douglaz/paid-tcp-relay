@@ -62,7 +62,8 @@ keepalive_probes = 6
 resolver_poll = "1m"                # how often readiness asks whether the resolver answers
 maintenance_poll = "5s"             # how often the certificate and the inventory are read again
 tidy_interval = "10m"               # how often old records are looked through
-ended_hosts = "7d"                  # how long after its expiry a pass that ended keeps its destinations
+ended_hosts = "7d"                  # how long after its expiry a pass that ended keeps its destinations; the
+                                    # newest block of the Lightning node has to be that late, too
 inventory_warning = "14d"           # how long before its end an inventory is reported
 ledger_timeout = "2s"               # how long a request waits for its change to be stored; sales pause then
 copy_timeout = "1s"                 # how long an invoice or a revocation waits for its copy

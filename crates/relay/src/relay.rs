@@ -157,7 +157,16 @@ pub enum NodeState {
 /// worker of a change shares it.
 pub struct Writer {
     turn: Arc<OwnedMutexGuard<()>>,
+    /// The turn of `newest.json`, for a change that was made there first. No copy may be made before the state has
+    /// it as well.
+    copy: Option<Arc<OwnedMutexGuard<()>>>,
     until: Instant,
+}
+
+impl Writer {
+    pub fn after(self, copy: OwnedMutexGuard<()>) -> Self {
+        Self { copy: Some(copy.into()), ..self }
+    }
 }
 
 /// Replaces one file of the ledger, and only then lets the change count. When the replacement cannot be made, the
@@ -299,18 +308,18 @@ impl<B: Invoices> Relay<B> {
     pub async fn writer(&self) -> Result<Writer, ()> {
         let until = Instant::now() + self.limits.ledger_timeout;
         let turn = timeout_at(until, self.writing.clone().lock_owned()).await.map_err(|_| ())?;
-        held(&self.state).durable.then(|| Writer { turn: Arc::new(turn), until }).ok_or(())
+        held(&self.state).durable.then(|| Writer { turn: turn.into(), copy: None, until }).ok_or(())
     }
 
     /// Makes one change of the ledger, and returns once it is durable. A worker writes it, so that a slow volume
     /// holds up no connection. The change goes on, and counts, even if nobody waits for its end.
     pub async fn store(&self, writer: &Writer, edit: Edit) -> Result<(), ()> {
-        let (turn, state) = (writer.turn.clone(), self.state.clone());
+        let (turns, state) = ((writer.turn.clone(), writer.copy.clone()), self.state.clone());
         let (dir, directory) = (self.config.state_dir.clone(), self.directory.clone());
         let trim = self.operations.copied_since_start();
         held(&self.state).writing = Some(Instant::now());
         let written = tokio::task::spawn_blocking(move || {
-            let _turn = turn;
+            let _turns = turns;
             let result = write(&state, &dir, &directory, edit, trim);
             held(&state).writing = None;
             result
@@ -427,9 +436,14 @@ impl<B: Invoices> Relay<B> {
         *self.node.borrow() == NodeState::WrongNode
     }
 
+    /// Checks the node, and returns the time of the newest block it knows; 0 if it names none.
+    pub async fn newest_block(&self) -> Result<u64, ()> {
+        self.invoice_result(self.asking().await.verify().await)
+    }
+
     pub async fn reconcile_once(&self) -> Result<(), ()> {
         let mut observed = self.node.subscribe();
-        self.invoice_result(self.asking().await.verify().await)?;
+        self.newest_block().await?;
         {
             // A failure that came meanwhile wins over this answer.
             let state = held(&self.state);

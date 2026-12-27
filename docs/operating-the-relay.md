@@ -337,8 +337,10 @@ Two things go away by themselves:
 - **The row of a key whose invoice ended unpaid.** It goes once the node reports the invoice as cancelled. A row stays
   for good when its key ever had a pass, or when the node does not know the invoice. The last row of all stays too,
   because the program takes an empty file for a lost one.
-- **The destinations of a pass that ended**, `ended_hosts` after its expiry, revoked or not. The pass stays on record
-  as ended, and its key never gets another one (`PAS-11`). The copies hold the destinations until they are replaced.
+- **The destinations of a pass that ended**, `ended_hosts` after its expiry, revoked or not. The newest block that the
+  Lightning node knows has to be that late as well, so a wrong clock alone removes none, and while the node does not
+  answer they stay. The pass stays on record as ended, and its key never gets another one (`PAS-11`). The copies hold
+  the destinations until they are replaced.
 
 The program writes three kinds of copies to `backup_dir`:
 

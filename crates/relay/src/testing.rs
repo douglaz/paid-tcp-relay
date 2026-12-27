@@ -30,6 +30,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
@@ -116,7 +117,7 @@ pub fn vacated(state_dir: &Path) {
             // For every copy of this one, too.
             return dir.unlock().unwrap();
         }
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -199,7 +200,7 @@ impl Lab {
         config.listen = (Ipv4Addr::LOCALHOST, 0).into();
         config.paid.readiness_listen = (Ipv4Addr::LOCALHOST, 0).into();
         // A test changes the node's answer and asks again at once.
-        config.limits.answer_reuse = std::time::Duration::ZERO;
+        config.limits.answer_reuse = Duration::ZERO;
         let world = World {
             now: Arc::new(NOW.into()),
             interfaces: Arc::new(Mutex::new(Some(vec!["8.8.4.4".parse().unwrap()]))),
@@ -253,6 +254,12 @@ pub struct Node {
     /// Whether it makes no invoice now.
     pub failing: AtomicBool,
     pub answer: Mutex<Result<Option<u64>, InvoiceError>>,
+    /// How long it takes for an answer.
+    pub delay: Mutex<Duration>,
+    /// The time of the newest block it knows.
+    pub block: AtomicU64,
+    /// Whether it leaves the question who it is without an answer.
+    pub silent: AtomicBool,
     /// When it was asked about an invoice.
     pub asked: Mutex<Vec<tokio::time::Instant>>,
 }
@@ -263,6 +270,9 @@ impl Default for Node {
             issued: AtomicUsize::new(0),
             failing: false.into(),
             answer: Mutex::new(Ok(None)),
+            delay: Mutex::default(),
+            block: NOW.into(),
+            silent: false.into(),
             asked: Mutex::default(),
         }
     }
@@ -276,14 +286,26 @@ impl Node {
     pub fn answers(&self, answer: Result<Option<u64>, InvoiceError>) {
         *self.answer.lock().unwrap() = answer;
     }
+
+    async fn takes_its_time(&self) {
+        let delay = *self.delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
 }
 
 impl Invoices for Node {
-    async fn verify(&self) -> Result<(), InvoiceError> {
-        Ok(())
+    async fn verify(&self) -> Result<u64, InvoiceError> {
+        self.takes_its_time().await;
+        match self.silent.load(Relaxed) {
+            true => Err(InvoiceError::Unavailable),
+            false => Ok(self.block.load(Relaxed)),
+        }
     }
 
     async fn issue(&self, _: u64) -> Result<(String, String), InvoiceError> {
+        self.takes_its_time().await;
         if self.failing.load(Relaxed) {
             return Err(InvoiceError::Invalid);
         }
@@ -294,6 +316,7 @@ impl Invoices for Node {
     async fn settlement(&self, _: &str, _: u64, _: &str) -> Result<Option<u64>, InvoiceError> {
         let answer = *self.answer.lock().unwrap();
         self.asked.lock().unwrap().push(tokio::time::Instant::now());
+        self.takes_its_time().await;
         // On its way, for as long as a test polls nothing.
         tokio::task::yield_now().await;
         answer
