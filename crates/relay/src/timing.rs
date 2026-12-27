@@ -49,6 +49,7 @@ pub struct Limits {
     pub invoice_lifetime: Duration,
     pub active_passes: usize,
     pub max_pending: usize,
+    pub pending_reserve: usize,
     #[serde(deserialize_with = "duration")]
     pub settlement_poll: Duration,
     #[serde(deserialize_with = "duration")]
@@ -66,9 +67,11 @@ pub struct Limits {
     pub request_timeout: Duration,
     pub request_max_bytes: usize,
     pub visitor_connections: usize,
+    pub network_connections: usize,
     #[serde(deserialize_with = "duration")]
     pub visitor_window: Duration,
     pub visitor_purchases: usize,
+    pub network_purchases: usize,
     #[serde(deserialize_with = "duration")]
     pub purchase_window: Duration,
     pub visitor_entries: usize,
@@ -121,7 +124,8 @@ impl Limits {
         let defaults = include_str!("../limits.toml");
         let mut table =
             toml::from_str::<Defaults>(defaults).expect("the compiled-in limits are sound").limits;
-        let chosen = changes.contains_key("active_passes");
+        let [passes_chosen, reserve_chosen] =
+            ["active_passes", "pending_reserve"].map(|name| changes.contains_key(name));
         for (name, value) in changes {
             let Some(default) = table.get(&name) else {
                 return Err(format!("limits.{name} is not a limit of this program"));
@@ -150,9 +154,16 @@ impl Limits {
                         and that below total_connections"
                 .into());
         }
-        // Every pass has to find a tunnel free. The default gives way to fewer tunnels, a choice does not.
+        // A default gives way to what the operator chose, and a choice does not.
+        if limits.pending_reserve >= limits.max_pending {
+            if reserve_chosen {
+                return Err("limits.pending_reserve must be below max_pending".into());
+            }
+            limits.pending_reserve = limits.max_pending / 4;
+        }
+        // Every pass has to find a tunnel free.
         if limits.active_passes > limits.tunnels() {
-            if chosen {
+            if passes_chosen {
                 return Err(format!(
                     "limits.active_passes must be at most {}, the number of tunnels",
                     limits.tunnels()
@@ -211,6 +222,10 @@ mod tests {
         assert_eq!((limits.total_connections, limits.inventory_warning.as_secs()), (128, 1_209_600));
         assert_eq!((limits.active_passes, with("active_passes = 96").ok().unwrap().active_passes), (64, 96));
         assert_eq!(with("total_connections = 40").ok().unwrap().active_passes, 8);
+        assert_eq!(
+            (limits.pending_reserve, with("max_pending = 256").ok().unwrap().pending_reserve),
+            (512, 64)
+        );
         for (text, wanted) in [
             ("sessions = 3", "limits.sessions is not a limit"),
             ("window_cap = 900", "limits.window_cap is not a limit"),
@@ -227,6 +242,7 @@ mod tests {
             ("unauthenticated_reserve = 32", "unauthenticated_reserve must be below"),
             ("total_connections = 32", "and that below total_connections"),
             ("active_passes = 97", "limits.active_passes must be at most 96"),
+            ("max_pending = 256\npending_reserve = 256", "limits.pending_reserve must be below"),
         ] {
             let error = with(text).err().unwrap();
             assert!(error.contains(wanted), "{text}: {error}");

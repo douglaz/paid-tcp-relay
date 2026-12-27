@@ -72,10 +72,11 @@ impl<B: Invoices> Relay<B> {
                 }
                 let waiting = state.records.passes.values().filter_map(|pass| pass.pending.as_ref());
                 let waiting = waiting.filter(|quote| !state.unknown.contains(&quote.hash)).count();
-                if state.issuing.len() + waiting >= self.limits.max_pending || !self.vacancy(&state) {
+                let waiting = waiting + state.issuing.len();
+                if waiting >= self.limits.max_pending || !self.vacancy(&state) {
                     return Ok(unavailable("sales-paused"));
                 }
-                if !self.usage.purchase(visitor) {
+                if !self.usage.purchase(visitor, waiting) {
                     return Ok(unavailable("purchase-limit"));
                 }
                 state.issuing.insert(key.to_owned());

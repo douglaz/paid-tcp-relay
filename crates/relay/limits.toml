@@ -8,7 +8,9 @@
 # Sales
 invoice_lifetime = "15m"            # how long a new invoice can be paid
 active_passes = 64                  # passes that are active or can still become so; at this many, sales pause
-max_pending = 256                   # invoices waiting for payment; at this many, no new one is made
+max_pending = 2048                  # invoices waiting for payment; at this many, no new one is made
+pending_reserve = 512               # the last of these places, only for networks that asked for none within
+                                    # purchase_window
 settlement_poll = "10s"             # how often each of them is looked up at the node
 node_timeout = "4s"                 # one exchange with the Lightning node
 
@@ -24,12 +26,17 @@ handshake_timeout = "5s"            # the TLS handshake; also one exchange on a 
 request_timeout = "10s"             # the HTTP request, up to its answer or the upgrade
 request_max_bytes = 16384           # the head of that request
 
-# Visitors. A visitor is one IPv4 address or one IPv6 /64.
+# Visitors. A visitor is one IPv4 address or one IPv6 /64. The network around it is the IPv4 /24 or the
+# IPv6 /48.
 visitor_connections = 240           # per visitor_window
+network_connections = 960           # the same for a whole IPv6 network
 visitor_window = "60s"
 visitor_purchases = 10              # new invoices, per purchase_window
-purchase_window = "10m"
-visitor_entries = 8192              # visitors remembered at once
+network_purchases = 40              # the same for a whole network
+purchase_window = "20m"             # longer than invoice_lifetime, so that no network holds two places of
+                                    # pending_reserve
+visitor_entries = 8192              # visitors, and networks, remembered at once; the others share one count,
+                                    # which goes up to this number
 lookups_per_pass = 2                # names looked up at once for one pass; the next one waits
 paced_destinations = 16384          # pass budgets kept at once (DST-3)
 

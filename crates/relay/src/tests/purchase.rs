@@ -111,22 +111,29 @@ async fn sales_stop_without_touching_what_was_bought() {
 #[tokio::test]
 async fn too_many_purchases_are_refused() {
     let mut lab = Lab::new();
-    lab.config.limits.max_pending = 2;
-    lab.config.limits.visitor_purchases = 1;
+    let limits = &mut lab.config.limits;
+    (limits.max_pending, limits.pending_reserve) = (4, 1);
+    (limits.visitor_purchases, limits.network_purchases) = (1, 3);
     let relay = lab.relay(Node::default());
     relay.reconcile_once().await.unwrap();
-    let buy = async |n: u8, visitor: u8| {
-        relay.purchase(&Signer::new(n).public(), true, [192, 0, 2, visitor].into()).await.unwrap().1
+    let buy = async |n: u8, [network, visitor]: [u8; 2]| {
+        relay.purchase(&Signer::new(n).public(), true, [192, 0, network, visitor].into()).await.unwrap().1
     };
-    assert_eq!(buy(1, 1).await["status"], "pending");
-    assert_eq!(buy(2, 1).await["reason"], "purchase-limit");
-    assert_eq!(buy(2, 2).await["status"], "pending");
-    assert_eq!(buy(3, 3).await["reason"], "sales-paused");
+    assert_eq!(buy(1, [2, 1]).await["status"], "pending");
+    assert_eq!(buy(2, [2, 1]).await["reason"], "purchase-limit");
+    assert_eq!(buy(2, [2, 2]).await["status"], "pending");
+    assert_eq!(buy(3, [3, 1]).await["status"], "pending");
+    // The last place is for a network that asked for none yet.
+    for network in [2, 3] {
+        assert_eq!(buy(4, [network, 3]).await["reason"], "purchase-limit");
+    }
+    assert_eq!(buy(4, [4, 1]).await["status"], "pending");
+    assert_eq!(buy(5, [5, 1]).await["reason"], "sales-paused");
     // A quote the node lost is the operator's to settle and takes no buyer's place.
     relay.invoices.answers(Err(InvoiceError::Missing));
     relay.reconcile_once().await.unwrap();
     relay.invoices.answers(Ok(None));
-    assert_eq!(buy(3, 3).await["status"], "pending");
+    assert_eq!(buy(5, [5, 1]).await["status"], "pending");
 }
 
 #[tokio::test]
