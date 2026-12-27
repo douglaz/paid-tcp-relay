@@ -194,29 +194,56 @@ and counts once it is stored. Until then nothing is sold.
 
 ## Operator commands
 
-Run these on the relay's machine, as its user, in a terminal. Each asks for what it needs, so that nothing ends
-up in a shell history. `Applied.` means that the running relay has the change and has stored it (`PAS-10`).
-
-`revoke`, `remove` and `block` take effect at once, and are `Applied.` only when `newest.json` holds them as well. If
-that copy cannot be written in time, the command says that the change is in force and asks you to repeat it. Do so
-until it is `Applied.`: a restore before then would undo the change. A holder's own `revoke` is refused in that case,
-although the pass has ended, and can be repeated too.
+Run these on the relay's machine, as its user. `Applied.` means that the running relay has the change and has stored
+it (`PAS-10`).
 
 ```sh
 paid-tcp-relay admin --config paid.toml --action ACTION
 ```
 
-| Action | Effect |
-|---|---|
-| `find` | lists the passes that hold a destination |
-| `revoke` | retires a pass and ends its tunnels; its key is answered `revoked` from then on (`PAS-9`) |
-| `remove` | takes one destination off one pass and ends its tunnels there (`PAS-9`); the pass cannot record it again |
-| `allow` | lets that pass record that destination again |
-| `block` | refuses a destination, name or address, to every pass and ends the tunnels to it |
-| `unknown` | lists quotes whose invoice the node does not know |
-| `settle-paid`, `settle-unpaid` | decides such a quote |
+At a terminal each asks for what it needs. A script gives the values in the order of the table on standard input, one
+on each line, or as options. Options end up in process lists, and at a terminal in the shell history.
 
-`find` reads the passes. It cannot tell whether or when anyone connected.
+```sh
+printf '%s\n' "$key" "$host" | paid-tcp-relay admin --config paid.toml --action remove
+```
+
+| Action | Values | Effect |
+|---|---|---|
+| `find` | `--destination` | lists the passes that hold a destination |
+| `revoke` | `--key` | retires a pass and ends its tunnels; its key is answered `revoked` from then on, for good (`PAS-9`) |
+| `give` | `--key`, `--hash`, `--until` | gives a key a pass until that time (`PAS-6`), for an invoice that was paid and whose record was lost |
+| `block` | `--destination` | refuses a destination, name or address, to every pass and ends the tunnels to it |
+| `unblock` | `--destination` | takes a block back |
+| `remove` | `--key`, `--destination` | takes one destination off one pass and ends its tunnels there (`PAS-9`); the pass cannot record it again |
+| `allow` | `--key`, `--destination` | lets that pass record that destination again |
+| `unknown` | | lists quotes whose invoice the node does not know |
+| `settle-paid` | `--hash`, `--paid-at` | decides such a quote: paid at that time |
+| `settle-unpaid` | `--hash` | decides such a quote: never paid |
+
+A `--key` is the public half of a relay key and a `--hash` a payment hash, both as 64 lowercase hex digits. Times are in
+Unix seconds. `find` reads the passes. It cannot tell whether or when anyone connected.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | done |
+| 2 | a value or an option is wrong or missing |
+| 3 | the relay has no pass of that key, or no quote for that payment hash |
+| 4 | the pass does not hold that destination, or it was not removed or blocked |
+| 5 | the key has an open quote |
+| 6 | no relay can be reached |
+| 7 | the change is not stored, or it is not known whether it is: repeat the command |
+| 8 | the change is in force, but `newest.json` does not hold it yet: repeat the command |
+| 9 | the relay's records speak against it, as the message says |
+
+`give` refuses a payment hash that the ledger holds for another key, and a key that ever had a pass (`PAS-11`). It
+refuses as well when no tunnel is left for one more pass. It goes beyond `active_passes`, and sales then pause for
+longer. While the relay has a quote for the invoice, use `settle-paid` instead.
+
+`revoke`, `give`, `remove` and `block` take effect at once, and are `Applied.` only when `newest.json` holds them as well. If
+that copy cannot be written in time, the command says that the change is in force and asks you to repeat it. Do so
+until it is `Applied.`: a restore before then would undo the change. A holder's own `revoke` is refused in that case,
+although the pass has ended, and can be repeated too.
 
 ## Payments that need a decision
 
@@ -248,7 +275,7 @@ The state directory holds these files:
 | File | Content |
 |---|---|
 | `passes.json` | the passes and the open quotes |
-| `blocked.json` | the blocked destinations |
+| `blocked.json` | the blocked destinations; `0.0.0.0`, which is refused anyway, once every block was taken back |
 | `removed.json` | the destinations taken off single passes |
 | `missing.json` | the payment hashes of invoices the node did not know |
 | `starts.json` | a random mark for each start of the program, at least the last 256, and how many changes were stored by then |
@@ -302,7 +329,7 @@ dates. Such a copy lacks everything that happened after it was made:
   same key another one. Before step 5, wait until the time of every invoice made before the stop has passed, and until
   no payment to such an invoice is under way: none of their hashes is in the `pending_htlcs` of `lncli listchannels`, and
   `lncli pendingchannels` shows no closing channel that may still carry one. Only then look at the node for paid
-  invoices that no pass or quote in the copy names, and settle those with their buyers.
+  invoices that no pass or quote in the copy names, and settle those with their buyers: `give` makes the pass.
 - **Records.** Holders have to record destinations again that they added since.
 - **Revocations, removals and blocks.** A pass revoked since is active again. Repeat the ones you know of.
 

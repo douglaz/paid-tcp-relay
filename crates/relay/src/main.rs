@@ -5,6 +5,7 @@ const USAGE: &str = "usage:
   paid-tcp-relay serve --config <paid.toml>
   paid-tcp-relay check-config --config <paid.toml>
   paid-tcp-relay admin --config <paid.toml> --action <ACTIONS>
+      [--key <hex>] [--destination <host>] [--hash <hex>] [--until <time>] [--paid-at <time>]
   paid-tcp-relay health --config <paid.toml> --probe <live|ready>
   paid-tcp-relay licenses
   paid-tcp-relay --version";
@@ -16,10 +17,15 @@ const LICENCES: &str = include_str!("../THIRD-PARTY-NOTICES.txt");
 /// A failure whose reason is enough, or a command line that needs the usage beside it.
 enum Failure {
     Refused(String),
+    Command(admin::Failed),
     Usage(String),
 }
 
-fn options(arguments: &[String], allowed: &[&str]) -> Result<HashMap<String, String>, String> {
+fn options(
+    arguments: &[String],
+    required: &[&str],
+    others: &[&str],
+) -> Result<HashMap<String, String>, String> {
     let mut map = HashMap::new();
     let mut words = arguments.iter();
     while let Some(word) = words.next() {
@@ -27,14 +33,14 @@ fn options(arguments: &[String], allowed: &[&str]) -> Result<HashMap<String, Str
             Some((name, value)) => (name, value.to_owned()),
             None => (word.as_str(), words.next().ok_or(format!("{word} needs a value"))?.clone()),
         };
-        if !allowed.contains(&name) {
+        if !required.contains(&name) && !others.contains(&name) {
             return Err(format!("unknown option {name}"));
         }
         if map.insert(name.to_owned(), value).is_some() {
             return Err(format!("{name} given twice"));
         }
     }
-    match allowed.iter().find(|name| !map.contains_key(**name)) {
+    match required.iter().find(|name| !map.contains_key(**name)) {
         Some(name) => Err(format!("{name} is required")),
         None => Ok(map),
     }
@@ -42,15 +48,15 @@ fn options(arguments: &[String], allowed: &[&str]) -> Result<HashMap<String, Str
 
 async fn run(command: &str, rest: &[String]) -> Result<(), Failure> {
     // The names with `paid-` are the earlier ones, and stay for one release.
-    let allowed: &[&str] = match command {
-        "serve" | "check-config" => &["--config"],
-        "admin" | "paid-admin" => &["--config", "--action"],
-        "health" | "paid-health" => &["--config", "--probe"],
+    let (required, others): (&[&str], &[&str]) = match command {
+        "serve" | "check-config" => (&["--config"], &[]),
+        "admin" | "paid-admin" => (&["--config", "--action"], &admin::VALUES),
+        "health" | "paid-health" => (&["--config", "--probe"], &[]),
         _ => return Err(Failure::Usage(format!("unknown command {command}"))),
     };
-    let map = options(rest, allowed).map_err(Failure::Usage)?;
-    let path = &map["--config"];
-    let config = Config::load(Path::new(path)).map_err(Failure::Refused)?;
+    let mut map = options(rest, required, others).map_err(Failure::Usage)?;
+    let path = map.remove("--config").unwrap_or_default();
+    let config = Config::load(Path::new(&path)).map_err(Failure::Refused)?;
     let check = || config.check(&Machine::default());
     let result = match command {
         "serve" => match check() {
@@ -61,7 +67,10 @@ async fn run(command: &str, rest: &[String]) -> Result<(), Failure> {
         "check-config" => check()
             .map(|()| println!("{path} is valid: passes for {}", config.url))
             .map_err(|error| format!("{path}: {error}")),
-        "admin" | "paid-admin" => admin::run(&config, &map["--action"]).await,
+        "admin" | "paid-admin" => {
+            let action = map.remove("--action").unwrap_or_default();
+            return admin::run(&config, &action, map).await.map_err(Failure::Command);
+        }
         _ => operations::probe(config.paid.readiness_listen, &map["--probe"], &config.limits).await,
     };
     result.map_err(Failure::Refused)
@@ -108,6 +117,10 @@ async fn command_line() -> ExitCode {
     };
     match failure {
         Failure::Refused(error) => eprintln!("paid-tcp-relay: {error}"),
+        Failure::Command(failed) => {
+            eprintln!("paid-tcp-relay: {}", failed.message);
+            return ExitCode::from(failed.why as u8);
+        }
         Failure::Usage(error) => eprintln!("paid-tcp-relay: {error}\n{usage}"),
     }
     ExitCode::from(2)

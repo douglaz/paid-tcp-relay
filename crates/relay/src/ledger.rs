@@ -74,10 +74,16 @@ pub struct Records {
     pub missing: Arc<BTreeSet<String>>,
 }
 
+/// Stands in the list of blocks once the last of them was taken back, because an empty file looks like a lost one
+/// to this program and to earlier ones. Every relay refuses this address anyway (`DST-4`).
+pub const NO_BLOCK: &str = "0.0.0.0";
+
 /// One change of the ledger. Each replaces one file.
 pub enum Edit {
     Pass(String, Pass),
     Block(String),
+    /// Takes a block back.
+    Unblock(String),
     /// Takes a host off a pass, whatever the pass itself still lists.
     Refuse {
         pass: String,
@@ -115,6 +121,14 @@ impl Records {
             }
             Edit::Block(host) => {
                 Arc::make_mut(&mut self.blocked).insert(host.clone());
+                replace(dir, "blocked.json", &self.blocked)?;
+            }
+            Edit::Unblock(host) => {
+                let blocked = Arc::make_mut(&mut self.blocked);
+                blocked.remove(host);
+                if blocked.is_empty() {
+                    blocked.insert(NO_BLOCK.into());
+                }
                 replace(dir, "blocked.json", &self.blocked)?;
             }
             Edit::Refuse { pass, host } | Edit::Allow { pass, host } => {

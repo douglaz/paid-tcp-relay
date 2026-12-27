@@ -1,7 +1,7 @@
 //! How a pass comes to be, and what stops it (`PAS-1` to `PAS-11`).
 
 use crate::{
-    admin::Admin,
+    admin::{Admin, Why},
     ledger::{self, NEWEST, Newest, STARTS, load},
     lnd::{InvoiceError, Invoices},
     operations::Round,
@@ -291,7 +291,7 @@ fn a_change_goes_on_when_nobody_waits_for_it_and_the_next_one_comes_after() {
         let (taken, wait) = std::sync::mpsc::channel::<()>();
         tokio::task::spawn_blocking(move || wait.recv());
         let slow = relay.administer(Admin::Revoke(keys[0].clone())).await.unwrap_err();
-        assert!(slow.contains("may still take effect"), "{slow}");
+        assert!(slow.message.contains("may still take effect"), "{slow:?}");
         // It does not count before it is stored, and nothing overtakes it.
         assert!(relay.revoke(&keys[1]).await.is_err());
         let allowed = |n: usize| held(&relay.state).allowed(&keys[n], HOST, NOW).is_ok();
@@ -629,7 +629,7 @@ async fn a_refusal_is_acknowledged_only_once_the_copy_volume_holds_it() {
         fs::create_dir(&blockers[0]).unwrap();
         for _ in 0..2 {
             let error = ask(n).await.unwrap_err();
-            assert!(error.is_none_or(|error| error.starts_with("the change is in force")));
+            assert!(error.is_none_or(|error| error.why == Why::Uncopied));
             assert!(held(&relay.state).allowed(&holders[n].public(), hosts[n], NOW).is_err());
         }
         fs::remove_dir(&blockers[0]).unwrap();
