@@ -65,6 +65,7 @@ async fn run(command: &str, rest: &[String]) -> Result<(), Failure> {
         }
         .map_err(|error| format!("{path}: {error}")),
         "check-config" => check()
+            .and_then(|()| config.check_state())
             .map(|()| println!("{path} is valid: passes for {}", config.url))
             .map_err(|error| format!("{path}: {error}")),
         "admin" | "paid-admin" => {

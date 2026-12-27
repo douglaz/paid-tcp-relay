@@ -5,6 +5,7 @@ use crate::{
     admin,
     config::{Tls, mounted_secret},
     control::respond,
+    dns,
     ledger::{self, Edit, Pass, Tidied},
     lnd::{InvoiceError, Invoices},
     log,
@@ -194,6 +195,7 @@ pub struct Operations {
     tls_reload_failed: AtomicBool,
     backup_status: Mutex<Option<bool>>,
     newest_status: Mutex<Option<bool>>,
+    resolver_status: Mutex<Option<bool>>,
     copied: Arc<Mutex<Copied>>,
     /// Held by whoever writes `newest.json`.
     pub newest_turn: Arc<tokio::sync::Mutex<()>>,
@@ -308,6 +310,11 @@ impl<B: Invoices> Relay<B> {
             "copies": copies,
             "inventory": inventory.message(self.limits.inventory_warning),
             "interfaces": if interfaces { "ok" } else { "unavailable" },
+            "resolver": match *held(&self.operations.resolver_status) {
+                Some(true) => "ok",
+                Some(false) => "unavailable",
+                None => "pending",
+            },
             "lnd": node,
             "missing_invoices": missing,
             "unanswered_quotes": unanswered,
@@ -342,6 +349,17 @@ impl<B: Invoices> Relay<B> {
                 respond(&mut stream, code, "", &body).await;
             })
             .await;
+        }
+    }
+
+    /// Asks the resolver now and then. A name that is needed is asked for all the same.
+    pub async fn watch_resolver(&self) {
+        let mut tick = interval(self.limits.resolver_poll);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let answers = dns::answers(self.machine.resolver).await;
+            *held(&self.operations.resolver_status) = Some(answers);
         }
     }
 
@@ -627,7 +645,7 @@ mod tests {
         let (code, report) = health();
         let wanted = json!({
             "ready": true, "ledger": "ok", "copies": "failed", "inventory": "expires within 14 days",
-            "interfaces": "ok", "lnd": "unavailable", "missing_invoices": 2,
+            "interfaces": "ok", "resolver": "pending", "lnd": "unavailable", "missing_invoices": 2,
             "unanswered_quotes": 0, "sales": "paused", "tls": "ok",
         });
         assert_eq!((code, &report), (200, &wanted));
@@ -638,6 +656,29 @@ mod tests {
         assert_eq!(health().0, 200);
         *lab.world.interfaces.lock().unwrap() = None;
         assert_eq!((health().0, &health().1["interfaces"]), (503, &json!("unavailable")));
+    }
+
+    #[tokio::test]
+    async fn readiness_shows_whether_the_resolver_answers_and_does_not_depend_on_it() {
+        use crate::testing::{Name, resolver};
+        for (answer, wanted) in [
+            (Name::Has(vec![]), "ok"),
+            (Name::Fails(hickory_proto::op::ResponseCode::ServFail), "unavailable"),
+            (Name::Bogus, "unavailable"),
+        ] {
+            let mut lab = Lab::new();
+            lab.world.resolver = resolver(&[("", answer)]).await;
+            let relay = lab.relay(Node::default());
+            let tls = RotatingTls::new(&lab.config.tls, &lab.config.url, Some(&lab.world.trust)).unwrap();
+            let asked = async {
+                while held(&relay.operations.resolver_status).is_none() {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::select! { _ = relay.watch_resolver() => {}, _ = asked => {} }
+            let (code, report) = relay.health_details(&tls);
+            assert_eq!((code, &report["resolver"]), (200, &json!(wanted)));
+        }
     }
 
     #[tokio::test]

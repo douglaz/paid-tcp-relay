@@ -97,7 +97,8 @@ impl Process {
             .unwrap();
         let process = Self { child, lab, address };
         let up = async {
-            while !process.ready().await.contains("\"copies\":\"ok\"") {
+            let settled = |report: &str| report.contains("\"copies\":\"ok\"") && !report.contains("pending");
+            while !settled(&process.ready().await) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };

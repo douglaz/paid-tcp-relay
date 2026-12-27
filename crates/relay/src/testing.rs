@@ -325,10 +325,12 @@ impl Held {
     }
 }
 
-/// A resolver that knows `names` and nothing else.
+/// A resolver that knows `names`, and the root unless they have it, and nothing else.
 pub async fn resolver(names: &[(&str, Name)]) -> SocketAddr {
-    let names: HashMap<_, _> =
-        names.iter().map(|(name, answer)| (format!("{name}."), answer.clone())).collect();
+    let names: HashMap<_, _> = [(".".to_owned(), Name::Has(vec![]))]
+        .into_iter()
+        .chain(names.iter().map(|(name, answer)| (format!("{name}."), answer.clone())))
+        .collect();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {

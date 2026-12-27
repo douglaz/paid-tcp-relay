@@ -39,7 +39,8 @@ everything linked into it.
 4. Start the resolver with [`packaging/unbound.conf`](../packaging/unbound.conf) or a like configuration.
    It must validate DNSSEC, return private addresses unchanged, and log no question. Its head says how to make the
    root anchor, which the resolver then keeps up to date.
-5. Run `paid-tcp-relay check-config --config paid.toml`. It names what is missing or unusable.
+5. Run `paid-tcp-relay check-config --config paid.toml`. It names what is missing or unusable, and a damaged
+   entry of the ledger by its key. It changes nothing.
 6. Run `paid-tcp-relay serve --config paid.toml`.
    [`packaging/paid-tcp-relay.service`](../packaging/paid-tcp-relay.service) does it under systemd.
 7. When `paid-tcp-relay health --config paid.toml --probe ready` succeeds and shows `"lnd":"verified"`, set
@@ -186,6 +187,7 @@ exists on the public listener.
 | `ledger` | `ok` | `unavailable`: the state could not be written: free the disk and start the relay again. `slow`: a change has been on its way to `state_dir` for longer than `ledger_timeout`: look at the volume |
 | `inventory` | `current` | replace the inventory |
 | `interfaces` | `ok` | the machine's addresses cannot be listed: allow `AF_NETLINK` |
+| `resolver` | `ok` | the resolver does not answer, or cannot resolve: no name can be reached, only numeric destinations |
 | `tls` | `ok` | the new pair is unusable, or the certificate has expired |
 | `lnd` | `verified` | the node does not answer, or is another one |
 | `sales` | `open`, or `off` as configured | `paused` until the parts above are good; `full` while there is no room for another pass: see [Configuration](#configuration) |
@@ -193,7 +195,7 @@ exists on the public listener.
 | `missing_invoices` | `0` | see [Payments that need a decision](#payments-that-need-a-decision); it can stay above `0` for good |
 | `unanswered_quotes` | `0` | open quotes about which the node has said nothing conclusive since the start: see [Backup and restore](#backup-and-restore) |
 
-The node, the copies and a slow ledger do not make the relay unready, so watch those members as well.
+The node, the resolver, the copies and a slow ledger do not make the relay unready, so watch those members as well.
 
 A slow volume under `state_dir` holds up no tunnel. Only what needs a change waits for it: a purchase, a record, a
 revocation and the operator's commands. Each waits for `ledger_timeout` and is then refused, while the change goes on

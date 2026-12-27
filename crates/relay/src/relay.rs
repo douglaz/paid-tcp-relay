@@ -1,16 +1,16 @@
 //! The state of a running relay: the ledger in memory and on disk, and the node its invoices come from.
 
 use crate::{
-    auth::{Refusal, public_key},
-    ledger::{self, Book, Edit, Invoice, Pass, Records, Removed},
+    auth::Refusal,
+    ledger::{self, Edit, Invoice, Pass, Records},
     limits::Usage,
     lnd::{InvoiceError, Invoices, Lnd},
     log,
     machine::Machine,
     operations::Operations,
-    policy::{Inventory, Pace, canonical},
+    policy::{Inventory, Pace},
     settings::Settings,
-    timing::{Limits, timing},
+    timing::Limits,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -203,10 +203,9 @@ impl Relay {
         let invoices = config.invoice_client(limits)?;
         Self::load(url, config, limits, machine, invoices).map_err(|()| {
             if ledger::lost(config) == Ok(true) {
-                "the state directory is not the one that newest.json was made from, or is older, or lacks records \
-                 that a copy may still hold: restore the copy"
+                ledger::LOST
             } else {
-                "pass storage unavailable, invalid or already in use"
+                "pass storage unavailable, invalid or already in use: check-config names a damaged entry"
             }
             .into()
         })
@@ -227,36 +226,20 @@ impl<B: Invoices> Relay<B> {
         if ledger::lost(config)? {
             return Err(());
         }
-        let saved: Option<Book> = ledger::load(&dir.join("passes.json"))?;
-        let restart = saved.is_some();
-        let mut book = saved.unwrap_or_default();
-        let blocked: BTreeSet<String> = ledger::load(&dir.join("blocked.json"))?.unwrap_or_default();
-        let removed: Removed = ledger::load(&dir.join("removed.json"))?.unwrap_or_default();
-        let missing = ledger::load(&dir.join("missing.json"))?.unwrap_or_default();
+        let restart = dir.join("passes.json").try_exists().map_err(|_| ())?;
+        let mut records = Records::read(dir).map_err(|_| ())?;
         let mut starts = ledger::starts(dir)?;
         ledger::start(&mut starts)?;
-        let mut invoices_seen = BTreeSet::new();
-        for (key, pass) in &book {
-            if public_key(key).is_none()
-                || pass.hosts.len() > timing().max_destinations
-                || pass.hosts.iter().any(|host| !canonical(host))
-                || pass.invoice_hash().is_some_and(|hash| !invoices_seen.insert(hash))
-            {
-                return Err(());
-            }
-        }
-        if blocked.iter().chain(removed.values().flatten()).any(|host| !canonical(host)) {
-            return Err(());
-        }
         // A removal stands even if the pass still lists the host, as it does after a stop between the
         // two writes.
-        for (key, hosts) in &removed {
+        let book = Arc::make_mut(&mut records.passes);
+        for (key, hosts) in records.removed.iter() {
             if let Some(pass) = book.get_mut(key) {
                 pass.hosts.retain(|host| !hosts.contains(host));
             }
         }
         if !restart {
-            ledger::replace(dir, "passes.json", &book)?;
+            ledger::replace(dir, "passes.json", book)?;
             directory.sync_all().map_err(|_| ())?;
         }
         Ok(Self {
@@ -266,12 +249,7 @@ impl<B: Invoices> Relay<B> {
             machine,
             invoices,
             state: Arc::new(Mutex::new(State {
-                records: Records {
-                    passes: book.into(),
-                    blocked: blocked.into(),
-                    removed: removed.into(),
-                    missing: Arc::new(missing),
-                },
+                records,
                 durable: true,
                 starts,
                 numbered: 0,

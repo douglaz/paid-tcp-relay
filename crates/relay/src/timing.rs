@@ -89,6 +89,8 @@ pub struct Limits {
     pub keepalive_interval: Duration,
     pub keepalive_probes: u32,
     #[serde(deserialize_with = "duration")]
+    pub resolver_poll: Duration,
+    #[serde(deserialize_with = "duration")]
     pub maintenance_poll: Duration,
     #[serde(deserialize_with = "duration")]
     pub inventory_warning: Duration,

@@ -39,6 +39,12 @@ pub async fn resolve(resolver: SocketAddr, host: &str, port: u16) -> Result<Vec<
     Ok(v4.into_iter().chain(v6).map(|ip| (ip, port).into()).collect())
 }
 
+/// Whether the resolver answers a question that every resolver can: it is about the root, and says nothing of a
+/// destination.
+pub async fn answers(resolver: SocketAddr) -> bool {
+    matches!(timeout(timing().dns_timeout, query(resolver, Name::root(), RecordType::NS)).await, Ok(Ok(_)))
+}
+
 async fn query(resolver: SocketAddr, name: Name, kind: RecordType) -> Result<Vec<IpAddr>, Refusal> {
     // One query per TCP connection. EDNS carries DNSSEC failures as numeric EDE codes.
     let mut request = Message::query();

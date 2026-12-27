@@ -1,6 +1,7 @@
 //! The relay's TOML configuration.
 
 use crate::{
+    ledger,
     machine::Machine,
     operations::RotatingTls,
     settings::Settings,
@@ -191,6 +192,11 @@ impl Config {
                 .into());
         }
         RotatingTls::new(&self.tls, &self.url, machine.trust.as_deref()).map(drop)
+    }
+
+    /// Whether the relay could start with the state directory as it is, and else which entry is damaged.
+    pub fn check_state(&self) -> Result<(), String> {
+        ledger::check(&self.paid)
     }
 }
 

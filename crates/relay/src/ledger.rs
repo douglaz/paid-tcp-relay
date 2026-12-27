@@ -5,7 +5,7 @@
 //! earlier version does not open: `removed.json` and its copies, `starts.json`, and `newest.json` and one
 //! `daily-…` for each day beside the copies.
 
-use crate::settings::Settings;
+use crate::{auth::public_key, policy::canonical, settings::Settings, timing::timing};
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -107,6 +107,50 @@ pub struct Tidied {
 }
 
 impl Records {
+    /// Reads the files of the ledger, and names what is wrong with them.
+    pub fn read(dir: &Path) -> Result<Self, String> {
+        fn part<T: serde::de::DeserializeOwned + Default>(dir: &Path, name: &str) -> Result<T, String> {
+            load(&dir.join(name)).map(Option::unwrap_or_default).map_err(|()| {
+                format!("{name} cannot be read, others than its owner can read it, or it is damaged")
+            })
+        }
+        let passes: Book = part(dir, "passes.json").map_err(|error| {
+            // Each entry alone, to find the one that is not a pass.
+            let entries: BTreeMap<String, serde_json::Value> = part(dir, "passes.json").unwrap_or_default();
+            let damaged = entries.into_iter().find(|(_, pass)| Pass::deserialize(pass).is_err());
+            damaged.map_or(error, |(key, _)| format!("passes.json: the entry of {key:?} is damaged"))
+        })?;
+        let mut invoices = BTreeMap::new();
+        for (key, pass) in passes.iter().collect::<BTreeMap<_, _>>() {
+            let wrong = |what: &str| Err(format!("passes.json: the entry of {key:?} {what}"));
+            if public_key(key).is_none() {
+                return wrong("is not named by a relay key");
+            }
+            if pass.hosts.len() > timing().max_destinations || pass.hosts.iter().any(|host| !canonical(host))
+            {
+                return wrong("has too many destinations, or one that is none");
+            }
+            if let Some(other) = pass.invoice_hash().and_then(|hash| invoices.insert(hash, key)) {
+                return wrong(&format!("has the invoice of {other:?}"));
+            }
+        }
+        let blocked: BTreeSet<String> = part(dir, "blocked.json")?;
+        if let Some(host) = blocked.iter().find(|host| !canonical(host)) {
+            return Err(format!("blocked.json: {host:?} is no destination"));
+        }
+        let removed: Removed = part(dir, "removed.json")?;
+        if let Some((key, _)) = removed.iter().find(|(_, hosts)| hosts.iter().any(|host| !canonical(host))) {
+            return Err(format!("removed.json: the entry of {key:?} has a destination that is none"));
+        }
+        let missing: BTreeSet<String> = part(dir, "missing.json")?;
+        Ok(Self {
+            passes: passes.into(),
+            blocked: blocked.into(),
+            removed: removed.into(),
+            missing: missing.into(),
+        })
+    }
+
     /// Writes the file that `edit` changes, and returns what the files hold then.
     pub fn write(mut self, dir: &Path, edit: &Edit) -> Result<Self, ()> {
         match edit {
@@ -298,6 +342,20 @@ fn copies(dir: &Path, kind: &str) -> Result<Vec<(u64, PathBuf)>, ()> {
     Ok(copies)
 }
 
+/// Whether a relay could start with this state, or what is in its way. This changes nothing.
+pub fn check(config: &Settings) -> Result<(), String> {
+    Records::read(&config.state_dir)?;
+    starts(&config.state_dir).map_err(|()| "starts.json cannot be read or is damaged")?;
+    match lost(config) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(LOST.into()),
+        Err(()) => Err("backup_dir cannot be read".into()),
+    }
+}
+
+pub const LOST: &str = "the state directory is not the one that newest.json was made from, or is older, or lacks \
+                        records that a copy may still hold: restore the copy";
+
 /// Whether the state does not follow from `newest.json`, or records are missing here that a kept copy holds or
 /// may hold. Starting would forget them, and the next copies would replace the good ones. The relay never takes
 /// back any of these records, so an empty file counts as missing, and so does a single key that `newest.json`
@@ -463,6 +521,44 @@ mod tests {
             let relay = crate::relay::Relay::load(url, paid, limits, lab.world.machine(), Node::default());
             assert_eq!(relay.is_ok(), starts, "case {number}");
         }
+    }
+
+    #[test]
+    fn a_check_names_the_damaged_entry_and_changes_nothing() {
+        let [one, other] = [1, 2].map(|n| Signer::new(n).public());
+        let entry = |key: &str, hosts: &str, bound: &str| {
+            format!(r#""{key}":{{"expires":1,"revoked":false,"hosts":[{hosts}],"pending":null{bound}}}"#)
+        };
+        let good = entry(&one, r#""8.8.8.8""#, "");
+        let bound = r#","bound_invoice":"aa""#;
+        for (name, text, named) in [
+            ("passes.json", format!("{{{good}}}"), None),
+            ("passes.json", format!(r#"{{{good},"{other}":{{"expires":"soon"}}}}"#), Some(other.as_str())),
+            ("passes.json", format!("{{{good},{}}}", entry("nobody", "", "")), Some("nobody")),
+            ("passes.json", format!("{{{good},{}}}", entry(&other, r#""a b""#, "")), Some(&other)),
+            (
+                "passes.json",
+                format!("{{{},{}}}", entry(&one, "", bound), entry(&other, "", bound)),
+                Some(&other),
+            ),
+            ("passes.json", "{".into(), Some("passes.json")),
+            ("blocked.json", r#"["a b"]"#.into(), Some("a b")),
+            ("removed.json", format!(r#"{{"{other}":["a b"]}}"#), Some(&other)),
+            ("missing.json", "{}".into(), Some("missing.json")),
+            ("starts.json", "{}".into(), Some("starts.json")),
+        ] {
+            let lab = Lab::new();
+            write_private(&lab.state(name), &text);
+            let said = lab.config.check_state();
+            assert_eq!(said.is_err(), named.is_some(), "{text}");
+            assert!(said.err().is_none_or(|said| said.contains(named.unwrap())), "{text}");
+            let left: Vec<_> = fs::read_dir(&lab.config.paid.state_dir).unwrap().flatten().collect();
+            assert_eq!((left.len(), fs::read_to_string(lab.state(name)).unwrap()), (1, text));
+        }
+        let lab = Lab::new();
+        write_private(&lab.config.paid.backup_dir.join(NEWEST), "{");
+        write_private(&lab.config.paid.backup_dir.join("ledger-00000000000000000001.json"), "{");
+        assert_eq!(lab.config.check_state(), Err(LOST.into()));
     }
 
     #[test]

@@ -45,6 +45,7 @@ keepalive_interval = "15s"
 keepalive_probes = 6
 
 # Upkeep
+resolver_poll = "1m"                # how often readiness asks whether the resolver answers
 maintenance_poll = "5s"             # how often the certificate and the inventory are read again
 tidy_interval = "10m"               # how often old records are looked through
 ended_hosts = "7d"                  # how long after its expiry a pass that ended keeps its destinations

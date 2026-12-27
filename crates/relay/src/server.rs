@@ -63,6 +63,7 @@ pub fn start(
                 _ = relay.readiness(ready, &tls) => {}
                 _ = relay.refresh(&tls) => {}
                 _ = relay.usage.expire() => {}
+                _ = relay.watch_resolver() => {}
                 _ = relay.backup() => {}
                 _ = relay.follow_changes() => {}
                 _ = relay.tidy() => {}
