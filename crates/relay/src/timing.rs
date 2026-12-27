@@ -243,6 +243,9 @@ mod tests {
         let small = with("total_connections = 40").ok().unwrap();
         assert_eq!((small.active_passes, small.first_tunnels, limits.first_tunnels), (8, 1, 16));
         assert_eq!(with("total_connections = 40\nfirst_tunnels = 7").ok().unwrap().first_tunnels, 7);
+        // The longest wait of a request, for the node, the ledger and the copy, and then the end of the ledger.
+        let last = limits.ledger_timeout + limits.copy_timeout;
+        assert!(limits.stop_timeout > limits.node_timeout.max(timing().dns_timeout) + last + last);
         assert_eq!(
             (limits.pending_reserve, with("max_pending = 256").ok().unwrap().pending_reserve),
             (512, 64)

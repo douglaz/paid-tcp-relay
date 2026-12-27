@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Notify, Semaphore},
+    sync::{Notify, Semaphore, watch},
     time::Instant,
 };
 
@@ -17,6 +17,8 @@ pub struct Usage {
     limits: Limits,
     pub total: Arc<Semaphore>,
     pub handshakes: Arc<Semaphore>,
+    /// How many requests are being answered. One that waits for its client is not.
+    pub answering: watch::Sender<usize>,
     visitors: Mutex<Counts>,
     purchases: Mutex<Counts>,
     window_opened: Notify,
@@ -37,6 +39,7 @@ impl Usage {
             limits: limits.clone(),
             total: Arc::new(Semaphore::new(limits.total_connections)),
             handshakes: Arc::new(Semaphore::new(limits.unauthenticated_connections)),
+            answering: watch::channel(0).0,
             visitors: counts(limits.visitor_window, limits.visitor_connections),
             purchases: counts(limits.purchase_window, limits.visitor_purchases),
             window_opened: Notify::new(),
@@ -46,6 +49,12 @@ impl Usage {
             bandwidth: tokio::sync::Mutex::new(Bucket::new(limits.total_bytes_per_second)),
             questions: tokio::sync::Mutex::new(Bucket::new(limits.node_questions)),
         }
+    }
+
+    /// Counts a request as being answered until this is dropped.
+    pub fn answer(&self) -> Answering<'_> {
+        self.answering.send_modify(|requests| *requests += 1);
+        Answering(&self.answering)
     }
 
     /// Counts a connection. Only an IPv6 network has so many visitors that it needs a count of its own.
@@ -213,6 +222,14 @@ impl Counts {
             }
         }
         allowed
+    }
+}
+
+pub struct Answering<'a>(&'a watch::Sender<usize>);
+
+impl Drop for Answering<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|requests| *requests -= 1);
     }
 }
 

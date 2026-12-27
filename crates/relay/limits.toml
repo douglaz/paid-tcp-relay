@@ -67,7 +67,8 @@ ended_hosts = "7d"                  # how long after its expiry a pass that ende
 inventory_warning = "14d"           # how long before its end an inventory is reported
 ledger_timeout = "2s"               # how long a request waits for its change to be stored; sales pause then
 copy_timeout = "1s"                 # how long an invoice or a revocation waits for its copy
-stop_timeout = "8s"                 # from the signal to stop until the program has ended
+stop_timeout = "12s"                # from the signal to stop until the program has ended: longer than node_timeout
+                                    # and twice ledger_timeout and copy_timeout
 backup_interval = "5m"
 backup_keep = 8
 backup_days = 7                     # days of which the first copy is kept besides

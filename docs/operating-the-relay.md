@@ -42,7 +42,9 @@ capability, and runs on a read-only root:
 - Mount a volume each for `state_dir` and `backup_dir`, owned by that user and with mode 0700.
 - Let it share its network with the resolver, which it asks on its own loopback address. The health answers are on
   that address too: `docker exec NAME /bin/paid-tcp-relay health --config paid.toml --probe ready`.
-- Listen on a port above 1023, and give it longer than `stop_timeout` to stop.
+- Listen on a port above 1023.
+- Give it longer than `stop_timeout` to stop, as in `docker stop --time 20`. The 10 seconds that Docker gives by itself
+  are too short.
 
 ## Set up
 
@@ -62,9 +64,19 @@ capability, and runs on a read-only root:
    `sales_enabled = true` and start it again.
 
 SIGTERM and SIGINT stop the program. It accepts nothing new, closes each tunnel with code 1001 (`WIR-12`), answers the
-requests to `/pass` it has, finishes the ledger and its newest copy, and exits with 0. That takes at most
-`stop_timeout`, so whatever runs it must wait longer than that before it kills it. The exit code is 2 when `state_dir`
-did not take the last change in time.
+requests to `/pass` and the operator's command it has in hand, finishes the ledger and its newest copy, and exits with 0.
+It puts no new question to the node meanwhile, so a request that needs one is answered `payment-unavailable`, and its
+client asks again after the start.
+
+All of that has one deadline, `stop_timeout`, so whatever runs the program must wait longer than that before it kills
+it. The default has room for a node, a `state_dir` and a `backup_dir` that each take as long as they may. The exit code
+is 2, and a message says which, when by then
+
+- `state_dir` did not take the last change,
+- `newest.json` does not hold the last change, or
+- a request was still being answered.
+
+A client that is idle, or does not take its answer, is no failure.
 
 Every change of `paid.toml` takes a restart. A restart ends the open tunnels, and for one whole pacing window
 afterwards no tunnel starts, because the program does not store what it dialed before (`DST-3`).

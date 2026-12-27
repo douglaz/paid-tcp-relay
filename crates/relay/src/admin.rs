@@ -311,7 +311,8 @@ impl<B: Invoices> Relay<B> {
                 return Err(failed(Why::Refused, message));
             }
         }
-        let answer = self.asking().await.settlement(hash, quote.sats, &quote.invoice).await;
+        let question = async { self.asking().await?.settlement(hash, quote.sats, &quote.invoice).await };
+        let answer = question.await;
         if answer != Err(InvoiceError::Missing) {
             let _ = self.invoice_result(answer);
             return Err(failed(Why::Refused, KNOWN));
@@ -356,16 +357,21 @@ impl<B: Invoices> Relay<B> {
         }
     }
 
+    /// Carries out one command after the other until the relay ends, and then the one in hand.
     pub async fn admin(&self, listener: UnixListener) {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
+        while let Some(accepted) = self.unless_stopped(listener.accept()).await {
+            let Ok((mut stream, _)) = accepted else {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
             let _ = timeout(patience(&self.limits), async {
-                let reply = match read(&mut stream, REQUEST_MAX).await {
-                    Ok(request) => self.administer(request).await,
-                    Err(error) => Err(failed(Why::Input, error)),
+                let reply = match self.unless_stopped(read(&mut stream, REQUEST_MAX)).await {
+                    Some(Ok(request)) => {
+                        let _answering = self.usage.answer();
+                        self.administer(request).await
+                    }
+                    Some(Err(error)) => Err(failed(Why::Input, error)),
+                    None => Err(failed(Why::Unreachable, "the relay is ending")),
                 };
                 if let Ok(reply) = serde_json::to_vec(&reply) {
                     let _ = stream.write_all(&reply).await;

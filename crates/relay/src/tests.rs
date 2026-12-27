@@ -6,4 +6,5 @@ mod fixtures;
 mod load;
 mod pacing;
 mod purchase;
+mod stopping;
 mod tunnels;

@@ -24,7 +24,7 @@ use std::{
 };
 use tokio::{
     sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, watch},
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, timeout_at},
 };
 
 /// Locks shared state. A holder that panicked may have left it half changed, so nobody goes on with it.
@@ -51,6 +51,8 @@ pub struct State {
     /// By payment hash, the length of each pass that the operator settled by hand since the start. The quote that
     /// named it is gone, and a command that is repeated has to find its own result.
     pub lengths: BTreeMap<String, u64>,
+    /// Set once the relay has ended its connections. No change begins after that.
+    pub closed: bool,
     /// Whether the node failed to make the last invoice it was asked for, although it answers.
     pub no_invoices: bool,
     /// Since when a change is being written.
@@ -294,6 +296,7 @@ impl<B: Invoices> Relay<B> {
                 unknown: BTreeSet::new(),
                 answered: BTreeMap::new(),
                 lengths: BTreeMap::new(),
+                closed: false,
                 no_invoices: false,
                 writing: None,
                 removals: BTreeMap::new(),
@@ -318,7 +321,8 @@ impl<B: Invoices> Relay<B> {
     pub async fn writer(&self) -> Result<Writer, ()> {
         let until = Instant::now() + self.limits.ledger_timeout;
         let turn = timeout_at(until, self.writing.clone().lock_owned()).await.map_err(|_| ())?;
-        held(&self.state).durable.then(|| Writer { turn: turn.into(), copy: None, until }).ok_or(())
+        let state = held(&self.state);
+        (state.durable && !state.closed).then(|| Writer { turn: turn.into(), copy: None, until }).ok_or(())
     }
 
     /// Makes one change of the ledger, and returns once it is durable. A worker writes it, so that a slow volume
@@ -350,18 +354,30 @@ impl<B: Invoices> Relay<B> {
         }
     }
 
-    /// Ends the connections and waits for the change of the ledger in hand, and for its copy. Fails if that change
-    /// does not end in time.
+    /// Ends the connections, answers the requests in hand, and waits for the last change of the ledger and its copy,
+    /// all by one deadline. Fails if any of these is missing then. A client that does not take its answer or its
+    /// Close is no failure.
     pub async fn stop(&self) -> Result<(), String> {
         let Limits { stop_timeout, ledger_timeout, copy_timeout, total_connections, .. } = self.limits;
-        let until = Instant::now() + stop_timeout;
+        let start = Instant::now();
+        let until = start + stop_timeout;
         self.stopping.send_replace(true);
-        // Those that ask for a change get its answer. What is left of the time is for the ledger.
-        let all = self.usage.total.acquire_many(total_connections as u32);
-        let _ = timeout(stop_timeout.saturating_sub(ledger_timeout + copy_timeout), all).await;
+        let mut answering = self.usage.answering.subscribe();
+        let ended = async {
+            let _ = self.usage.total.acquire_many(total_connections as u32).await;
+            let _ = answering.wait_for(|requests| *requests == 0).await;
+        };
+        // The rest of the time is for the ledger and its copy.
+        let _ = timeout_at(start + stop_timeout.saturating_sub(ledger_timeout + copy_timeout), ended).await;
+        held(&self.state).closed = true;
         let stored = timeout_at(until, self.writing.lock()).await.map(drop);
         stored.map_err(|_| "it stopped before the state volume had taken the last change of the ledger")?;
-        let _ = timeout_at(until, self.changes_copied()).await;
+        if !self.last_change_copied(until).await {
+            return Err("it stopped before newest.json held the last change of the ledger".into());
+        }
+        if *self.usage.answering.borrow() > 0 {
+            return Err("it stopped before every request had its answer".into());
+        }
         Ok(())
     }
 
@@ -450,7 +466,7 @@ impl<B: Invoices> Relay<B> {
 
     /// Checks the node, and returns the time of the newest block it knows; 0 if it names none.
     pub async fn newest_block(&self) -> Result<u64, ()> {
-        self.invoice_result(self.asking().await.verify().await)
+        self.invoice_result(async { self.asking().await?.verify().await }.await)
     }
 
     pub async fn reconcile_once(&self) -> Result<(), ()> {
@@ -541,10 +557,11 @@ impl<B: Invoices> Relay<B> {
             && (self.machine.interfaces)().is_some()
     }
 
-    /// The node, once it may be asked one more question.
-    pub async fn asking(&self) -> &B {
-        self.usage.question().await;
-        &self.invoices
+    /// The node, once it may be asked one more question. A relay that ends asks none, so that each request in hand
+    /// waits for the node once at most.
+    pub async fn asking(&self) -> Result<&B, InvoiceError> {
+        let turn = self.unless_stopped(self.usage.question()).await;
+        turn.map(|()| &self.invoices).ok_or(InvoiceError::Unavailable)
     }
 
     /// The addresses of a host. A pass has only so many names looked up at once. The next one waits, and that
@@ -598,7 +615,9 @@ impl<B: Invoices> Relay<B> {
                 return Ok(pass.clone());
             }
         }
-        let result = self.asking().await.settlement(&invoice.hash, invoice.sats, &invoice.invoice).await;
+        let question =
+            async { self.asking().await?.settlement(&invoice.hash, invoice.sats, &invoice.invoice).await };
+        let result = question.await;
         if result == Err(InvoiceError::Missing) {
             let mut state = held(&self.state);
             if state.quoted(key, &invoice.hash) {

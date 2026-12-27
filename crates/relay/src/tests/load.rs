@@ -1,6 +1,7 @@
 //! The relay as a process of its own, full, and what it leaves behind.
 
 use crate::{
+    admin::{Admin, Why, send},
     config::Config,
     lnd::tests::{Peer, peer},
     testing::{Lab, NOW, Outside, Served, Signer, World, echo, next, pass},
@@ -342,6 +343,19 @@ async fn the_last_places_behind_a_front_go_to_visitors_that_hold_none() {
     assert!(timeout(soon, late.read_u8()).await.expect("no place is left").is_err());
 }
 
+/// How the program ends, which it has to do in time.
+async fn ended(child: &mut Child, within: Duration) -> std::process::ExitStatus {
+    let ended = async {
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(within, ended).await.unwrap()
+}
+
 #[tokio::test]
 async fn a_signal_ends_every_connection_and_then_the_program() {
     for signal in [Signal::SIGTERM, Signal::SIGINT] {
@@ -359,16 +373,32 @@ async fn a_signal_ends_every_connection_and_then_the_program() {
         for ws in [&mut open, &mut early] {
             assert_eq!(next(ws).await, Err((1001, String::new())));
         }
-        let ended = async {
-            loop {
-                if let Some(status) = process.child.try_wait().unwrap() {
-                    return status;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        };
-        let status = timeout(Duration::from_secs(20), ended).await.unwrap();
+        let status = ended(&mut process.child, process.lab.config.limits.stop_timeout).await;
         assert!(status.success(), "{signal} {status}");
         assert!(TcpStream::connect(address).await.is_err());
     }
+}
+
+#[tokio::test]
+async fn a_stop_answers_the_command_in_hand_and_fails_when_the_copy_is_missing() {
+    let mut process = Process::start(&["8.8.8.8".into()], false).await;
+    let state = process.lab.config.paid.state_dir.clone();
+    // Opening this for writing waits until somebody reads, and then the write fails, because a pipe cannot be
+    // synced.
+    let pipe = process.lab.config.paid.backup_dir.join("newest.json.new");
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let revoke = Admin::Revoke(Signer::new(1).public());
+    let command = tokio::spawn(async move { send(&state, &revoke, Duration::from_secs(20)).await });
+    let stored = process.lab.state("passes.json");
+    while !std::fs::read_to_string(&stored).unwrap().contains("\"revoked\":true") {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    kill(Pid::from_raw(process.child.id() as i32), Signal::SIGTERM).unwrap();
+    while TcpStream::connect(process.address).await.is_ok() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    std::thread::spawn(move || while std::fs::read(&pipe).is_ok() {});
+    assert_eq!(command.await.unwrap().unwrap_err().why, Why::Uncopied);
+    let status = ended(&mut process.child, process.lab.config.limits.stop_timeout).await;
+    assert!(!status.success());
 }

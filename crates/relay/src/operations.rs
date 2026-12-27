@@ -32,7 +32,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UnixListener},
     sync::OwnedMutexGuard,
-    time::{Instant, MissedTickBehavior, interval, sleep, timeout},
+    time::{Instant, MissedTickBehavior, interval, sleep, timeout, timeout_at},
 };
 use tokio_rustls::{
     TlsAcceptor,
@@ -391,19 +391,24 @@ impl<B: Invoices> Relay<B> {
 
     /// Whether `newest.json` holds a quote. If it does not, this writes it and waits a little.
     pub async fn quote_copied(&self, hash: &str) -> bool {
-        self.copied(|copied| copied.quotes.contains(hash)).await
+        self.copied(|copied| copied.quotes.contains(hash), Instant::now() + self.limits.copy_timeout).await
     }
 
     /// The same for every change up to now.
     pub async fn changes_copied(&self) -> bool {
-        let number = held(&self.state).number();
-        self.copied(|copied| copied.number >= number).await
+        self.last_change_copied(Instant::now() + self.limits.copy_timeout).await
     }
 
-    async fn copied(&self, enough: impl Fn(&Copied) -> bool) -> bool {
+    /// The same, with a wait until then.
+    pub async fn last_change_copied(&self, until: Instant) -> bool {
+        let number = held(&self.state).number();
+        self.copied(|copied| copied.number >= number, until).await
+    }
+
+    async fn copied(&self, enough: impl Fn(&Copied) -> bool, until: Instant) -> bool {
         let copied = || enough(&held(&self.operations.copied));
         copied() || {
-            let _ = timeout(self.limits.copy_timeout, self.write_newest(&enough)).await;
+            let _ = timeout_at(until, self.write_newest(&enough)).await;
             copied()
         }
     }
@@ -462,7 +467,7 @@ impl<B: Invoices> Relay<B> {
             if records.missing.contains(hash) || round.kept.contains(hash) {
                 continue;
             }
-            match self.asking().await.ended(hash).await {
+            match async { self.asking().await?.ended(hash).await }.await {
                 Ok(true) => old.push(Tidied { key: key.clone(), was: pass.clone(), left: None }),
                 Ok(false) | Err(InvoiceError::Missing | InvoiceError::Invalid) => {
                     round.kept.insert(hash.clone());

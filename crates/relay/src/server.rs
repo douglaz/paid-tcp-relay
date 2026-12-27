@@ -56,10 +56,10 @@ pub fn start(
     let relay = Arc::new(Relay::open(&config.url, &config.paid, &config.limits, machine)?);
     let (ready, admin) = relay.local_listeners()?;
     Ok(tokio::spawn(async move {
+        let mut admin = std::pin::pin!(relay.admin(admin));
         let maintenance = async {
             tokio::select! {
                 _ = relay.reconcile() => {}
-                _ = relay.admin(admin) => {}
                 _ = relay.readiness(ready, &tls) => {}
                 _ = relay.refresh(&tls) => {}
                 _ = relay.usage.expire() => {}
@@ -71,11 +71,17 @@ pub fn start(
         };
         tokio::select! {
             _ = maintenance => return Err("the upkeep of the relay ended".into()),
+            _ = &mut admin => return Err("the upkeep of the relay ended".into()),
             never = accept(&relay, &listener, &tls) => match never {},
             _ = stop => {}
         }
         drop(listener);
-        relay.stop().await
+        let mut ended = std::pin::pin!(relay.stop());
+        tokio::select! {
+            ended = &mut ended => ended,
+            // The operator's command in hand has its answer, or there was none.
+            _ = admin => ended.await,
+        }
     }))
 }
 

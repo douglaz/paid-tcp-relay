@@ -435,16 +435,14 @@ fn a_change_goes_on_when_nobody_waits_for_it_and_the_next_one_comes_after() {
         let allowed = |n: usize| held(&relay.state).allowed(&keys[n], HOST, NOW).is_ok();
         assert!(allowed(0) && allowed(1));
         // A relay that stops waits for it as well, but not for ever.
+        let usual = std::mem::replace(&mut relay.limits.stop_timeout, usual);
         relay.limits.stop_timeout = Duration::from_millis(50);
         assert!(relay.stop().await.is_err());
-        relay.limits.stop_timeout = Duration::from_secs(20);
+        relay.limits.stop_timeout = usual;
         assert!(tokio::join!(relay.stop(), async { drop(taken) }).0.is_ok());
         assert!(!allowed(0) && allowed(1));
-        relay.limits.ledger_timeout = usual;
-        relay.revoke(&keys[1]).await.unwrap();
-        assert!(!allowed(0) && !allowed(1));
         let stored: ledger::Book = load(&lab.state("passes.json")).unwrap().unwrap();
-        assert!(keys.iter().all(|key| stored[key].revoked));
+        assert!(stored[&keys[0]].revoked && !stored[&keys[1]].revoked);
     });
 }
 
