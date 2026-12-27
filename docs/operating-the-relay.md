@@ -11,6 +11,7 @@ decide what it does on the wire. This page is about running it.
 ## What it needs
 
 - **A DNS name and a certificate that browsers trust** for it (`OPR-8`). The program terminates TLS itself.
+- **A clock that is right**, kept so by NTP or the like. Expiry is judged by it (`PAS-11`).
 - **An LND node** that makes the invoices, reached over gRPC with a pinned certificate.
 - **A validating resolver** on `127.0.0.1:1053`, TCP. The program asks no other one (`DST-5`).
 - **Two private directories**, one for the state and one for its copies, best on separate volumes.

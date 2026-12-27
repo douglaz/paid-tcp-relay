@@ -105,10 +105,12 @@ case by hand once they have established what happened.
 terms on offer now and only while the relay sells: with sales off, or after the terms changed, it can be
 answered `unavailable` or `refused` whatever the key holds. `status` is how a holder learns the state.
 
-A revoked, retired or expired key MUST NOT become active again, whatever it signs or pays. A holder who wants
-access again buys it with a new key (`PAS-2`), which also keeps an old event from meaning anything for
-the new pass. A key with no pass yet has nothing to revoke: a `revoke` is refused while the invoice is
-unpaid, and accepted for an expired pass. The same event can arrive again after the payment and revoke the
-new pass. So a client that has signed a `revoke` for a key MUST NOT pay an invoice for that key, and one
-that has started such a payment MUST NOT sign a `revoke` until it has seen the pass `active` or learned
-that the payment failed, unless its holder accepts losing what was paid.
+A revoked, retired or expired key MUST NOT become active again, whatever it signs or pays. A holder who
+wants access again buys it with a new key (`PAS-2`), which also keeps an old event from meaning anything
+for the new pass. Expiry is judged by the relay's clock, which the operator keeps right; a clock that was
+wrong and is corrected does not end or revive a pass by itself, and the corrected time decides. A key with
+no pass yet has nothing to revoke: a `revoke` is refused while the invoice is unpaid, and accepted for an
+expired pass. The same event can arrive again after the payment and revoke the new pass. So a client that
+has signed a `revoke` for a key MUST NOT pay an invoice for that key, and one that has started such a
+payment MUST NOT sign a `revoke` until it has seen the pass `active` or learned that the payment failed,
+unless its holder accepts losing what was paid.

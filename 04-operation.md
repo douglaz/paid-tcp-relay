@@ -40,15 +40,15 @@ channels, metric labels/exemplars/series, collectors, rotations and backups. Ret
 and time records are connection records even when TLS hides the destination path. Joining
 operated stores to reconstruct who reached what or when is also forbidden.
 
-What the relay retains is its pass records (PAS-3), the in-memory current-window pacing state
-permitted below and health data not derived from connection activity. The selected policy is
+What the relay retains is its pass records (PAS-3), the in-memory current-window pacing state and
+visitor counts permitted below and health data not derived from connection activity. The selected policy is
 "Keep no history": retained health data MUST NOT include values derived from connection, dial,
 refusal or byte-transfer events, including per-workload network/connection-tracking/flow series
 collected by the hosting platform. Liveness, readiness, build identity, resource capacity and
 certificate-expiry values not derived from those events MAY be retained. Event-derived values
-may exist only as in-memory current-window pacing state and MUST NOT be exported to a
-collector or store. That state is what `DST-3` needs to decide: the start or expiry times of
-the dials in the current window, kept per pass and host, per address, and per pass and address. For pacing across restart, see the same rule. Pass records are not permission to
+may exist only in memory, as current-window pacing state and as the visitor counts of a limit, and
+MUST NOT be exported to a collector or store. The pacing state is what `DST-3` needs to decide:
+the start or expiry times of the dials in the current window, kept per pass and host, per address, and per pass and address. For pacing across restart, see the same rule. Pass records are not permission to
 retain connection history, including through public version history or indiscriminate backups.
 
 A relay that limits what one visitor asks of it has to count visitors. `WIR-18` says
