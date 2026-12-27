@@ -488,9 +488,10 @@ impl<B: Invoices> Relay<B> {
         let over = |pass: &Pass, now: u64| {
             !pass.hosts.is_empty() && pass.began() && pass.expires.saturating_add(kept_for) <= now
         };
-        let now = self.now();
-        if records.passes.values().any(|pass| over(pass, now)) {
-            let now = now.min(self.newest_block().await.unwrap_or(0));
+        if records.passes.values().any(|pass| over(pass, self.now())) {
+            let block = self.newest_block().await.unwrap_or(0);
+            // The clock may have been set right while the node answered.
+            let now = self.now().min(block);
             for (key, pass) in records.passes.iter().filter(|(_, pass)| over(pass, now)) {
                 let left = Some(Pass { hosts: BTreeSet::new(), ..pass.clone() });
                 old.push(Tidied { key: key.clone(), was: pass.clone(), left });

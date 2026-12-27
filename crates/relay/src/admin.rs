@@ -365,11 +365,11 @@ impl<B: Invoices> Relay<B> {
                 continue;
             };
             let _ = timeout(patience(&self.limits), async {
-                let reply = match self.unless_stopped(read(&mut stream, REQUEST_MAX)).await {
-                    Some(Ok(request)) => {
-                        let _answering = self.usage.answer();
-                        self.administer(request).await
-                    }
+                let request = self.unless_stopped(read(&mut stream, REQUEST_MAX)).await;
+                // Until its answer is written.
+                let _answering = self.usage.answer();
+                let reply = match request {
+                    Some(Ok(request)) => self.administer(request).await,
                     Some(Err(error)) => Err(failed(Why::Input, error)),
                     None => Err(failed(Why::Unreachable, "the relay is ending")),
                 };
