@@ -193,10 +193,18 @@ pub struct Operations {
     tls_reload_failed: AtomicBool,
     backup_status: Mutex<Option<bool>>,
     newest_status: Mutex<Option<bool>>,
-    /// The payment hashes of the open quotes that `newest.json` holds.
-    copied_quotes: Arc<Mutex<BTreeSet<String>>>,
+    copied: Arc<Mutex<Copied>>,
     /// Held by whoever writes `newest.json`.
     newest_turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// What `newest.json` holds.
+#[derive(Default)]
+struct Copied {
+    /// The number of its last change; 0 until this process has written it.
+    number: u64,
+    /// The payment hashes of its open quotes.
+    quotes: BTreeSet<String>,
 }
 
 const READINESS_HEAD_LIMIT: usize = 1024;
@@ -335,28 +343,39 @@ impl<B: Invoices> Relay<B> {
 
     /// Whether `newest.json` holds a quote. If it does not, this writes it and waits a little.
     pub async fn quote_copied(&self, hash: &str) -> bool {
-        let copied = || held(&self.operations.copied_quotes).contains(hash);
+        self.copied(|copied| copied.quotes.contains(hash)).await
+    }
+
+    /// The same for every change up to now.
+    pub async fn changes_copied(&self) -> bool {
+        let number = held(&self.state).number;
+        self.copied(|copied| copied.number >= number).await
+    }
+
+    async fn copied(&self, enough: impl Fn(&Copied) -> bool) -> bool {
+        let copied = || enough(&held(&self.operations.copied));
         copied() || {
-            let _ = timeout(self.limits.copy_timeout, self.write_newest(Some(hash))).await;
+            let _ = timeout(self.limits.copy_timeout, self.write_newest(&enough)).await;
             copied()
         }
     }
 
-    /// Writes the state as it is now to `newest.json`, unless somebody did while this waited to and `quote`
-    /// is in there. A write goes on when nobody waits for it any more. The next one waits for its end, so
-    /// that an older state never replaces a newer one.
-    async fn write_newest(&self, quote: Option<&str>) -> bool {
+    /// Writes the state as it is now to `newest.json`, unless somebody did while this waited to and that is
+    /// `enough`. A write goes on when nobody waits for it any more. The next one waits for its end, so that
+    /// an older state never replaces a newer one.
+    async fn write_newest(&self, enough: impl Fn(&Copied) -> bool) -> bool {
         let turn = self.operations.newest_turn.clone().lock_owned().await;
-        let copied = self.operations.copied_quotes.clone();
-        if quote.is_some_and(|hash| held(&copied).contains(hash)) {
+        let copied = self.operations.copied.clone();
+        if enough(&held(&copied)) {
             return true;
         }
         let newest = {
-            let state = held(&self.state);
-            if !state.durable {
+            let mut state = held(&self.state);
+            if self.store_number(&mut state).is_err() {
                 return false;
             }
             ledger::Newest {
+                number: state.number,
                 passes: state.book.clone(),
                 blocked: state.blocked.clone(),
                 removed: state.removed.clone(),
@@ -368,7 +387,8 @@ impl<B: Invoices> Relay<B> {
             let _turn = turn;
             newest.write(&dir)?;
             let quotes = newest.passes.into_values().filter_map(|pass| pass.pending);
-            *held(&copied) = quotes.map(|quote| quote.hash).collect();
+            let quotes = quotes.map(|quote| quote.hash).collect();
+            *held(&copied) = Copied { number: newest.number, quotes };
             Ok::<_, ()>(())
         });
         written.await.is_ok_and(|result| result.is_ok())
@@ -379,7 +399,7 @@ impl<B: Invoices> Relay<B> {
         let mut changes = held(&self.state).changes.subscribe();
         loop {
             changes.borrow_and_update();
-            let ok = timeout(self.limits.copy_timeout, self.write_newest(None)).await == Ok(true);
+            let ok = timeout(self.limits.copy_timeout, self.write_newest(|_| false)).await == Ok(true);
             *held(&self.operations.newest_status) = Some(ok);
             tokio::select! {
                 _ = changes.changed() => {}

@@ -43,6 +43,6 @@ keepalive_probes = 6
 # Upkeep
 maintenance_poll = "5s"             # how often the certificate and the inventory are read again
 inventory_warning = "14d"           # how long before its end an inventory is reported
-copy_timeout = "1s"                 # how long a new invoice waits for the copy that holds its quote
+copy_timeout = "1s"                 # how long an invoice or a revocation waits for its copy
 backup_interval = "5m"
 backup_keep = 8

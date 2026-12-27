@@ -29,6 +29,10 @@ pub struct State {
     pub book: Book,
     /// Cleared when a write may not survive a crash. Nothing is served from a ledger in doubt.
     pub durable: bool,
+    /// The number of the last change, and the one that `number.json` holds. They differ only after a change
+    /// whose number could not be written, and until it is, no copy is made.
+    pub number: u64,
+    pub numbered: u64,
     /// Keys a new invoice is being made for.
     pub issuing: BTreeSet<String>,
     /// Payment hashes given up without the node's word on them, kept for investigation.
@@ -100,7 +104,8 @@ impl Relay {
         let invoices = config.invoice_client(limits)?;
         Self::load(url, config, limits, machine, invoices).map_err(|()| {
             if ledger::lost(config) == Ok(true) {
-                "records are missing from the state directory, but a copy may still hold them: restore the copy"
+                "the state directory is older than newest.json, or lacks records that a copy may still hold: restore \
+                 the copy"
             } else {
                 "pass storage unavailable, invalid or already in use"
             }
@@ -129,6 +134,7 @@ impl<B: Invoices> Relay<B> {
         let blocked: BTreeSet<String> = ledger::load(&dir.join("blocked.json"))?.unwrap_or_default();
         let removed: Removed = ledger::load(&dir.join("removed.json"))?.unwrap_or_default();
         let missing = ledger::load(&dir.join("missing.json"))?.unwrap_or_default();
+        let numbered = ledger::number(dir)?;
         let mut invoices_seen = BTreeSet::new();
         for (key, pass) in &book {
             if public_key(key).is_none()
@@ -162,6 +168,9 @@ impl<B: Invoices> Relay<B> {
             state: Mutex::new(State {
                 book,
                 durable: true,
+                // A start counts as a change, in case the last one before it was stored without its number.
+                number: numbered + 1,
+                numbered,
                 issuing: BTreeSet::new(),
                 missing,
                 unknown: BTreeSet::new(),
@@ -187,7 +196,20 @@ impl<B: Invoices> Relay<B> {
     pub fn store(&self, state: &mut State, name: &str, data: &impl Serialize) -> Result<(), ()> {
         ledger::replace(&self.config.state_dir, name, data)?;
         state.durable = self.directory.sync_all().is_ok();
+        state.number += 1;
+        // The change stands without its number. Only a copy has to wait for that.
+        let _ = self.store_number(state);
         state.changes.send_replace(());
+        state.durable.then_some(()).ok_or(())
+    }
+
+    /// Makes `number.json` say how far the stored state is. Without that no copy may be made of it.
+    pub fn store_number(&self, state: &mut State) -> Result<(), ()> {
+        if state.durable && state.numbered != state.number {
+            ledger::replace(&self.config.state_dir, ledger::NUMBER, &state.number)?;
+            state.durable = self.directory.sync_all().is_ok();
+            state.numbered = state.number;
+        }
         state.durable.then_some(()).ok_or(())
     }
 

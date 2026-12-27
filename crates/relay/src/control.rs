@@ -192,7 +192,10 @@ impl<B: Invoices> Relay<B> {
         match tag[..] {
             [_, "status"] => self.purchase(&key, false, visitor).await,
             [_, "buy", terms] if terms == offered => self.purchase(&key, true, visitor).await,
-            [_, "revoke"] => self.revoke(&key).map(|()| (200, json!({"status": "revoked"}))),
+            [_, "revoke"] => {
+                self.revoke(&key)?;
+                self.changes_copied().await.then(|| (200, json!({"status": "revoked"}))).ok_or(())
+            }
             [_, "record", host] => self.record(&key, host).await,
             _ => Err(()),
         }

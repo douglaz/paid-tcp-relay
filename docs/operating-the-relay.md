@@ -171,6 +171,11 @@ The node and the copies do not make the relay unready, so watch those members as
 Run these on the relay's machine, as its user, in a terminal. Each asks for what it needs, so that nothing ends
 up in a shell history. `Applied.` means that the running relay has the change and has stored it (`PAS-10`).
 
+`revoke`, `remove` and `block` take effect at once, and are `Applied.` only when `newest.json` holds them as well. If
+that copy cannot be written in time, the command says that the change is in force and asks you to repeat it. Do so
+until it is `Applied.`: a restore before then would undo the change. A holder's own `revoke` is refused in that case,
+although the pass has ended, and can be repeated too.
+
 ```sh
 paid-tcp-relay admin --config paid.toml --action ACTION
 ```
@@ -215,12 +220,13 @@ The state directory holds these files:
 | `blocked.json` | the blocked destinations |
 | `removed.json` | the destinations taken off single passes |
 | `missing.json` | the payment hashes of invoices the node did not know |
+| `number.json` | the number of the last change, which goes up with every one |
 
 The program writes two kinds of copies to `backup_dir`:
 
 | File | Content | Written |
 |---|---|---|
-| `newest.json` | all four files, as its members `passes`, `blocked`, `removed` and `missing` | after every change |
+| `newest.json` | all five files, as its members `passes`, `blocked`, `removed`, `missing` and `number` | after every change |
 | `ledger-N.json`, `removed-N.json` | the passes and the blocks; the removals, if there are any | at the interval and in the number `limits.toml` gives |
 
 A buyer is shown an invoice only once `newest.json` holds its quote. So it knows every invoice that anyone can pay.
@@ -235,7 +241,7 @@ To restore:
    ```sh
    umask 077
    mkdir new-state
-   for part in passes blocked removed missing; do jq -e ".$part" newest.json > "new-state/$part.json"; done
+   for part in passes blocked removed missing number; do jq -e ".$part" newest.json > "new-state/$part.json"; done
    ```
 3. Point `state_dir` to it and start the relay. Sales are still off.
 4. Wait until `--probe ready` shows `"lnd":"verified"`. The relay has then asked the node about every open quote.
@@ -244,8 +250,9 @@ To restore:
 
 **If `newest.json` is missing or is not valid JSON**, the second choice is the `ledger-N.json` with the highest number
 that is valid. In step 2, write its `passes` and `blocked` to files of those names, copy `removed-N.json` of the same
-number to `removed.json`, if there is one, and take `missing.json` from the old state directory if you can. Move an
-unusable `newest.json` out of `backup_dir`. Such a copy lacks everything that happened after it was made:
+number to `removed.json`, if there is one, and take `missing.json` from the old state directory if you can. Leave
+`number.json` out: the count begins again. Move an unusable `newest.json` out of `backup_dir`. Such a copy lacks
+everything that happened after it was made:
 
 - **Quotes and passes.** The relay does not know an invoice made since, although it can be paid, and it would sell the
   same key another one. Before step 5, wait until the time of every invoice made before the stop has passed. Then
@@ -253,9 +260,9 @@ unusable `newest.json` out of `backup_dir`. Such a copy lacks everything that ha
 - **Records.** Holders have to record destinations again that they added since.
 - **Revocations, removals and blocks.** A pass revoked since is active again. Repeat the ones you know of.
 
-The program refuses to start when the state lacks records that a copy holds, a single pass in `newest.json` included.
-An empty volume, or an old one, therefore never replaces good copies. To begin again without the old records, move
-all the copies away first.
+The program refuses to start when `newest.json` has a higher number than the state directory, or when the state lacks
+records that a copy holds. An empty volume, or an old one, therefore never replaces good copies. A state directory
+without `number.json` counts as 0. To begin again without the old records, move all the copies away first.
 
 ## Going back to the earlier version
 
@@ -275,9 +282,12 @@ Before going back:
    requires the last and refuses the others.
 2. Note the content of `removed.json`. The earlier version does not read it. The destinations stay off their
    passes, but a holder can record one again there. Block a destination that must stay refused.
-3. Leave `removed.json` and the `removed-N.json` files where they are. When this program runs again, it takes those
-   destinations off the passes once more.
+3. Leave `removed.json`, `number.json` and the `removed-N.json` files where they are. When this program
+   runs again, it takes those destinations off the passes once more.
 4. Move `newest.json` out of `backup_dir`. The earlier version leaves it alone and does not keep it up to date, so it
    would not be the newest state for long. This program writes it anew when it starts.
+
+When you come back to this program, make sure that no `newest.json` from before is in `backup_dir`. It lacks what the
+earlier version sold, and the earlier version does not raise the number, so the two cannot be told apart by it.
 
 A quote decided by hand stays decided in both versions.

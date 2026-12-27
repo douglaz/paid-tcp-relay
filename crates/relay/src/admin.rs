@@ -50,12 +50,14 @@ pub enum Admin {
 type Reply = Result<Vec<String>, String>;
 
 const FAILED: &str = "the change could not be stored";
+const UNCOPIED: &str = "the change is in force, but newest.json does not hold it yet, so a restore could undo it: \
+                        repeat the command";
 const KNOWN: &str = "the node has not said just now that it does not know that invoice, and only then can it be \
                      settled by hand";
 
-/// One exchange on the socket, with the question to the node that a command can take.
+/// One exchange on the socket, with the question to the node or the wait for the copy that a command can take.
 fn patience(limits: &Limits) -> Duration {
-    limits.handshake_timeout + limits.node_timeout
+    limits.handshake_timeout + limits.node_timeout + limits.copy_timeout
 }
 
 pub fn listener(dir: &Path) -> Result<UnixListener, String> {
@@ -85,6 +87,11 @@ impl<B: Invoices> Relay<B> {
     pub async fn administer(&self, command: Admin) -> Reply {
         match command {
             Admin::Settle { hash, paid_at } => self.settle_by_hand(&hash, paid_at).await,
+            // What the operator refused must outlast the state directory (`PAS-10`).
+            refusal @ (Admin::Revoke(_) | Admin::Block(_) | Admin::Remove { .. }) => {
+                let reply = self.change(refusal)?;
+                self.changes_copied().await.then_some(reply).ok_or(UNCOPIED.into())
+            }
             other => self.change(other),
         }
     }

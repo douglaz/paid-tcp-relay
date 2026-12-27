@@ -2,7 +2,8 @@
 //!
 //! `passes.json`, `blocked.json`, `missing.json` and the copies called `ledger-…` have a fixed form,
 //! and their readers refuse a member they do not know. Anything new gets a file of its own, which an
-//! earlier version does not open: `removed.json` and its copies, and `newest.json` beside the copies.
+//! earlier version does not open: `removed.json` and its copies, `number.json`, and `newest.json` beside
+//! the copies.
 
 use crate::settings::Settings;
 use serde::{Deserialize, Serialize};
@@ -69,11 +70,17 @@ pub struct Snapshot {
 /// The file beside the numbered copies that holds the state after its last change.
 pub const NEWEST: &str = "newest.json";
 
+/// The file in the state directory with the number of its last change. It is written after the change, and
+/// `newest.json` after both, so a stop in between never makes the state look older than the copy.
+pub const NUMBER: &str = "number.json";
+
 /// All that a relay cannot learn again from anyone. A buyer sees an invoice only once its quote is in here,
 /// so that a restored relay knows every invoice that can be paid (`PAS-11`).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Newest {
+    /// The number of the last change in here. A state directory with a lower one is out of date.
+    pub number: u64,
     pub passes: Book,
     pub blocked: BTreeSet<String>,
     pub removed: Removed,
@@ -131,8 +138,13 @@ fn copies(dir: &Path, kind: &str) -> Result<Vec<(u64, PathBuf)>, ()> {
     Ok(copies)
 }
 
-/// Whether records are missing here that a kept copy holds or may hold. Starting would forget them, and
-/// the next copies would replace the good ones. The relay never takes back any of these records, so an
+/// The number of the last change in the state directory; 0 where none was ever written.
+pub fn number(state_dir: &Path) -> Result<u64, ()> {
+    Ok(load(&state_dir.join(NUMBER))?.unwrap_or(0))
+}
+
+/// Whether the state is older than `newest.json`, or records are missing here that a kept copy holds or may
+/// hold. Starting would forget them, and the next copies would replace the good ones. The relay never takes back any of these records, so an
 /// empty file counts as missing, and so does a single key that `newest.json` has.
 pub fn lost(config: &Settings) -> Result<bool, ()> {
     let (state, dir) = (&config.state_dir, &config.backup_dir);
@@ -145,7 +157,8 @@ pub fn lost(config: &Settings) -> Result<bool, ()> {
     let newest = match load::<Newest>(&dir.join(NEWEST)) {
         Ok(None) => false,
         Ok(Some(copy)) => {
-            copy.passes.keys().any(|key| !book.contains_key(key))
+            copy.number > number(state)?
+                || copy.passes.keys().any(|key| !book.contains_key(key))
                 || blocked && !copy.blocked.is_empty()
                 || removed && !copy.removed.is_empty()
                 || missing && !copy.missing.is_empty()
@@ -215,7 +228,9 @@ mod tests {
         let (full, no_blocks, removed) = (ledger(&full), ledger(&no_blocks), removed.as_str());
         type Case<'a> = (&'a [(&'a str, &'a str)], [Option<&'a str>; 3], bool);
         let newest = |passes: &str, blocked: &str, removed: &str, missing: &str| {
-            format!(r#"{{"passes":{passes},"blocked":{blocked},"removed":{removed},"missing":{missing}}}"#)
+            format!(
+                r#"{{"number":0,"passes":{passes},"blocked":{blocked},"removed":{removed},"missing":{missing}}}"#
+            )
         };
         let other = passes.replace(&key, &Signer::new(2).public());
         let last = [
