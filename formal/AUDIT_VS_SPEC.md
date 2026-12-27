@@ -1,6 +1,6 @@
 # Audit: the Lean model against the specification text
 
-Specification revision: `95ef2ab`; A-03, A-05, A-06, A-09 and A-11 to A-17 were closed after it. Line numbers refer to that revision; the findings were first
+Specification revision: `95ef2ab`; A-03, A-05, A-06, A-09 and A-11 to A-18 were closed after it. Line numbers refer to that revision; the findings were first
 raised against `a32fe8d`. Theorem names are relative to `RelayFormal`. Severity runs from P0 (loss or
 compromise) to P3 (no change in behaviour); none is a P0, because this repository holds text and no
 running relay.
@@ -31,6 +31,7 @@ No P1 is open.
 | A-14 | P2 | **closed** | No stated outcome when pace or address fails at dial start, after AUTH was accepted | reading |
 | A-15 | P2 | **closed** | Handshake data and occupancy cases with no stated outcome | proved in part |
 | A-17 | P1 | **closed** | Not knowing the network's own NAT64 prefixes did not fail closed | proved |
+| A-18 | P3 | **closed** in the model | Registry rows marked globally reachable were refused in one family only | proved |
 | A-16 | P3 | **closed** | The registry revision `DST-6` requires to be stated was not stated | reading |
 
 ## Closed
@@ -151,8 +152,17 @@ catches it (`Destination.registry_only_admits_public_metadata_endpoint`). The mo
 by exact address (`Destination.metadata_endpoint_refused`).
 
 `DST-4` now refuses "by exact address and wherever that address lies, every endpoint on an explicit list
-of metadata endpoints". The operator keeps the list; the model's four entries stand for it.
-All four are IPv4: the model does not cover an IPv6 entry on that list.
+of metadata endpoints". The operator keeps the list: `Destination.listed_endpoint_refused` covers its entries
+in either family. Four well-known IPv4 ones are refused under every policy.
+
+### A-18. Registry rows marked globally reachable (`03-destination-policy.md:85`)
+
+`DST-6` says "An address they omit, or mark globally reachable, is not thereby admitted", which leaves open
+whether such a row is refused. The model refused the AS112 row `2620:4f:8000::/48` and admitted its IPv4
+counterparts `192.31.196.0/24` and `192.175.48.0/24`, and AMT's `192.52.193.0/24`. No row
+of either registry counts as public address space any more (`Destination.registry_rows_refused`). One row is
+admitted all the same if a policy decodes the well-known NAT64 prefix, as `DST-4` allows, and then by the IPv4
+address inside; the relay does not.
 
 ### A-12. DNS outcomes (`03-destination-policy.md:78`, `01-wire-protocol.md:152`)
 
@@ -308,4 +318,5 @@ These follow from the rules as written and are not defects.
   those files does not fail this build.
 - The registry rows behind A-01 to A-03 were transcribed offline and cross-checked with CPython 3.14.
   Check them against the live registries before editing `DST-6`.
-- No implementation was examined.
+- The proofs are about the model. That the relay in `crates/relay/` decides like it is tested, not proved, and
+  [`README.md`](./README.md) says for what. The compiler of Lean is trusted there.

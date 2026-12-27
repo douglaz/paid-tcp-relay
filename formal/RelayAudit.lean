@@ -58,6 +58,7 @@ end RelayAudit
 #print axioms RelayFormal.Destination.embedding_prefix_refused_outright
 #print axioms RelayFormal.Destination.admitted_address_sound
 #print axioms RelayFormal.Destination.admitAddr_eq
+#print axioms RelayFormal.Destination.listed_endpoint_refused
 #print axioms RelayFormal.Destination.stale_inventory_fails_closed
 #print axioms RelayFormal.Destination.options_only_refuse
 #print axioms RelayFormal.Destination.environment_exclusion_covers_every_port
@@ -72,6 +73,8 @@ end RelayAudit
 #print axioms RelayFormal.Destination.registry_only_admits_public_metadata_endpoint
 #print axioms RelayFormal.Destination.longestMatch_mem
 #print axioms RelayFormal.Destination.registry_refusals_kept
+#print axioms RelayFormal.Destination.Cidr.has_of_inside
+#print axioms RelayFormal.Destination.registry_rows_refused
 #print axioms RelayFormal.Destination.refusal_fixture_refused
 #print axioms RelayFormal.Destination.public_controls_admitted
 #print axioms RelayFormal.Destination.unlisted_nat64_prefix_admits_private

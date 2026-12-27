@@ -5,14 +5,17 @@ use crate::{
     ledger::{Invoice, Pass},
     lnd::Invoices,
     net::Io,
-    relay::{Relay, State, held},
+    relay::{Relay, State, held, within},
     settings,
     timing::timing,
 };
 use data_encoding::HEXLOWER_PERMISSIVE;
 use serde_json::{Value, json};
 use std::{net::IpAddr, sync::Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::{Instant, timeout, timeout_at},
+};
 
 /// An HTTP code and a body. `Err` is `refused` without a reason.
 type Answer = Result<(u16, Value), ()>;
@@ -88,7 +91,11 @@ impl<B: Invoices> Relay<B> {
             None => {
                 let _guard = Issuing(&self.state, key);
                 let sats = self.config.price_sat;
-                let issued = async { self.asking().await?.issue(sats).await }.await;
+                let until = Instant::now() + self.limits.request_timeout;
+                let Ok(node) = within(Some(until), self.asking()).await else {
+                    return Ok(unavailable("sales-paused"));
+                };
+                let issued = async { node?.issue(sats).await }.await;
                 self.keep_issued(&issued);
                 let Ok((hash, invoice)) = self.invoice_result(issued) else {
                     return Ok(unavailable("invoice-unconfirmed"));
@@ -210,8 +217,9 @@ impl<B: Invoices> Relay<B> {
         }
     }
 
-    /// Answers a `POST /pass` whose request head, and perhaps more, has been read.
-    async fn post(&self, stream: &mut impl Io, head: &[u8], visitor: IpAddr) -> Answer {
+    /// Answers a `POST /pass` whose request head, and perhaps more, has been read. The rest has to be here at
+    /// `until`. What follows has limits of its own.
+    async fn post(&self, stream: &mut impl Io, head: &[u8], visitor: IpAddr, until: Instant) -> Answer {
         let end = head.windows(4).position(|w| w == b"\r\n\r\n").ok_or(())? + 4;
         let fields = fields(head).ok_or(())?;
         let length = only_field(&fields, "content-length").ok_or(())?;
@@ -227,7 +235,8 @@ impl<B: Invoices> Relay<B> {
         }
         let have = body.len();
         body.resize(length, 0);
-        self.unless_stopped(stream.read_exact(&mut body[have..])).await.ok_or(())?.map_err(|_| ())?;
+        let rest = self.unless_stopped(stream.read_exact(&mut body[have..]));
+        timeout_at(until, rest).await.map_err(|_| ())?.ok_or(())?.map_err(|_| ())?;
         let _answering = self.usage.answer();
         self.action(&auth::event(&body).ok_or(())?, visitor).await
     }
@@ -254,16 +263,17 @@ impl<B: Invoices> Relay<B> {
 
     /// Serves `/pass` for a request whose first line named it. One for another authority is not for this
     /// relay, whatever it asks (`WIR-16`).
-    pub async fn http(&self, stream: &mut impl Io, head: &[u8], visitor: IpAddr) {
+    pub async fn http(&self, stream: &mut impl Io, head: &[u8], visitor: IpAddr, until: Instant) {
         let answer = if !self.addressed(head) {
             Err(())
         } else if head.starts_with(b"GET ") {
             Ok(self.published())
         } else {
-            self.post(stream, head, visitor).await
+            self.post(stream, head, visitor, until).await
         };
         let (code, body) = answer.unwrap_or((403, json!({"status": "refused"})));
-        respond(stream, code, "Access-Control-Allow-Origin: *\r\n", &body).await;
+        let answer = respond(stream, code, "Access-Control-Allow-Origin: *\r\n", &body);
+        let _ = timeout(self.limits.send_timeout, answer).await;
     }
 }
 

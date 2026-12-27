@@ -29,7 +29,8 @@ first_tunnels = 16                  # free tunnels left to passes that hold none
                                     # pass without one
 proxy_timeout = "2s"                # accept to the first TLS byte, a PROXY header included
 handshake_timeout = "5s"            # the TLS handshake; also one exchange on a local socket
-request_timeout = "10s"             # the HTTP request, up to its answer or the upgrade
+request_timeout = "10s"             # the HTTP request, up to the end of its body or the upgrade; and
+                                    # then, for /pass, each wait until the node may be asked
 request_max_bytes = 16384           # the head of that request
 
 # Visitors. A visitor is one IPv4 address or one IPv6 /64. The network around it is the IPv4 /24 or the
@@ -52,7 +53,8 @@ message_min_bytes = 64              # what a smaller frame, such as a ping, cost
 session_bytes_per_second = 524288   # one connection, both directions together, published in the offer
 total_bytes_per_second = 8388608
 write_stall = "60s"                 # a write that makes no progress for this long ends the tunnel
-send_timeout = "10s"                # one handshake frame or refusal; a Close and the client's answer to it
+send_timeout = "10s"                # one handshake frame, refusal or answer of /pass; a Close and the client's
+                                    # answer to it
 clock_poll = "2s"                   # how soon a clock that was set forward ends an expired pass
 keepalive_idle = "90s"              # TCP keepalive on both sides of a tunnel
 keepalive_interval = "15s"

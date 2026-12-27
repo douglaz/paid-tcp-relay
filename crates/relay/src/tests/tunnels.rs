@@ -562,6 +562,28 @@ async fn what_the_machine_says_is_read_while_nobody_waits_for_the_state() {
 }
 
 #[tokio::test]
+async fn a_block_right_before_the_dial_is_a_refused_address_unless_the_pass_ended_too() {
+    for (revoked, wanted) in [(false, "address"), (true, "pass")] {
+        let lab = Lab::new();
+        let mut relay = lab.relay(Node::default());
+        let holder = Signer::new(1);
+        relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).await.unwrap();
+        let (state, looks) = (relay.state.clone(), std::sync::atomic::AtomicUsize::new(0));
+        relay.machine.interfaces = Box::new(move || {
+            // The second look is the one of the dial.
+            if looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+                let mut state = held(&state);
+                Arc::make_mut(&mut state.records.blocked).insert(HOST.into());
+                Arc::make_mut(&mut state.records.passes).values_mut().for_each(|pass| pass.revoked = revoked);
+            }
+            Some(vec![])
+        });
+        assert_eq!(attempt(&relay, &lab.config, &holder, HOST, 22).await, (wanted.into(), 1008));
+        assert!(lab.world.dialed().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn a_pass_has_only_so_many_names_looked_up_at_once() {
     let (mut lab, slow) = (Lab::new(), Arc::new(Held::default()));
     let names = ["a.example", "b.example", "c.example", "d.example"];

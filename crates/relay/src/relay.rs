@@ -27,6 +27,14 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
+/// Ends the wait of somebody who holds a place meanwhile. `None` waits as long as it takes.
+pub async fn within<T>(until: Option<Instant>, wait: impl Future<Output = T>) -> Result<T, ()> {
+    match until {
+        Some(until) => timeout_at(until, wait).await.map_err(|_| ()),
+        None => Ok(wait.await),
+    }
+}
+
 /// Locks shared state. A holder that panicked may have left it half changed, so nobody goes on with it.
 pub fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().expect("no holder of this lock panicked")
@@ -594,14 +602,16 @@ impl<B: Invoices> Relay<B> {
     }
 
     /// Asks the node about one quote and records what it says (`PAS-11`). An error means that nobody
-    /// can tell, and the quote stands. One that ended unpaid goes to `lapsed`, for whoever stores many at once.
+    /// can tell, and the quote stands. One that ended unpaid goes to `lapsed`, for whoever stores many at once
+    /// and can wait; a holder waits for `request_timeout` until the node may be asked.
     pub async fn settle(
         &self,
         key: &str,
         invoice: &Invoice,
         lapsed: Option<&Mutex<Vec<Tidied>>>,
     ) -> Result<Pass, ()> {
-        let _turn = self.turn(&invoice.hash, 1).await;
+        let until = lapsed.is_none().then(|| Instant::now() + self.limits.request_timeout);
+        let _turn = within(until, self.turn(&invoice.hash, 1)).await?;
         {
             // Whoever had the turn before may have decided it.
             let state = held(&self.state);
@@ -615,8 +625,8 @@ impl<B: Invoices> Relay<B> {
                 return Ok(pass.clone());
             }
         }
-        let question =
-            async { self.asking().await?.settlement(&invoice.hash, invoice.sats, &invoice.invoice).await };
+        let node = within(until, self.asking()).await?;
+        let question = async { node?.settlement(&invoice.hash, invoice.sats, &invoice.invoice).await };
         let result = question.await;
         if result == Err(InvoiceError::Missing) {
             let mut state = held(&self.state);

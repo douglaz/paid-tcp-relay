@@ -212,6 +212,38 @@ fn quoted(lab: &Lab, count: usize, open: bool) -> (Relay<Node>, Vec<String>) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn nobody_waits_long_until_the_node_may_be_asked() {
+    let mut lab = Lab::new();
+    lab.config.limits.node_questions = 1;
+    let (holder, buyer) = (Signer::new(1).public(), Signer::new(2).public());
+    let relay = lab.relay(Node::default());
+    relay.reconcile_once().await.unwrap();
+    assert_eq!(relay.purchase(&holder, true, VISITOR).await.unwrap().0, 402);
+    tokio::time::sleep(relay.limits.answer_reuse).await;
+    let hash = held(&relay.state).records.passes[&holder].pending.clone().unwrap().hash;
+    let long = relay.limits.request_timeout + Duration::from_secs(1);
+    for turn in [false, true] {
+        let start = Instant::now();
+        let others = async {
+            let _turn = if turn { Some(relay.turn(&hash, 1).await) } else { None };
+            let questions = (0..1000).map(|_| relay.usage.question());
+            tokio::time::timeout(long * 2, futures_util::future::join_all(questions)).await
+        };
+        let asks = async {
+            tokio::task::yield_now().await;
+            let (status, buy) =
+                tokio::join!(relay.purchase(&holder, false, VISITOR), relay.purchase(&buyer, true, VISITOR));
+            assert_eq!(status.unwrap().1["reason"], "payment-unavailable");
+            assert_eq!(buy.unwrap().1["reason"], "sales-paused");
+            assert!(start.elapsed() < long, "{:?}", start.elapsed());
+            // The node did nothing wrong, and the buyer can try again.
+            assert!(relay.sales_open() && held(&relay.state).issuing.is_empty());
+        };
+        assert!(tokio::join!(others, asks).0.is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_node_gets_few_questions_however_many_quotes_are_open() {
     let lab = Lab::new();
     let limits = &lab.config.limits;

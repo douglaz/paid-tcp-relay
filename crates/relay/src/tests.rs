@@ -4,6 +4,7 @@
 mod figures;
 mod fixtures;
 mod load;
+mod model;
 mod pacing;
 mod purchase;
 mod stopping;
