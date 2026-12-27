@@ -22,11 +22,13 @@ use Kind::{Count, Duration};
 
 /// What each figure is: `200` and `"200s"` are one number and two different rules. A new figure is
 /// added here in the commit that defines it.
-const KINDS: [(&str, Kind); 12] = [
+const KINDS: [(&str, Kind); 14] = [
     ("auth_skew", Duration),
     ("min_spacing", Duration),
     ("window", Duration),
     ("window_cap", Count),
+    ("address_cap", Count),
+    ("reserved_dials", Count),
     ("max_destinations", Count),
     ("pass_expiry", Duration),
     ("auth_timeout", Duration),
@@ -38,16 +40,21 @@ const KINDS: [(&str, Kind); 12] = [
 ];
 
 /// Where formal/ copies figures, in seconds: the file, the live definition, and what it captures.
-const COPIES: [(&str, &str, [&str; 3]); 2] = [
+const COPIES: [(&str, &str, &[&str]); 3] = [
     (
         "formal/RelayFormal/Pacing.lean",
         r"def specParams : Params where\s+spacing := (\d+)\s+window := (\d+)\s+cap := (\d+)\s+spacing_le :=",
-        ["min_spacing", "window", "window_cap"],
+        &["min_spacing", "window", "window_cap"],
+    ),
+    (
+        "formal/RelayFormal/SharedPacing.lean",
+        r"def specLimits : Limits where\s+toParams := specParams\s+ceiling := (\d+)\s+reserve := (\d+)\s+structure ",
+        &["address_cap", "reserved_dials"],
     ),
     (
         "formal/RelayFormal/Session.lean",
         r"authSkew := (\d+)\s+authTimeout := (\d+)\s+dialTimeout := (\d+)\s+def ",
-        ["auth_skew", "auth_timeout", "dial_timeout"],
+        &["auth_skew", "auth_timeout", "dial_timeout"],
     ),
 ];
 
@@ -101,11 +108,14 @@ pub fn check(root: &Path) -> Result<Report, String> {
     }
 
     for (path, definition, names) in COPIES {
-        let want = names.map(|name| figures.get(name).and_then(|f| f.value).unwrap_or(0).to_string());
+        let want: Vec<String> = (names.iter())
+            .map(|name| figures.get(*name).and_then(|f| f.value).unwrap_or(0).to_string())
+            .collect();
         let source = live(&read(root, path)?);
-        let found: Vec<[&str; 3]> =
-            pattern(definition).captures_iter(&source).map(|m| m.extract().1).collect();
-        if found.len() != 1 || found[0] != want.each_ref().map(String::as_str) {
+        let found: Vec<Vec<&str>> = (pattern(definition).captures_iter(&source))
+            .map(|m| m.iter().skip(1).flatten().map(|figure| figure.as_str()).collect())
+            .collect();
+        if found.len() != 1 || found[0] != want {
             let names = names.join(", ");
             failures.push(format!("{path}: copies {names} as {found:?}, not once as {want:?}"));
         }

@@ -40,9 +40,11 @@ structure World (Key : Type) where
   /-- One relay may serve both profiles, so this holds the `/v2/` options whichever profile a
   connection uses; `policyFor` decides whether they apply. -/
   policy : Policy
+  /-- A name's answers in `DST-5`'s order, IPv4 before IPv6, not as the resolver returned them. -/
   answers : String → List Addr
-  /-- The pacer's answer (`Pacing.mayDial`). It is asked about a host; the port is not in reach. -/
-  paceFree : Key → String → Bool
+  /-- The pacer's answer (`Pacing.admits`). It is asked about a pass, the recorded host and the address
+  to dial; the port is not in reach. -/
+  paceFree : Key → String → Addr → Bool
 
 variable {Key Id Sig : Type} [DecidableEq Id]
 
@@ -65,7 +67,7 @@ def check (C : Crypto Key Id Sig) (w : World Key) (c : Ctx) (ev : Event Key Id S
         if p.hosts.contains c.host then
           match admitAnswers (policyFor c w.policy) c.port (w.answers c.host) with
           | none => .error .address
-          | some a => if w.paceFree ev.body.pubkey c.host then .ok a else .error .pace
+          | some a => if w.paceFree ev.body.pubkey c.host a then .ok a else .error .pace
         else .error .destination
       else .error .pass
   else .error .auth
@@ -76,7 +78,7 @@ theorem check_ok_iff (C : Crypto Key Id Sig) (w : World Key) (c : Ctx) (ev : Eve
       authOk C c w.now ev = true ∧
       (∃ p, w.passes ev.body.pubkey = some p ∧ p.liveAt w.now = true ∧ c.host ∈ p.hosts) ∧
       admitAnswers (policyFor c w.policy) c.port (w.answers c.host) = some a ∧
-      w.paceFree ev.body.pubkey c.host = true := by
+      w.paceFree ev.body.pubkey c.host a = true := by
   unfold check
   constructor
   · intro h
@@ -215,7 +217,7 @@ def handle (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key) (p : Phase Key Id
   -- accepted, dial not started: re-check every answer and pace at initiation (DST-3 to DST-5)
   | .admitted k a as, .startDial =>
     if admitAnswers (policyFor ctx w.policy) ctx.port as = some a then
-      if w.paceFree k ctx.host then (.dialing k a, [.dial a])
+      if w.paceFree k ctx.host a then (.dialing k a, [.dial a])
       else (.closed, [.refuse .pace, .close 1008])
     else (.closed, [.refuse .address, .close 1008])
   | .admitted _ _ _, .auth _ => (.closed, [.close 1002])
@@ -429,7 +431,7 @@ theorem no_dial_before_auth_accepted (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : N
     (h : Reach C ctx t0 c ins outs) (w : World Key) (i : Input Key Id Sig) (a : Addr)
     (hd : Action.dial a ∈ (step C ctx w c i).2) :
     ∃ k as, c.phase = .admitted k a as ∧ Accepted C ctx ins k a ∧
-      admitTarget (policyFor ctx w.policy) ctx.port a = true ∧ w.paceFree k ctx.host = true := by
+      admitTarget (policyFor ctx w.policy) ctx.port a = true ∧ w.paceFree k ctx.host a = true := by
   have inv := reach_inv C ctx t0 c ins outs h
   unfold step at hd
   cases hg : gate ctx w c with
@@ -845,7 +847,7 @@ def toyWorld (now : Nat) : World Nat where
   passes := fun k => if k = 7 then some ⟨1000, false, false, ["h"]⟩ else none
   policy := openPolicy
   answers := fun _ => [toyAddr]
-  paceFree := fun _ _ => true
+  paceFree := fun _ _ _ => true
 
 def toyEvent (v : Profile) : Event Nat (Body Nat) (Nat × Body Nat) :=
   let b := clientBody 7 0 ⟨"c", (toyCtx v).relayUrl⟩ "h" 22

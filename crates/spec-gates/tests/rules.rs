@@ -296,6 +296,37 @@ fn pacing_is_shared_by_every_port_of_a_host() {
 }
 
 #[test]
+fn a_dial_counts_against_its_pass_and_its_address() {
+    assert_rule(
+        "DST-3",
+        &[
+            "Per pass and recorded host",
+            "Per numeric address dialed, over all passes and all names",
+            "only a dial within a reserved share may start",
+            "The ceiling MUST NOT refuse a pass that has started fewer than `relay.reserved_dials` dials",
+            "either the address is below its ceiling or the pass is below its reserved share",
+        ],
+    );
+    assert_rule("DST-5", &["Under both profiles the relay dials one address, the first answer"]);
+    let answers = fixture("control/answers.json");
+    let mut paces = (answers.as_array().unwrap().iter())
+        .filter_map(|answer| answer["body"].get("limits"))
+        .map(|limits| limits["dial_pace"].clone());
+    let budget = json!({"min_spacing_secs": 1, "window_secs": 900, "window_cap": 200});
+    let mut whole = budget.clone();
+    whole["address_cap"] = json!(800);
+    whole["reserved_dials"] = json!(20);
+    assert_eq!(paces.next(), Some(whole.clone()));
+    // A client accepts one without the two newer members.
+    assert_eq!(paces.next(), Some(budget));
+    assert_eq!(paces.next(), None);
+    let rule = rule("WIR-19");
+    for member in whole.as_object().unwrap().keys() {
+        assert!(rule.contains(&format!("`{member}`")), "WIR-19 does not name {member}");
+    }
+}
+
+#[test]
 fn no_document_sells_a_quota_the_set_does_not_define() {
     assert_rule("PAS-8", &["no rule here meters or caps the bytes"]);
     let sold = Regex::new(r"paid\s+quota|\bbilled\b").unwrap();

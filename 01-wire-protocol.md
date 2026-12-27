@@ -76,7 +76,7 @@ a hostile relay pass on another relay's challenge and open a connection there on
 4. **destination** — the destination is in that pass's recorded set (`PAS-4`: the record is
    the authorization);
 5. **address** — `DST-4` admits the address;
-6. **pace** — the pass's pacing and window cap allow a dial now (`DST-3`).
+6. **pace** — this pass may start a dial to that host and address now (`DST-3`).
 
 **WIR-7** A failed check MUST produce one text frame `{"ok": false, "reason": "<reason>"}` and
 close code 1008, **before any dial**, with `reason` one of `auth` (checks 1–2), `pass`,
@@ -292,11 +292,14 @@ operator applies on this relay, in a form a client can read. Its members are:
 - `families`: the address families carried, `"ipv4"`, `"ipv6"` or both;
 - `sessions_per_pass`: connections one pass may hold at once;
 - `bytes_per_second`: the rate of one connection, both directions together;
-- `dial_pace`: `min_spacing_secs`, `window_secs` and `window_cap`, the figures `DST-3` applies.
+- `dial_pace`: the figures `DST-3` applies. `min_spacing_secs`, `window_secs` and `window_cap` are the
+  pass budget's; `address_cap` and `reserved_dials` are those of the address ceiling and the reserved
+  share, in the same window.
 
 A `limits` object MUST carry `ports`, `families` and `dial_pace`, and MUST leave out either of the
-other two that the relay does not bound. `ports` and `families` state
-the coverage of `/v2/` where the relay serves it, and of `/v1/` where it serves only that; under `/v1/`
+other two that the relay does not bound. `dial_pace` SHOULD carry `address_cap` and `reserved_dials`.
+A client MUST accept one without them, and a client that does not know them ignores them (`WIR-18`).
+`ports` and `families` state the coverage of `/v2/` where the relay serves it, and of `/v1/` where it serves only that; under `/v1/`
 every port is covered (`DST-2`). `limits` is a
 statement and not a term of sale: nobody signs it, and it may change.
 

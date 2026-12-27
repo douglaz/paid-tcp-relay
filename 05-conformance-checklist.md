@@ -140,15 +140,43 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       show success on a covered port, and refusal with `address` and no dial on an uncovered port
       and, where one is omitted, for the omitted address family. Check that the omission is
       reported as unavailable coverage. (`DST-1`, `DST-2`)
-- [ ] **CNF-13** Exercise DST-3 by driving a probe tool flat out at one recorded destination,
+- [ ] **CNF-13** Exercise DST-3 by driving a probe tool flat out on one pass at one recorded destination,
       on one port and then across many ports of that host,
       and measuring the rate the relay actually allows against
       `relay.min_spacing`, `relay.window` and `relay.window_cap`, including clock/window
-      boundaries: a full cap just before any boundary and another just after it must fail. Under `/v2/`, cover initiation accounting, concurrent attempts and
-      failed/cancelled initiated dials. For every served profile, test restart, concurrent
-      replicas, aliases and domain moves against both bounds. Lose in-memory counters and
+      boundaries: a full cap just before any boundary and another just after it must fail.
+      Cover initiation accounting, concurrent attempts and failed/cancelled initiated dials. For every served profile, test restart, concurrent
+      replicas, aliases and domain moves against every bound. Lose in-memory counters and
       verify conservative refusal until safe. Inspect expiration of old state and backups;
       reject retained past-window dial history. (`DST-3`, `OPR-5`, `OPR-7`, `OPR-10`)
+
+      Record one host on two passes and drive both flat out at once: each gets its own spacing and
+      its own full window, and neither slows the other. Then bring one address to `relay.address_cap`
+      from several passes and under several names, of one pass and of different ones, and where the relay
+      carries NAT64 also in its IPv6 form. Each probe of the ceiling has a valid AUTH, an
+      eligible address, and room in its own pass budget for the name it uses, spacing included, so that
+      only the ceiling can refuse it. A pass that has used its reserved share there is refused with `pace`
+      and code 1008, under any of its names, and no dial starts. A pass that has started none, and one that
+      is one dial short of `relay.reserved_dials`, each start a dial, and it is counted. Over the whole run
+      no window holds more dials to the address than `DST-3` allows.
+
+      Test atomicity where the starts can be observed and contenders released together, against an address
+      of the tester's own. In each case exactly one dial starts: the address one dial below
+      `relay.address_cap` and two passes that have used their shares; the address at its ceiling and one
+      pass, one dial short of its share, on two names at once; one pass with one dial left under
+      `relay.window_cap` on one name. Spacing alone can decide that last case, so repeat it on a controlled
+      clock: hold the second contender at the start of its dial until the first has started and
+      `relay.min_spacing` has passed, with the earlier dials still in the window. It is refused. Where both
+      prefixes are served, repeat every case with one contender on each.
+
+      Serve a name with two addresses, bring the one `DST-5` puts first to its ceiling, keep the other
+      eligible and below its own, and use a pass whose share at the first is used: it is refused with
+      `pace` and code 1008, and neither address receives a dial. Where the relay carries both families,
+      let the resolver return the IPv6 address before the IPv4 one, and check also that an unpaced dial
+      goes to the IPv4 one.
+
+      After a restart a pass that never dialed is refused as well, until the wait is over. Where `limits`
+      is published, its `dial_pace` is what was measured. (`DST-3`, `DST-5`, `PAS-3`, `WIR-6`, `WIR-19`)
 - [ ] **CNF-14** Exercise DST-4, DST-5 and DST-6 at registration and every dial. Check refusal
       of loopback, private and link-local IPv4 and IPv6, metadata endpoints, IPv4-mapped IPv6,
       alternate numeric spellings, every address in `fixtures/refusals/addresses.json` both as a

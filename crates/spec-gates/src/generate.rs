@@ -82,6 +82,12 @@ fn answers() -> Value {
         "families": ["ipv4"],
         "sessions_per_pass": 8,
         "bytes_per_second": 524_288,
+        "dial_pace": {"min_spacing_secs": 1, "window_secs": 900, "window_cap": 200, "address_cap": 800, "reserved_dials": 20},
+    });
+    // Without the members a relay may leave out.
+    let fewer_limits = json!({
+        "ports": [[1, 65535]],
+        "families": ["ipv4", "ipv6"],
         "dial_pace": {"min_spacing_secs": 1, "window_secs": 900, "window_cap": 200},
     });
     let unavailable = |reason| json!({"status": "unavailable", "reason": reason});
@@ -92,6 +98,7 @@ fn answers() -> Value {
     let holding: &[&str] = &["status", "buy"];
     let rows = [
         (&["GET"] as &[&str], 200, json!({"status": "none", "terms": terms, "limits": limits})),
+        (&["GET"], 200, json!({"status": "none", "terms": terms, "limits": fewer_limits})),
         (offer, 200, json!({"status": "none", "terms": terms})),
         (offer, 200, unavailable("sales-off")),
         (offer, 200, unavailable("sales-paused")),

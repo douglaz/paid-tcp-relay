@@ -24,24 +24,47 @@ reported as unavailable in the same way as a DST-4 exclusion, and supports no eq
 until an eligible external route for it is demonstrated. For why this is an exception and not the
 rule, see `ADR-0003`.
 
-**DST-3** Dials to a recorded destination MUST be **paced**: at least `relay.min_spacing`
-between dials to one destination, and at most `relay.window_cap` dials to one destination per
-`relay.window` (`bundle/timing.toml`, `OPR-7`). The window slides: a dial counts from its start until
-`relay.window` later, so no interval of that length, one end included, holds more than the cap. A
-counter reset at fixed times does not satisfy this. Both bounds are kept per recorded host, as the
-record is: dials to different ports of one host MUST share one spacing and one window, so changing
-the port never buys another dial. A dial the pace does not allow is refused with
-reason `pace` (`WIR-7`). Under `/v2/`, consume the spacing and window slot atomically when
+**DST-3** Dials to a recorded destination MUST be **paced**: each pass has a budget of its own, and
+each address has a ceiling over all passes, which leaves every pass a reserved share. All three count
+started dials, and `bundle/timing.toml` holds their figures (`OPR-7`).
+
+1. **Pass budget.** Per pass and recorded host: at least `relay.min_spacing` between dials, and at most
+   `relay.window_cap` dials per `relay.window`. Dials to different ports of one host MUST share one
+   spacing and one window, so changing the port never buys another dial. Another pass's dials MUST NOT
+   count here, not even toward the spacing.
+2. **Address ceiling.** Per numeric address dialed, over all passes and all names: once
+   `relay.address_cap` dials have started in the current `relay.window`, only a dial within a reserved
+   share may start. It sets no spacing.
+3. **Reserved share.** The ceiling MUST NOT refuse a pass that has started fewer than
+   `relay.reserved_dials` dials to that address, under whatever names, in the current window. Those dials
+   still count toward the ceiling.
+
+So a dial starts only if the pass budget allows it, and either the address is below its ceiling or the
+pass is below its reserved share. Any other is refused with reason `pace` (`WIR-7`).
+
+The pass budget is kept per recorded host, as the record is. The ceiling and the reserved share are kept
+per address, the checked one the relay connects to (`DST-5`): several names for one address, of one pass
+or of several, share its ceiling, and one pass's names share one reserved share. An IPv6 address that
+stands for an IPv4 one counts as the IPv4 address it reaches, as `DST-4` judges it.
+
+The window slides: a dial counts from its start until `relay.window` later, so no interval of that
+length, one end included, holds more than `relay.window_cap` dials of one pass to one host. A counter
+reset at fixed times does not satisfy this. For an address, no such interval holds more than
+`relay.address_cap` dials and `relay.reserved_dials` more for each pass that dialed it.
+
+Take all counts, and consume the spacing and the window slots, in one atomic step when
 the dial starts, not when check 6 admits an unstarted reservation. Serialize concurrent
-attempts at initiation so they cannot exceed either bound. Failed or cancelled initiated
+attempts at initiation, across passes too, so they cannot exceed any bound. Failed or cancelled initiated
 dials are not refunded. Pacing is what makes a wide port range useless as a scanning service;
 together with `DST-1`, a cap on the number of recorded destinations (`PAS-8`), payment (`PAS-1`)
 and revocation (`PAS-5`), it is what keeps the relay from being the open proxy `OPR-1` forbids.
+For why there are two bounds and a reserved share, see `ADR-0007`.
 
-Restart MUST NOT refund consumed spacing or window capacity. `OPR-5` says "Event-derived values
-may exist only as in-memory current-window pacing state and MUST NOT be exported to a
+Restart MUST NOT refund consumed spacing, window capacity or room under a ceiling. `OPR-5` says
+"Event-derived values may exist only as in-memory current-window pacing state and MUST NOT be exported to a
 collector or store." When restart loses event-derived pacing state, refuse conservatively
-until both bounds can be met. Concurrent replicas and OPR-10 aliases or domain
+until every bound can be met, for every pass and address. The reserved share does not shorten that
+wait: the relay no longer knows who has used it. Concurrent replicas and OPR-10 aliases or domain
 moves MUST NOT multiply or reset these limits. Discard event-derived state when its current
 window no longer needs it; neither logs nor backups may preserve past-window dial history.
 
@@ -88,7 +111,9 @@ environment-exclusion predicate.
 connection if **any** answer is forbidden by `DST-4`, and MUST connect to the checked numeric
 address with no second resolution inside the dialer. The check applies to retries and to
 refreshed DNS results; a redirect or an alternate target is a new destination requiring the same
-authorization and the same check. v1 dials the first admitted answer (`WIR-11`).
+authorization and the same check. Under both profiles the relay dials one address, the first answer: IPv4
+answers come before IPv6 ones, each in the order the resolver gave them. Check 6 of `WIR-6` is for that address: a dial its
+ceiling refuses is not tried at the next answer.
 
 A name that yields no address to check is refused with reason `address` and close code 1008: it does
 not exist, its answer holds no address, the resolver fails, or the resolver has not answered within
@@ -119,3 +144,5 @@ asked to. What bounds the residual is economic, and is stated so that nobody mis
 cryptographic bound: a pass buys a capped, paced, revocable, paid view of a handful of
 addresses, where the same money rents a machine with none of those limits. A tool strictly
 worse than what an attacker already has does not attract them.
+Dials to one address are bounded for each pass and for all passes together (`DST-3`). More passes buy more
+of them, by one reserved share each and at the price of a pass each.

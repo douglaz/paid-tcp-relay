@@ -12,6 +12,7 @@ const OVERVIEW: &str = "00-overview.md";
 const CHECKLIST: &str = "05-conformance-checklist.md";
 const BUNDLE: &str = "bundle/timing.toml";
 const PACING: &str = "formal/RelayFormal/Pacing.lean";
+const SHARED: &str = "formal/RelayFormal/SharedPacing.lean";
 const SESSION: &str = "formal/RelayFormal/Session.lean";
 const COVERAGE: &str = "crates/spec-gates/baselines/coverage.json";
 const CITATIONS: &str = "crates/spec-gates/baselines/citations.json";
@@ -343,6 +344,12 @@ fn timing() {
         (lean(&PARAMS.replace("200", "201")), Fail("Pacing.lean: copies min_spacing, window, window_cap")),
         (lean(&PARAMS.replace("200", "200 + 1")), Fail("Pacing.lean: copies")),
         (lean(&format!("{PARAMS}\n{PARAMS}")), Fail("Pacing.lean: copies")),
+        (vec![swap(SHARED, "ceiling := 800", "ceiling := 801")], Fail("copies address_cap, reserved_dials")),
+        (
+            vec![swap(SHARED, "reserve := 20", "reserve := 21")],
+            Fail(r#"copies address_cap, reserved_dials as [["800", "21"]], not once as ["800", "20"]"#),
+        ),
+        (vec![swap(SHARED, "reserve := 20", "reserve := 20 * 2")], Fail("SharedPacing.lean: copies")),
         (drift("dialTimeout := 15", "dialTimeout := 15 * 100"), Fail("Session.lean: copies")),
         (drift("dialTimeout := 15", "dialTimeout := 16"), Fail("Session.lean: copies")),
     ];

@@ -1,8 +1,9 @@
 /-!
 # Pacing: DST-3, OPR-5, OPR-10
 
-The pacer is generic in the key it counts under. `DST-3` fixes the key to the recorded host; the
-other keys show what goes wrong without that, and what the prose still leaves open (finding A-05):
+The pacer is generic in the key it counts under. `DST-3`'s pass budget is this pacer with the pass and
+the recorded host as the key; `SharedPacing.lean` adds the ceiling of an address. The other keys show
+what goes wrong without either:
 
 * every target sharing a key shares one budget (`paced_*`);
 * targets with distinct keys have no common budget at all (`distinct_keys_admit_burst`).
@@ -249,9 +250,9 @@ theorem paced_span (P : Params) (key : T → K) (st : State T K) (h : Reach P ke
 
 /-! ## The host key: port sweeping buys nothing
 
-`DST-3`: "Both bounds are kept per recorded host, as the record is: dials to different ports of one
-host MUST share one spacing and one window, so changing the port never buys another dial." The host
-type `H` is arbitrary, so `H := Pass × Host` gives the same results for a budget per pass. -/
+`DST-3`: "Dials to different ports of one host MUST share one spacing and one window, so changing the
+port never buys another dial." The host type `H` is arbitrary, and `H := Pass × Host` is `DST-3`'s
+budget per pass (`shared_refines_pacing`). -/
 
 /-- A dial target as the URL names it. -/
 structure Target (H : Type) where
@@ -521,7 +522,8 @@ theorem port_keyed_pacing_admits_instant_sweep (P : Params) (cap_pos : 0 < P.cap
     (fun i => ⟨host, i⟩) (fun i j h => by simpa using h) cap_pos n
   exact ⟨st, h1, h2⟩
 
-/-- Finding A-05: if the budget is per pass and host, `n` passes have `n` budgets for one host. -/
+/-- Finding A-05: `n` passes have `n` budgets for one host, so without a ceiling nothing bounds what the
+host receives. -/
 theorem pass_keyed_pacing_multiplies (P : Params) (cap_pos : 0 < P.cap) (host : H) (n : Nat) :
     ∃ st : State (Nat × H) (Nat × H), Reach P id st ∧
       st.hist = (List.range n).reverse.map (fun i => (0, (i, host))) := by
@@ -531,7 +533,7 @@ theorem pass_keyed_pacing_multiplies (P : Params) (cap_pos : 0 < P.cap) (host : 
 
 omit [DecidableEq H] in
 /-- Finding A-05: names are keys too. `n` recorded DNS names resolving to one address have `n`
-budgets for it when pacing is keyed on the host as written. -/
+budgets for it when pacing is keyed on the host as written, which is why the ceiling counts addresses. -/
 theorem name_keyed_pacing_multiplies (P : Params) (cap_pos : 0 < P.cap) (address : H) (n : Nat) :
     ∃ st : State (Nat × H) Nat, Reach P Prod.fst st ∧
       st.hist = (List.range n).reverse.map (fun name => (0, (name, address))) := by
