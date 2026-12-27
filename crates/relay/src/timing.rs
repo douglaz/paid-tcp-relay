@@ -104,36 +104,51 @@ impl Limits {
         let mut table =
             toml::from_str::<Defaults>(defaults).expect("the compiled-in limits are sound").limits;
         for (name, value) in changes {
+            let Some(default) = table.get(&name) else {
+                return Err(format!("limits.{name} is not a limit of this program"));
+            };
+            // The value may be a secret pasted in the wrong place, so no message repeats it.
+            let fault = match (default, &value) {
+                (toml::Value::String(_), toml::Value::String(text)) => seconds(text).err(),
+                (toml::Value::String(_), _) => Some(DURATION),
+                (_, toml::Value::Integer(_)) => None,
+                _ => Some("must be a whole number"),
+            };
+            if let Some(fault) = fault {
+                return Err(format!("limits.{name} {fault}"));
+            }
             // Zero turns a limit into a stop, and no count here is meaningful beyond 32 bits.
             if value.as_integer().is_some_and(|count| !(1..=i64::from(u32::MAX)).contains(&count)) {
                 return Err(format!("limits.{name} must be from 1 to {}", u32::MAX));
             }
-            if table.insert(name.clone(), value).is_none() {
-                return Err(format!("limits.{name} is not a limit of this program"));
-            }
+            table.insert(name, value);
         }
-        let limits: Self =
-            table.try_into().map_err(|error| format!("[limits] is invalid: {}", error.message()))?;
+        let limits: Self = table.try_into().map_err(|_| "[limits] is invalid")?;
         if limits.unauthenticated_reserve >= limits.unauthenticated_connections
-            || limits.unauthenticated_connections > limits.total_connections
+            || limits.unauthenticated_connections >= limits.total_connections
         {
             return Err("limits: unauthenticated_reserve must be below unauthenticated_connections, \
-                        and that at most total_connections"
+                        and that below total_connections"
                 .into());
         }
         Ok(limits)
     }
 }
 
-/// A positive whole number of seconds, minutes, hours or days, such as `"15m"`.
+const DURATION: &str = "must be a duration: a number and one of s, m, h and d, such as \"15m\"";
+
 fn duration<'de, D: Deserializer<'de>>(input: D) -> Result<Duration, D::Error> {
-    let text = String::deserialize(input)?;
+    seconds(&String::deserialize(input)?).map_err(D::Error::custom)
+}
+
+/// A positive whole number of seconds, minutes, hours or days, such as `"15m"`.
+fn seconds(text: &str) -> Result<Duration, &'static str> {
     let unit = match text.chars().last() {
         Some('s') => 1,
         Some('m') => 60,
         Some('h') => 3600,
         Some('d') => 86400,
-        _ => return Err(D::Error::custom("a duration is a number and one of s, m, h and d")),
+        _ => return Err(DURATION),
     };
     text[..text.len() - 1]
         .parse::<u32>()
@@ -141,7 +156,7 @@ fn duration<'de, D: Deserializer<'de>>(input: D) -> Result<Duration, D::Error> {
         .and_then(|number| number.checked_mul(unit))
         .filter(|seconds| *seconds > 0)
         .map(|seconds| Duration::from_secs(seconds.into()))
-        .ok_or_else(|| D::Error::custom("a duration must be positive and fit 32 bits of seconds"))
+        .ok_or("must be a positive duration that fits 32 bits of seconds")
 }
 
 #[cfg(test)]
@@ -164,13 +179,20 @@ mod tests {
             ("window_cap = 900", "limits.window_cap is not a limit"),
             ("sessions_per_pass = 0", "limits.sessions_per_pass must be from 1"),
             ("total_connections = 9999999999", "limits.total_connections must be from 1"),
-            ("write_stall = \"0s\"", "must be positive"),
-            ("write_stall = \"\"", "a duration is a number"),
-            ("write_stall = 60", "[limits] is invalid"),
+            ("write_stall = \"0s\"", "must be a positive"),
+            ("write_stall = \"\"", "limits.write_stall must be a duration"),
+            ("write_stall = 6012345", "limits.write_stall must be a duration"),
+            ("write_stall = \"private\"", "limits.write_stall must be a duration"),
+            ("write_stall = \"private9s\"", "limits.write_stall must be a positive"),
+            ("max_pending = \"private\"", "limits.max_pending must be a whole number"),
+            ("max_pending = [\"private\"]", "limits.max_pending must be a whole number"),
+            ("max_pending = -6012345", "limits.max_pending must be from 1"),
             ("unauthenticated_reserve = 32", "unauthenticated_reserve must be below"),
+            ("total_connections = 32", "and that below total_connections"),
         ] {
             let error = with(text).err().unwrap();
             assert!(error.contains(wanted), "{text}: {error}");
+            assert!(!error.contains("private") && !error.contains("6012345"), "{error}");
         }
     }
 }

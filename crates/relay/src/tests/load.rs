@@ -131,7 +131,8 @@ async fn a_full_relay_stays_within_its_limits_and_starves_nobody() {
     // Some systems start with fewer open files than two ends of every connection take.
     let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
     setrlimit(Resource::RLIMIT_NOFILE, soft.max(hard.min(4096)), hard).unwrap();
-    let count = Config::parse(crate::testing::LIVE).unwrap().limits.total_connections;
+    let limits = Config::parse(crate::testing::LIVE).unwrap().limits;
+    let count = limits.total_connections - limits.unauthenticated_connections;
     let hosts: Vec<_> = (0..count).map(|n| format!("8.8.8.{n}")).collect();
     let process = Process::start(&hosts, false).await;
     let served = process.served();
@@ -141,16 +142,22 @@ async fn a_full_relay_stays_within_its_limits_and_starves_nobody() {
         assert_eq!(answer, json!({"ok": true}));
         tunnels.push(ws);
     }
-    // One more gets no answer at all, until one of the others leaves.
-    let mut extra = TcpStream::connect(process.address).await.unwrap();
-    let refused = timeout(Duration::from_secs(2), extra.read(&mut [0])).await.unwrap();
-    assert!(matches!(refused, Ok(0) | Err(_)));
+    // One more is refused until one of the others leaves. Control requests still get their answer, as many at
+    // once as one visitor may have.
+    let extra = &Signer::new(count as u8);
+    assert_eq!(served.tunnel(extra, &hosts[count - 1], 22).await.1, json!({"ok": false, "reason": "pace"}));
+    let mut waiting = Vec::new();
+    for _ in 1..limits.unauthenticated_per_visitor {
+        waiting.push(served.tls().await);
+    }
+    assert_eq!(served.post(&Signer::new(1).control(&["status"])).await.1["status"], "active");
+    drop(waiting);
     let mut leaving = tunnels.pop().unwrap();
     leaving.close(None).await.unwrap();
     while leaving.next().await.is_some() {}
     drop(leaving);
     tokio::time::sleep(timing().min_spacing).await;
-    let (ws, answer) = served.tunnel(&Signer::new(count as u8), &hosts[count - 1], 22).await;
+    let (ws, answer) = served.tunnel(extra, &hosts[count - 1], 22).await;
     assert_eq!(answer, json!({"ok": true}));
     tunnels.push(ws);
 

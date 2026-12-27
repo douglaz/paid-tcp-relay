@@ -356,6 +356,11 @@ async fn the_lookup_takes_nothing_from_the_time_of_the_dial() {
     tokio::join!(client, relay.tunnel(server, "slow.example", "22", places(&relay)));
 }
 
+/// The header of a message that no limit has room for.
+fn huge(opcode: u8) -> [u8; 14] {
+    [0x80 | opcode, 0xff, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
 /// When a client sends its first byte too many.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Moment {
@@ -372,8 +377,9 @@ async fn the_first_fragment_of_a_message_before_ok_ends_the_connection() {
     let holder = Signer::new(1);
     let fragment = |opcode| Message::Frame(Frame::message(vec![1], OpCode::Data(opcode), false));
     for moment in [Moment::WithTheAuth, Moment::WhileTheNameIsLookedUp, Moment::WhileTheDialIsOpen] {
-        for frame in
-            [fragment(Data::Binary), fragment(Data::Text), Message::binary(vec![1]), Message::text("{}")]
+        let frames =
+            [fragment(Data::Binary), fragment(Data::Text), Message::binary(vec![1]), Message::text("{}")];
+        for (frame, header) in frames.map(|frame| (Some(frame), 0)).into_iter().chain([(None, 1), (None, 2)])
         {
             let lab = &lab;
             lab.world.dials.lock().unwrap().clear();
@@ -393,7 +399,10 @@ async fn the_first_fragment_of_a_message_before_ok_ends_the_connection() {
                         }
                     }
                 }
-                client.send(frame.clone()).await.unwrap();
+                match &frame {
+                    Some(frame) => client.send(frame.clone()).await.unwrap(),
+                    None => client.get_mut().write_all(&huge(header)).await.unwrap(),
+                }
                 next(&mut client).await
             };
             let (seen, ()) = tokio::join!(client, relay.tunnel(server, host, "22", places(&relay)));
@@ -402,16 +411,19 @@ async fn the_first_fragment_of_a_message_before_ok_ends_the_connection() {
             assert_eq!(lab.world.dialed().len(), dialed, "{moment:?}");
         }
     }
-    // Before the AUTH a binary message has no place either, from its first fragment on.
+    // Before the AUTH a binary message has no place either, from its first fragment on and at any size. Only
+    // the AUTH itself can be too large.
     let relay = lab.relay(Node::default());
-    let (server, mut client) = sockets(&lab.config, 4096).await;
-    let client = async {
-        next(&mut client).await.unwrap();
-        client.send(fragment(Data::Binary)).await.unwrap();
-        next(&mut client).await
-    };
-    let (seen, ()) = tokio::join!(client, relay.tunnel(server, HOST, "22", places(&relay)));
-    assert_eq!(seen, Err((1002, String::new())));
+    for (bytes, code) in [(&[0x02, 0x81, 0, 0, 0, 0, 1][..], 1002), (&huge(2), 1002), (&huge(1), 1009)] {
+        let (server, mut client) = sockets(&lab.config, 4096).await;
+        let client = async {
+            next(&mut client).await.unwrap();
+            client.get_mut().write_all(bytes).await.unwrap();
+            next(&mut client).await
+        };
+        let (seen, ()) = tokio::join!(client, relay.tunnel(server, HOST, "22", places(&relay)));
+        assert_eq!(seen, Err((code, String::new())));
+    }
 }
 
 #[tokio::test]

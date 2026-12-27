@@ -96,14 +96,17 @@ impl Usage {
         }
     }
 
-    /// One of the connections a pass may hold at once.
+    /// One of the connections a pass may hold at once. All passes together leave the places of connections
+    /// that have not reached OK free, so that `/pass` and new visitors get in while every tunnel is taken.
     pub fn session(&self, key: &str) -> Result<Session<'_>, Refusal> {
         let mut sessions = held(&self.sessions);
-        let count = sessions.entry(key.into()).or_default();
-        if *count >= self.limits.sessions_per_pass {
+        let tunnels = self.limits.total_connections - self.limits.unauthenticated_connections;
+        if sessions.values().sum::<usize>() >= tunnels
+            || sessions.get(key).is_some_and(|count| *count >= self.limits.sessions_per_pass)
+        {
             return Err(Refusal::Pace);
         }
-        *count += 1;
+        *sessions.entry(key.into()).or_default() += 1;
         Ok(Session {
             usage: self,
             key: key.into(),
@@ -269,6 +272,9 @@ mod tests {
         assert!(usage.session("second").is_ok());
         slots.pop();
         assert!(usage.session("first").is_ok());
+        let tunnels = defaults().total_connections - defaults().unauthenticated_connections;
+        slots.extend((slots.len()..tunnels).map(|n| usage.session(&n.to_string()).unwrap()));
+        assert!(usage.session("another").is_err());
         let address = [192, 0, 2, 1].into();
         for _ in 0..defaults().visitor_connections {
             assert!(usage.visitor(address));
@@ -379,7 +385,9 @@ mod tests {
             session.transfer(frame).await;
         }
         assert!(Instant::now() - start >= Duration::from_secs(1));
-        let keys = (0..defaults().total_connections).map(|i| i.to_string()).collect::<Vec<_>>();
+        drop(session);
+        let tunnels = defaults().total_connections - defaults().unauthenticated_connections;
+        let keys = (0..tunnels).map(|i| i.to_string()).collect::<Vec<_>>();
         let mut sessions: Vec<_> = keys.iter().map(|key| usage.session(key).unwrap()).collect();
         let start = Instant::now();
         for i in 0..defaults().total_bytes_per_second * 2 / frame {

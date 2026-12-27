@@ -12,8 +12,8 @@ settlement_poll = "10s"             # how often each of them is looked up at the
 node_timeout = "4s"                 # one exchange with the Lightning node
 
 # Connections
-total_connections = 128
-unauthenticated_connections = 32    # connections that have not reached OK
+total_connections = 128             # tunnels get what the next limit leaves of these
+unauthenticated_connections = 32    # connections that have not reached OK, and those to /pass
 unauthenticated_per_visitor = 12
 unauthenticated_reserve = 8         # the last of those places, only for visitors that hold none
 sessions_per_pass = 8               # connections one pass holds at once, published in the offer

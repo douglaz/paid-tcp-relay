@@ -142,7 +142,9 @@ total_connections = 256
 The figures the specification names come from [`bundle/timing.toml`](../bundle/timing.toml). They are part of
 the program, and no setting changes them (`OPR-7`).
 
-Every tunnel takes two sockets, so raise the limit of open files with `total_connections`.
+`unauthenticated_connections` of the `total_connections` stay free for new visitors and for `/pass`. The rest is
+how many tunnels can be open at once, and one more is refused as `pace`. Every tunnel takes two sockets, so
+raise the limit of open files with `total_connections`.
 
 ## Watch it
 

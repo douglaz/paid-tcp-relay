@@ -170,6 +170,10 @@ pub async fn auth_message(ws: &mut Ws) -> Result<Value, Ending> {
             Poll::Ready(Ok(auth::event(text.as_bytes()).unwrap_or(Value::Null)))
         }
         Poll::Ready(Some(Ok(Message::Text(_)))) => Poll::Ready(Err(Ending::Close(1009, ""))),
+        // Only an AUTH has a size. A binary message is out of place at any.
+        Poll::Ready(Some(Err(Error::Capacity(_)))) if ws.get_ref().binary => {
+            Poll::Ready(Err(Ending::Close(1002, "")))
+        }
         Poll::Ready(other) => Poll::Ready(Err(ended(other))),
     })
     .await
@@ -180,6 +184,8 @@ pub fn poll_early(ws: &mut Ws, cx: &mut Context<'_>) -> Poll<Ending> {
     match poll_message(ws, cx) {
         Poll::Pending if ws.get_ref().messages > 1 => Poll::Ready(Ending::Close(1002, "")),
         Poll::Pending => Poll::Pending,
+        // Out of place comes before too large.
+        Poll::Ready(Some(Err(Error::Capacity(_)))) => Poll::Ready(Ending::Close(1002, "")),
         Poll::Ready(frame) => Poll::Ready(ended(frame)),
     }
 }

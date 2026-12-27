@@ -110,6 +110,7 @@ async fn bridge(
     mut tcp: impl Io,
     session: &mut Session<'_>,
     payload_pending: &mut bool,
+    most: usize,
 ) -> Ending {
     let mut buf = [0; 16384];
     loop {
@@ -127,6 +128,8 @@ async fn bridge(
                 }
             },
             frame = ws.next() => match frame {
+                // The library's own bound also has room for an AUTH, which may be larger.
+                Some(Ok(Message::Binary(data))) if data.len() > most => return Ending::Close(1009, ""),
                 Some(Ok(Message::Binary(data))) => {
                     session.transfer(data.len()).await;
                     if tcp.write_all(&data).await.is_err() {
@@ -323,7 +326,8 @@ impl<B: Invoices> Relay<B> {
         let Opened { tcp, mut session, claim } = opened;
         let mut payload_pending = false;
         let ending = {
-            let bridge = bridge(&mut ws, tcp, &mut session, &mut payload_pending);
+            let bridge =
+                bridge(&mut ws, tcp, &mut session, &mut payload_pending, self.limits.message_max_bytes);
             tokio::pin!(bridge);
             let forward = poll_fn(|cx| {
                 let state = held(&self.state);
@@ -377,7 +381,8 @@ mod tests {
         let usage = Usage::new(&lab.config.limits);
         let mut session = usage.session("key").unwrap();
         let mut pending = false;
-        let ending = bridge(&mut server, tcp, &mut session, &mut pending).await;
+        let ending =
+            bridge(&mut server, tcp, &mut session, &mut pending, lab.config.limits.message_max_bytes).await;
         let said = format!("{ending:?}");
         finish(&mut server, ending, pending, lab.config.limits.send_timeout).await;
         said
@@ -404,15 +409,22 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn text_and_oversized_messages_end_a_tunnel() {
-        let lab = Lab::new();
-        let most = lab.config.limits.message_max_bytes;
-        for (message, code) in [(Message::text("x"), 1002), (Message::binary(vec![0; most + 1]), 1009)] {
-            let (server, mut client, tcp, _destination) = ends(&lab, 2 * most, 1024).await;
-            let peer = async {
-                client.send(message).await.unwrap();
-                assert_eq!(crate::testing::next(&mut client).await, Err((code, String::new())));
-            };
-            tokio::join!(carry(&lab, server, tcp), peer);
+        let mut lab = Lab::new();
+        // One limit above what an AUTH may take, and one below.
+        for most in [2 * timing().auth_max_bytes, 1000] {
+            lab.config.limits.message_max_bytes = most;
+            for (message, code) in [(Message::text("x"), 1002), (Message::binary(vec![0; most + 1]), 1009)] {
+                let (server, mut client, tcp, mut destination) = ends(&lab, 4 * most, 2 * most).await;
+                let peer = async {
+                    client.send(Message::binary(vec![1; most])).await.unwrap();
+                    client.send(message).await.unwrap();
+                    assert_eq!(crate::testing::next(&mut client).await, Err((code, String::new())));
+                };
+                tokio::join!(carry(&lab, server, tcp), peer);
+                let mut arrived = Vec::new();
+                destination.read_to_end(&mut arrived).await.unwrap();
+                assert_eq!(arrived, vec![1; most]);
+            }
         }
     }
 
