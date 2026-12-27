@@ -52,9 +52,9 @@ async fn child() {
     task.await.unwrap().unwrap();
 }
 
-struct Process {
-    child: Child,
-    lab: Lab,
+pub struct Process {
+    pub child: Child,
+    pub lab: Lab,
     address: SocketAddr,
 }
 
@@ -68,6 +68,11 @@ impl Drop for Process {
 impl Process {
     /// Starts the program with a pass for each host, the first for signer 1 and so on.
     async fn start(hosts: &[String], front: bool) -> Self {
+        let passes = hosts.iter().zip(1..).map(|(host, n)| (Signer::new(n).public(), pass(&[host])));
+        Self::with(passes.collect(), front, "backup_interval = \"1s\"").await
+    }
+
+    pub async fn with(book: crate::ledger::Book, front: bool, limits: &str) -> Self {
         let mut lab = Lab::new();
         let port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let (address, ready) = (port(), port());
@@ -78,13 +83,12 @@ impl Process {
             .replace("0.0.0.0:8443", &address.to_string())
             .replace("127.0.0.1:9080", &ready.to_string())
             .replace("192.0.2.0/24", front)
-            + "\n[limits]\nbackup_interval = \"1s\"\n";
+            + "\n[limits]\n"
+            + limits;
         std::fs::write(dir.join("paid.toml"), &text).unwrap();
         lab.config = Config::parse(&text).unwrap();
         let Outside::At(outside) = echo().await else { unreachable!() };
         std::fs::write(dir.join("outside"), outside.to_string()).unwrap();
-        let book: crate::ledger::Book =
-            hosts.iter().zip(1..).map(|(host, n)| (Signer::new(n).public(), pass(&[host]))).collect();
         crate::testing::write_private(&lab.state("passes.json"), serde_json::to_vec(&book).unwrap());
         let output = |name: &str| File::create(dir.join(name)).unwrap();
         let child = Command::new(std::env::current_exe().unwrap())
@@ -108,7 +112,7 @@ impl Process {
         process
     }
 
-    fn served(&self) -> Served<'_> {
+    pub fn served(&self) -> Served<'_> {
         Served { address: self.address, trust: &self.lab.world.trust, task: None }
     }
 

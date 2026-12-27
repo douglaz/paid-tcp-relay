@@ -169,7 +169,8 @@ the program, and no setting changes them (`OPR-7`).
 
 `unauthenticated_connections` of the `total_connections` stay free for new visitors and for `/pass`. The rest is
 how many tunnels can be open at once, and one more is refused as `pace`. Every tunnel takes two sockets, so
-raise the limit of open files with `total_connections`.
+raise the limit of open files with `total_connections`. [`docs/load-figures.md`](load-figures.md) says what one machine
+carried, and how to measure yours.
 
 Whoever has an active pass can always open one tunnel. Two rules see to that:
 
