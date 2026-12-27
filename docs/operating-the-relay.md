@@ -55,7 +55,7 @@ capability, and runs on a read-only root:
    It must validate DNSSEC, return private addresses unchanged, and log no question. Its head says how to make the
    root anchor, which the resolver then keeps up to date.
 5. Run `paid-tcp-relay check-config --config paid.toml`. It names what is missing or unusable, and a damaged
-   entry of the ledger by its key. It changes nothing.
+   entry of the ledger by its key, such as a quote without a length, an amount or a payment hash. It changes nothing.
 6. Run `paid-tcp-relay serve --config paid.toml`.
    [`packaging/paid-tcp-relay.service`](../packaging/paid-tcp-relay.service) does it under systemd.
 7. When `paid-tcp-relay health --config paid.toml --probe ready` succeeds and shows `"lnd":"verified"`, set

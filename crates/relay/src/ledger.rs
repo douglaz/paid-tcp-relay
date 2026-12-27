@@ -130,6 +130,10 @@ impl Records {
             {
                 return wrong("has too many destinations, or one that is none");
             }
+            let hash = |hash: &str| HEXLOWER.decode(hash.as_bytes()).is_ok_and(|bytes| bytes.len() == 32);
+            if pass.pending.as_ref().is_some_and(|q| q.length == 0 || q.sats == 0 || !hash(&q.hash)) {
+                return wrong("has a quote without a length, an amount or a payment hash");
+            }
             if let Some(other) = pass.invoice_hash().and_then(|hash| invoices.insert(hash, key)) {
                 return wrong(&format!("has the invoice of {other:?}"));
             }
@@ -543,6 +547,12 @@ mod tests {
         };
         let good = entry(&one, r#""8.8.8.8""#, "");
         let bound = r#","bound_invoice":"aa""#;
+        let quoted = |hash: &str, sats: u64, length: u64| {
+            let quote =
+                Invoice { operator: "o".into(), hash: hash.into(), invoice: "i".into(), sats, length };
+            let pass = Pass { pending: Some(quote), ..Pass::default() };
+            serde_json::to_string(&Book::from([(other.clone(), pass)])).unwrap()
+        };
         for (name, text, named) in [
             ("passes.json", format!("{{{good}}}"), None),
             ("passes.json", format!(r#"{{{good},"{other}":{{"expires":"soon"}}}}"#), Some(other.as_str())),
@@ -553,6 +563,11 @@ mod tests {
                 format!("{{{},{}}}", entry(&one, "", bound), entry(&other, "", bound)),
                 Some(&other),
             ),
+            ("passes.json", quoted(&"ab".repeat(32), 1, 1), None),
+            ("passes.json", quoted(&"ab".repeat(32), 0, 1), Some(&other)),
+            ("passes.json", quoted(&"ab".repeat(32), 1, 0), Some(&other)),
+            ("passes.json", quoted(&"ab".repeat(31), 1, 1), Some(&other)),
+            ("passes.json", quoted(&"AB".repeat(32), 1, 1), Some(&other)),
             ("passes.json", "{".into(), Some("passes.json")),
             ("blocked.json", r#"["a b"]"#.into(), Some("a b")),
             ("removed.json", format!(r#"{{"{other}":["a b"]}}"#), Some(&other)),
@@ -564,6 +579,12 @@ mod tests {
             let said = lab.config.check_state();
             assert_eq!(said.is_err(), named.is_some(), "{text}");
             assert!(said.err().is_none_or(|said| said.contains(named.unwrap())), "{text}");
+            let crate::config::Config { url, paid, limits, .. } = &lab.config;
+            if named.is_some() {
+                let relay =
+                    crate::relay::Relay::load(url, paid, limits, lab.world.machine(), Node::default());
+                assert!(relay.is_err(), "{text}");
+            }
             let left: Vec<_> = fs::read_dir(&lab.config.paid.state_dir).unwrap().flatten().collect();
             assert_eq!((left.len(), fs::read_to_string(lab.state(name)).unwrap()), (1, text));
         }
