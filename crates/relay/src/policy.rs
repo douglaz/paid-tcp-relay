@@ -55,33 +55,36 @@ fn in_range(ip: IpAddr, range: &str) -> bool {
 }
 
 // The IANA special-purpose registries at the revision `DST-6` pins, special allocations refused
-// conservatively.
+// conservatively. What `is_private` has of them is not repeated.
+pub const REFUSED_V4: [&str; 14] = [
+    "0.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "192.31.196.0/24",
+    "192.52.193.0/24",
+    "192.88.99.0/24",
+    "192.175.48.0/24",
+    "198.18.0.0/15",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "224.0.0.0/3",
+];
+
+/// Inside `2000::/3`, outside of which nothing is public.
+pub const REFUSED_V6: [&str; 5] =
+    ["2001::/23", "2001:db8::/32", "2002::/16", "2620:4f:8000::/48", "3fff::/20"];
+
 fn public(ip: IpAddr) -> bool {
-    let blocked: &[&str] = match ip {
-        IpAddr::V4(v4) if v4.is_private() || matches!(v4.octets(), [100, 64..=127, _, _]) => {
-            return false;
-        }
-        IpAddr::V4(_) => &[
-            "0.0.0.0/8",
-            "127.0.0.0/8",
-            "169.254.0.0/16",
-            "192.0.0.0/24",
-            "192.0.2.0/24",
-            "192.31.196.0/24",
-            "192.52.193.0/24",
-            "192.88.99.0/24",
-            "192.175.48.0/24",
-            "198.18.0.0/15",
-            "198.51.100.0/24",
-            "203.0.113.0/24",
-            "224.0.0.0/3",
-        ],
-        IpAddr::V6(_) if in_range(ip, "2000::/3") => {
-            &["2001::/23", "2001:db8::/32", "2002::/16", "2620:4f:8000::/48", "3fff::/20"]
-        }
+    let refused = match ip {
+        IpAddr::V4(v4) if v4.is_private() => return false,
+        IpAddr::V4(_) => &REFUSED_V4[..],
+        IpAddr::V6(_) if in_range(ip, "2000::/3") => &REFUSED_V6,
         _ => return false,
     };
-    blocked.iter().all(|net| !in_range(ip, net))
+    refused.iter().all(|net| !in_range(ip, net))
 }
 
 /// Whether `host` is a destination in the one spelling a pass records (`WIR-1`).

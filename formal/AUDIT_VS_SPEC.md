@@ -316,4 +316,5 @@ These follow from the rules as written and are not defects.
   those files does not fail this build.
 - The registry rows behind A-01 to A-03 were transcribed offline and cross-checked with CPython 3.14.
   Check them against the live registries before editing `DST-6`.
-- No implementation was examined.
+- The proofs are about the model. That the relay in `crates/relay/` decides like it is tested, not proved, and
+  [`README.md`](./README.md) says for what. The compiler of Lean is trusted there.

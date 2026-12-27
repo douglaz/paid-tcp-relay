@@ -21,7 +21,8 @@ After changing a fixture, a rule a fixture exercises, `bundle/timing.toml`, the 
 run, each under `nix develop --command`: `cargo fmt --all --check`,
 `cargo clippy --locked --workspace --all-targets -- -D warnings` and
 `cargo test --locked --workspace`. After changing `Cargo.lock`, write the relay's licence texts again with
-`cargo run --locked -p notices`.
+`cargo run --locked -p notices`. After changing `formal/` or a decision of the relay, compare the two as
+`formal/README.md` says.
 
 Green is evidence only because the workflow breaks a document on every run and asserts the gates
 reject it — one negative-control step per gate that has one, and `.github/workflows/gates.yml`

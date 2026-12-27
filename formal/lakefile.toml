@@ -7,3 +7,8 @@ name = "RelayFormal"
 
 [[lean_lib]]
 name = "RelayAudit"
+
+# Not a default target: only the comparison with the relay program needs it.
+[[lean_exe]]
+name = "relay-decide"
+root = "RelayDecide"
