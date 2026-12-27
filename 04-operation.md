@@ -51,6 +51,11 @@ collector or store. That state is what `DST-3` needs to decide: the start or exp
 the dials in the current window, kept per pass and host, per address, and per pass and address. For pacing across restart, see the same rule. Pass records are not permission to
 retain connection history, including through public version history or indiscriminate backups.
 
+A relay that limits what one visitor asks of it has to count visitors. `WIR-18` says
+"`purchase-limit`: the requester's network address has asked for too many new invoices lately". For such
+a limit a relay MAY keep, in memory only and for the current window of the limit only, a visitor's network
+address with a count and the window's end. It MUST NOT write or export them, or join them with a pass.
+
 The operator's declaration MUST name the actual operated traffic, collection and storage paths,
 shared duties and observers outside its control, and list no operated retained connection
 record. It never excuses a connection log under that control or claims control over a network

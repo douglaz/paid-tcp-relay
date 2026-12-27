@@ -159,10 +159,12 @@ stop forwarding and discard queued payload, cancel pending dials and close late 
 connections. Serialize policy termination with dial initiation and OK transmission so a
 terminal connection neither starts another dial nor sends OK. Close with 1008 and the UTF-8
 Close reason `pass` for revocation, retirement or expiry, or `destination` for host removal.
-Before OK, also send the WIR-7 refusal JSON with that reason; after OK, send no JSON into the
-byte stream. A later policy termination is distinct from a failed admission check and does not
-claim that an already initiated dial never happened. Policy termination and protocol violations
-discard bytes; the normal-EOF drain does not apply to them.
+Before OK, also send the WIR-7 refusal JSON with that reason; after OK, send no JSON into the byte
+stream. When a data message has been sent in part, the relay ends the transport without a Close,
+because the rest of that message would have to go out first. A later policy termination is distinct
+from a failed admission check and does not claim that an already initiated dial never happened.
+Policy termination and protocol violations discard bytes; the normal-EOF drain does not apply to
+them.
 
 These are sent Close outcomes, not delivery guarantees. A browser observes a code and reason
 only if it receives that Close; an empty received Close is observed as 1005, and a lost transport
