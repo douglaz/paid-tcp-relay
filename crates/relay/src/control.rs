@@ -135,12 +135,15 @@ impl<B: Invoices> Relay<B> {
     /// needs no check, because each dial makes its own.
     async fn record(&self, key: &str, host: &str) -> Answer {
         let recorded = Ok((200, json!({"status": "recorded"})));
-        let refused = |state: &State| state.blocked.contains(host) || state.is_removed(key, host);
+        let refuse = |refusal: Refusal| Ok((403, json!({"status": "refused", "reason": refusal.reason()})));
         {
             let state = held(&self.state);
             let pass = state.book.get(key).filter(|p| state.durable && p.active(self.now())).ok_or(())?;
-            if refused(&state) {
+            if state.is_removed(key, host) {
                 return Err(());
+            }
+            if state.blocked.contains(host) {
+                return refuse(Refusal::Address);
             }
             if pass.hosts.contains(host) {
                 return recorded;
@@ -151,15 +154,19 @@ impl<B: Invoices> Relay<B> {
         }
         let checked = async {
             let answers = dns::resolve(self.machine.resolver, host, 1).await?;
+            if held(&self.state).blocks(&answers) {
+                return Err(Refusal::Address);
+            }
             self.config.admit(&answers, (self.machine.interfaces)(), self.now())?;
             Ok::<_, Refusal>(answers)
         };
         let answers = match checked.await {
             Ok(answers) => answers,
-            Err(refusal) => return Ok((403, json!({"status": "refused", "reason": refusal.reason()}))),
+            Err(refusal) => return refuse(refusal),
         };
         self.update(key, |pass, state| {
-            if refused(state) || answers.iter().any(|a| state.blocked.contains(&a.ip().to_string())) {
+            // Either may have come while the name was looked up.
+            if state.is_removed(key, host) || state.blocked.contains(host) || state.blocks(&answers) {
                 return Err(());
             }
             let mut pass = pass.filter(|pass| pass.active(self.now())).ok_or(())?;

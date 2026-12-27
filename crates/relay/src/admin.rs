@@ -317,6 +317,13 @@ mod tests {
         }
         let hashes = [1, 2].map(|n| format!("{n:064x}"));
         let settle = |n: usize, paid_at| Admin::Settle { hash: hashes[n].clone(), paid_at };
+        let quote = |n: usize| Invoice {
+            operator: "o".into(),
+            hash: hashes[n].clone(),
+            invoice: "i".into(),
+            sats: 1,
+            length: 1,
+        };
         // While the node knows the invoice, its answer decides.
         assert!(relay.administer(settle(0, Some(NOW - 5))).is_err());
         relay.invoices.answers(Err(InvoiceError::Missing));
@@ -334,6 +341,9 @@ mod tests {
         relay.administer(settle(0, Some(NOW - 5))).unwrap();
         relay.administer(settle(1, None)).unwrap();
         assert!(relay.administer(settle(1, None)).is_err());
+        // An answer of the node that was on its way meanwhile changes nothing.
+        assert!(relay.settle(&keys[1], &quote(1)).await.is_err());
+        assert_eq!(relay.administer(Admin::Unknown), Ok(vec![]));
         let paid = relay.purchase(&keys[0], false, VISITOR).await.unwrap().1;
         assert_eq!(
             (paid["status"].as_str(), paid["expires"].as_u64()),
@@ -344,10 +354,8 @@ mod tests {
         // The unpaid one can buy again, and neither invoice is ever credited to another key.
         relay.invoices.answers(Ok(None));
         assert_eq!(relay.purchase(&keys[1], true, VISITOR).await.unwrap().0, 402);
-        let hash = hashes[0].clone();
-        let quote = Invoice { operator: "o".into(), hash, invoice: "i".into(), sats: 1, length: 1 };
-        let again = relay
-            .update(&Signer::new(3).public(), |_, _| Ok(Pass { pending: Some(quote), ..Pass::default() }));
+        let again = Pass { pending: Some(quote(0)), ..Pass::default() };
+        let again = relay.update(&Signer::new(3).public(), |_, _| Ok(again));
         assert!(again.is_err());
     }
 

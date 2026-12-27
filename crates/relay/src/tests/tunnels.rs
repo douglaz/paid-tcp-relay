@@ -197,6 +197,13 @@ async fn the_checks_run_in_their_order_and_nothing_is_dialed_before_the_last() {
         assert_eq!(lab.world.dialed().len(), 1);
     }
     drop(slots);
+    // Recording asks the same of an address, and says so (`WIR-18`).
+    let buyer = Signer::new(4);
+    relay.update(&buyer.public(), |_, _| Ok(pass(&[]))).unwrap();
+    for host in ["9.9.9.8", "10.0.0.1", "private.example", "blocked.example"] {
+        let answer = relay.action(&buyer.control(&["record", host]), crate::testing::VISITOR).await;
+        assert_eq!(answer, Ok((403, json!({"status": "refused", "reason": "address"}))), "{host}");
+    }
     relay.usage = Usage::new(&relay.limits);
     assert_eq!(attempt(&relay, &lab.config, &Signer::new(3), HOST, 22).await.0, "pass");
     // An AUTH for another port than the path names.

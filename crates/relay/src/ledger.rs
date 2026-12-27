@@ -173,10 +173,11 @@ mod tests {
         let no_blocks = format!(r#"{{"passes":{passes},"blocked":[]}}"#);
         let (empty, blocks) = (r#"{"passes":{},"blocked":[]}"#, r#"["blocked.example"]"#);
         let removed = format!(r#"{{"{key}":["removed.example"]}}"#);
-        let ledger = |text: &'static str| ("ledger", text);
+        fn ledger(text: &str) -> (&str, &str) {
+            ("ledger", text)
+        }
         // Kept copies from old to new, the files in the state directory, and whether the relay starts.
-        let leak = |text: String| &*Box::leak(text.into_boxed_str());
-        let (full, no_blocks, removed) = (ledger(leak(full)), ledger(leak(no_blocks)), leak(removed));
+        let (full, no_blocks, removed) = (ledger(&full), ledger(&no_blocks), removed.as_str());
         type Case<'a> = (&'a [(&'a str, &'a str)], [Option<&'a str>; 3], bool);
         let cases: [Case; 15] = [
             (&[full], [None, None, None], false),

@@ -357,9 +357,9 @@ paid-tcp-relay, LICENSE-APACHE
 The Rust standard library
 ==============================================================================
 
-The Rust standard library, linked into every Farseed program, and the crates it carries. Taken from
+The Rust standard library, linked into this program, and the crates it carries. The texts are from
 COPYRIGHT-library.html and the licenses folder of the Rust 1.100.0 toolchain, and from the named
-crates' own packages. scripts/third_party_notices.py copies this file into the notices it writes.
+crates' own packages. crates/notices copies this file into the notices it writes.
 
 ---- The Rust standard library: The Rust Project Developers (https://thanks.rust-lang.org), MIT or Apache-2.0. library/backtrace: Copyright 2014 Alex Crichton; library/std/src/sync/mpmc: Copyright 2019 The Crossbeam Project Developers; both MIT or Apache-2.0
 

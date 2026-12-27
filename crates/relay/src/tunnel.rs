@@ -242,7 +242,7 @@ impl<B: Invoices> Relay<B> {
                 return Err(Refusal::Port);
             }
             let answers = dns::resolve(self.machine.resolver, host, port).await?;
-            if answers.iter().any(|a| held(&self.state).blocked.contains(&a.ip().to_string())) {
+            if held(&self.state).blocks(&answers) {
                 return Err(Refusal::Address);
             }
             self.config.admit(&answers, (self.machine.interfaces)(), self.now())

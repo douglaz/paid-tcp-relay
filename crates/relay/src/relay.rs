@@ -15,6 +15,7 @@ use serde::Serialize;
 use std::{
     collections::BTreeSet,
     fs::File,
+    net::SocketAddr,
     sync::{Mutex, MutexGuard},
 };
 use tokio::sync::watch;
@@ -56,6 +57,11 @@ impl State {
 
     pub fn is_removed(&self, key: &str, host: &str) -> bool {
         self.removed.get(key).is_some_and(|hosts| hosts.contains(host))
+    }
+
+    /// Whether the operator blocked one of these addresses.
+    pub fn blocks(&self, answers: &[SocketAddr]) -> bool {
+        answers.iter().any(|answer| self.blocked.contains(&answer.ip().to_string()))
     }
 }
 
@@ -283,8 +289,16 @@ impl<B: Invoices> Relay<B> {
     /// can tell, and the quote stands.
     pub async fn settle(&self, key: &str, invoice: &Invoice) -> Result<Pass, ()> {
         let result = self.invoices.settlement(&invoice.hash, invoice.sats, &invoice.invoice).await;
+        let waits = |state: &State| {
+            let quote = state.book.get(key).and_then(|pass| pass.pending.as_ref());
+            quote.is_some_and(|quote| quote.hash == invoice.hash)
+        };
         if result == Err(InvoiceError::Missing) {
-            held(&self.state).unknown.insert(invoice.hash.clone());
+            let mut state = held(&self.state);
+            // The operator may have decided it since the node was asked.
+            if waits(&state) {
+                state.unknown.insert(invoice.hash.clone());
+            }
         }
         let settlement = self.invoice_result(result)?;
         let mut state = held(&self.state);
@@ -293,9 +307,8 @@ impl<B: Invoices> Relay<B> {
             return Err(());
         }
         let pass = state.book.get(key).cloned().ok_or(())?;
-        let current = pass.pending.as_ref().is_some_and(|quote| quote.hash == invoice.hash);
         match settlement {
-            Some(at) if current => self.conclude(&mut state, key, pass, at),
+            Some(at) if waits(&state) => self.conclude(&mut state, key, pass, at),
             _ => Ok(pass),
         }
     }
