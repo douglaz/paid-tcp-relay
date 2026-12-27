@@ -1,8 +1,9 @@
-//! `serve`: the public listener. It answers `/pass` and carries tunnels below `/v2/`, and knows no other
-//! path.
+//! `serve`: the public listener. It answers `/pass`, carries tunnels below `/v2/`, says at `/healthz` that it
+//! answers, and knows no other path.
 
 use crate::{
     config::Config,
+    control::{alive, respond},
     lnd::Invoices,
     log,
     machine::Machine,
@@ -11,6 +12,7 @@ use crate::{
     relay::Relay,
     tunnel::transport,
 };
+use serde_json::json;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{Arc, OnceLock},
@@ -145,6 +147,10 @@ impl<B: Invoices> Relay<B> {
         }
         if head.starts_with(b"POST /pass HTTP/1.1\r\n") || head.starts_with(b"GET /pass HTTP/1.1\r\n") {
             self.http(&mut stream, &head, visitor).await;
+            return None;
+        }
+        if alive(&head) {
+            self.unless_stopped(respond(&mut stream, 200, "", &json!({"alive": true}))).await;
             return None;
         }
         // Any other host, or a query, asks for something that is not here.

@@ -1,8 +1,8 @@
 # Operating the relay
 
 `paid-tcp-relay` is the relay of this specification as one program ([`crates/relay/`](../crates/relay/)).
-It serves the tunnels of `/v2/` and the purchases of `/pass` and nothing else. The numbered documents
-decide what it does on the wire. This page is about running it.
+It serves the tunnels of `/v2/` and the purchases of `/pass`, says at `/healthz` that it answers, and serves
+nothing else. The numbered documents decide what it does on the wire. This page is about running it.
 
 - [What it needs](#what-it-needs) · [Build](#build) · [Set up](#set-up) · [Configuration](#configuration)
 - [Watch it](#watch-it) · [Operator commands](#operator-commands) · [Payments that need a decision](#payments-that-need-a-decision)
@@ -234,8 +234,9 @@ expired by it end within `clock_poll`.
 ## Watch it
 
 `paid-tcp-relay health --config paid.toml --probe live` succeeds while the process answers, and `--probe ready`
-while it can serve tunnels. `readiness_listen` answers the same as `GET /healthz` and `GET /readyz`. Neither
-exists on the public listener.
+while it can serve tunnels. `readiness_listen` answers the same as `GET /healthz` and `GET /readyz`. Of
+these two, the public listener has only `GET /healthz`, for whoever wants to know from outside whether the relay
+answers. It says nothing about the relay's state, and not that a tunnel can be opened now.
 
 | Member | Good value | Otherwise |
 |---|---|---|
@@ -418,8 +419,7 @@ of the state directory from before the change.
 
 The commands `paid-admin` and `paid-health` still work here for one release, beside `admin` and `health`. The
 earlier program read no environment variable for the paid relay but `SSL_CERT_FILE`, which keeps its name.
-Settings of its allowlist mode are refused by name. Its public listener also answered `GET /healthz`. This one
-answers only on `readiness_listen`, so point probes there first.
+Settings of its allowlist mode are refused by name. `GET /healthz` on the public listener answers as it did there.
 
 Before going back:
 

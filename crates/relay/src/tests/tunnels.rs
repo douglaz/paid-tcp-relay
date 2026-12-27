@@ -138,7 +138,7 @@ async fn another_node_stops_the_sales_and_nothing_that_was_sold() {
 }
 
 #[tokio::test]
-async fn only_the_two_paths_are_served() {
+async fn only_the_known_paths_are_served() {
     let lab = Lab::new();
     let served = lab.serve().await;
     for path in [
@@ -162,10 +162,14 @@ async fn only_the_two_paths_are_served() {
     let mut reply = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut reply)).await;
     assert!(reply.ends_with(&[0x88, 2, 3, 0xf0]), "{}", String::from_utf8_lossy(&reply));
-    assert_eq!(
-        served.request("GET /healthz HTTP/1.1\r\nHost: relay.example\r\n\r\n").await,
-        Default::default()
-    );
+    for path in ["/readyz", "/healthz?x", "/"] {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: relay.example\r\n\r\n");
+        assert_eq!(served.request(&request).await, Default::default(), "{path}");
+    }
+    // This says that the relay answers, whatever name it was asked by, and nothing about its state.
+    let (head, body) = served.request("GET /healthz HTTP/1.1\r\nHost: 192.0.2.1\r\n\r\n").await;
+    assert_eq!((&head[9..12], body.as_str()), ("200", r#"{"alive":true}"#));
+    assert!(head.contains("\r\nContent-Length: 14\r\n"), "{head}");
 
     // The body of a POST has one length and no coding.
     let event = Signer::new(1).control(&["status"]).to_string();

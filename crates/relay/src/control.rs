@@ -308,6 +308,13 @@ fn percent_decoded(host: &str) -> Vec<u8> {
     bytes
 }
 
+/// Whether this is a plain `GET /healthz`. An upgrade of that path is refused like one of any other.
+pub fn alive(head: &[u8]) -> bool {
+    head.starts_with(b"GET /healthz HTTP/1.1\r\n")
+        && fields(head)
+            .is_some_and(|fields| !fields.iter().any(|(name, _)| name.eq_ignore_ascii_case("upgrade")))
+}
+
 /// One JSON answer, and the end of the connection.
 pub async fn respond(stream: &mut (impl AsyncWriteExt + Unpin), code: u16, headers: &str, body: &Value) {
     let body = body.to_string();
