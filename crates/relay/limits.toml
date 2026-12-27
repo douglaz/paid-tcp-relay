@@ -7,12 +7,16 @@
 [limits]
 # Sales
 invoice_lifetime = "15m"            # how long a new invoice can be paid
-active_passes = 64                  # passes that are active or can still become so; at this many, sales pause
+active_passes = 64                  # paid passes that have not ended; at this many, sales pause
 max_pending = 2048                  # invoices waiting for payment; at this many, no new one is made
 pending_reserve = 512               # the last of these places, only for networks that asked for none within
                                     # purchase_window
-settlement_poll = "10s"             # how often each of them is looked up at the node
+settlement_poll = "10s"             # how often a round of questions about all of them begins at the node
 node_timeout = "4s"                 # one exchange with the Lightning node
+node_questions = 25                 # exchanges with it per second, for whatever reason
+node_at_once = 4                    # how many quotes a round asks about at a time
+lapse_interval = "1s"               # quotes that a round finds ended unpaid are stored together, this often
+answer_reuse = "1s"                 # how long its word that an invoice is still open is not asked for again
 
 # Connections
 total_connections = 128             # tunnels get what the next limit leaves of these

@@ -172,18 +172,37 @@ how many tunnels can be open at once, and one more is refused as `pace`. Every t
 raise the limit of open files with `total_connections`. [`docs/load-figures.md`](load-figures.md) says what one machine
 carried, and how to measure yours.
 
-Whoever has an active pass can always open one tunnel. Two rules see to that:
+Two rules keep a tunnel for each active pass. Both count paid passes only: an unpaid quote holds no place.
 
-- **At most `active_passes` are sold.** A pass counts while it is active, and an open quote counts from the moment
-  its invoice is made until it ends, because it can be paid at any time. At the limit, and while no tunnel is left for
-  one more pass, a new key is answered `sales-paused`. A quote that was shown can always be paid.
+- **At `active_passes` the sales pause.** A new key is answered `sales-paused` then, and also while no tunnel is left
+  for one more pass.
 - **A pass that holds a tunnel gets another only from what is left over.** It is refused with `pace` while the free
-  tunnels are no more than the active passes and open quotes that hold none.
+  tunnels are no more than the active passes that hold none.
 
 So `active_passes` cannot be above the number of tunnels, and `check-config` refuses such a value. Without a value of
 your own it follows a smaller number of tunnels by itself. The closer it is to that number, the more passes you can
-sell and the fewer tunnels one pass can count on beyond its first. An invoice that nobody pays holds its place for
-`invoice_lifetime`.
+sell and the fewer tunnels one pass can count on beyond its first.
+
+A quote that was shown can always be paid, so quotes that are paid at the same time can take the number of passes above
+`active_passes`. Up to the number of tunnels, each pass still has one. Above it, a pass that holds none is refused with
+`pace` while every tunnel is taken. It gets the next one that ends, before any pass that holds one already, and its
+client has to ask again for that. No tunnel is ended to make room. The sales go on once enough passes have expired.
+
+### Open quotes
+
+At most `max_pending` invoices wait for payment at a time. A visitor, which is one IPv4 address or one IPv6 /64, gets
+`visitor_purchases` new ones in each `purchase_window`, and the network around it, an IPv4 /24 or an IPv6 /48,
+`network_purchases`. More are answered `purchase-limit`. An attempt counts also when the node then makes no invoice.
+The relay keeps these counts in memory, for the window only (`OPR-5`).
+
+The last `pending_reserve` places are for networks that asked for no invoice within `purchase_window`. While only those
+are left, each network gets one new invoice in a window, so buyers behind one shared network may have to wait for each
+other. Two things to keep when you change these figures:
+
+- `purchase_window` stays longer than `invoice_lifetime`. Otherwise one network can hold more than one of the last
+  places.
+- `max_pending` follows `node_questions`. The relay asks the node about every open quote in turn, at that rate, so with
+  the defaults a round about all of them takes 82 seconds. A holder who asks for `status` does not wait for the round.
 
 `session_bytes_per_second` is for one connection, both directions together, and `total_bytes_per_second` for all of
 them. A WebSocket frame smaller than `message_min_bytes`, such as a ping or an empty message, costs that much, and
@@ -205,7 +224,7 @@ exists on the public listener.
 | `interfaces` | `ok` | the machine's addresses cannot be listed: allow `AF_NETLINK` |
 | `resolver` | `ok` | the resolver does not answer, or cannot resolve: no name can be reached, only numeric destinations |
 | `tls` | `ok` | the new pair is unusable, or the certificate has expired |
-| `lnd` | `verified` | the node does not answer, or is another one |
+| `lnd` | `verified` | the node does not answer, or is another one. `makes no invoices`: it answers, but made none when a buyer last asked. Each such failure pauses the sales for up to `settlement_poll`, and the next invoice that it makes clears this |
 | `sales` | `open`, or `off` as configured | `paused` until the parts above are good; `full` while there is no room for another pass: see [Configuration](#configuration) |
 | `copies` | `ok` | `backup_dir` could not be written: until it can, no buyer is shown a new invoice |
 | `missing_invoices` | `0` | see [Payments that need a decision](#payments-that-need-a-decision); it can stay above `0` for good |

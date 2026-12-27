@@ -325,7 +325,7 @@ impl<B: Invoices> Relay<B> {
                 return Poll::Ready(Err(ending.into()));
             }
             self.standing(&state, &claim)?;
-            let session = self.usage.session(&claim.key, state.entitled(self.now()))?;
+            let session = self.usage.session(&claim.key, state.active(self.now()))?;
             let now = Instant::now();
             state.pace.start(&claim.key, host, to.ip(), now)?;
             let mut dial = (self.machine.connect)(to);

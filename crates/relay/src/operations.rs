@@ -272,15 +272,17 @@ impl<B: Invoices> Relay<B> {
 
     pub fn health_details(&self, tls: &RotatingTls) -> (u16, Value) {
         let inventory = self.inventory_status();
-        let (durable, missing, unanswered) = {
+        let (durable, no_invoices, missing, unanswered) = {
             let state = held(&self.state);
-            (state.durable, state.records.missing.union(&state.unknown).count(), state.unanswered())
+            let missing = state.records.missing.union(&state.unknown).count();
+            (state.durable, state.no_invoices, missing, state.unanswered())
         };
         let node = match *self.node.borrow() {
+            NodeState::WrongNode => "wrong node",
+            _ if no_invoices => "makes no invoices",
             NodeState::Checking => "checking",
             NodeState::Unavailable => "unavailable",
             NodeState::Ready => "verified",
-            NodeState::WrongNode => "wrong node",
         };
         let interfaces = (self.machine.interfaces)().is_some();
         let tls_valid = tls.valid(self.now());
@@ -462,7 +464,7 @@ impl<B: Invoices> Relay<B> {
             if records.missing.contains(hash) || round.kept.contains(hash) {
                 continue;
             }
-            match self.invoices.ended(hash).await {
+            match self.asking().await.ended(hash).await {
                 Ok(true) => old.push(Tidied { key: key.clone(), was: pass.clone(), left: None }),
                 Ok(false) | Err(InvoiceError::Missing | InvoiceError::Invalid) => {
                     round.kept.insert(hash.clone());
@@ -695,6 +697,31 @@ mod tests {
         let operations = Operations::default();
         let news = [false, true, true, false, true].map(|failed| operations.fails_now(failed));
         assert_eq!(news, [false, true, false, false, true]);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_makes_no_invoices_shows_and_pauses_the_sales() {
+        let lab = Lab::new();
+        let tls = RotatingTls::new(&lab.config.tls, &lab.config.url, Some(&lab.world.trust)).unwrap();
+        let relay = lab.relay(Node::default());
+        relay.reconcile_once().await.unwrap();
+        let shown = || {
+            let (code, report) = relay.health_details(&tls);
+            (code, ["lnd", "sales"].map(|name| report[name].as_str().unwrap().to_owned()))
+        };
+        let buy = async || relay.purchase(&Signer::new(1).public(), true, VISITOR).await.unwrap();
+        relay.invoices.failing.store(true, Relaxed);
+        for _ in 0..2 {
+            assert_eq!(buy().await.1["reason"], "invoice-unconfirmed");
+            assert_eq!(buy().await.1["reason"], "sales-paused");
+            assert_eq!(shown(), (200, ["makes no invoices", "paused"].map(str::to_owned)));
+            // The next round of questions lets somebody try again.
+            relay.reconcile_once().await.unwrap();
+            assert_eq!(shown().1, ["makes no invoices", "open"]);
+        }
+        relay.invoices.failing.store(false, Relaxed);
+        assert_eq!(buy().await.0, 402);
+        assert_eq!(shown().1, ["verified", "open"]);
     }
 
     #[tokio::test]

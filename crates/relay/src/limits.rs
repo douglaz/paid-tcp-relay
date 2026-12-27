@@ -24,6 +24,7 @@ pub struct Usage {
     fronts: Arc<Mutex<HashMap<IpAddr, usize>>>,
     sessions: Mutex<HashMap<String, usize>>,
     bandwidth: tokio::sync::Mutex<Bucket>,
+    questions: tokio::sync::Mutex<Bucket>,
 }
 
 impl Usage {
@@ -43,6 +44,7 @@ impl Usage {
             fronts: Arc::default(),
             sessions: Mutex::new(HashMap::new()),
             bandwidth: tokio::sync::Mutex::new(Bucket::new(limits.total_bytes_per_second)),
+            questions: tokio::sync::Mutex::new(Bucket::new(limits.node_questions)),
         }
     }
 
@@ -81,6 +83,11 @@ impl Usage {
             self.window_opened.notify_one();
         }
         allowed
+    }
+
+    /// Waits until the node may be asked one more question. Whoever came first asks first.
+    pub async fn question(&self) {
+        self.questions.lock().await.take(1).await;
     }
 
     pub async fn expire(&self) {

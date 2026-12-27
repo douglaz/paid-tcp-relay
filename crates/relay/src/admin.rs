@@ -197,7 +197,7 @@ impl<B: Invoices> Relay<B> {
         if until <= self.now() || until > u32::MAX.into() {
             return Err(failed(Why::Input, "the end of the pass must be in Unix seconds and in the future"));
         }
-        if !self.usage.spare(state.entitled(self.now())) {
+        if !self.usage.spare(state.active(self.now())) {
             return refused("there is no tunnel left for one more pass");
         }
         Ok(Some(Pass { expires: until, bound_invoice: Some(hash.into()), ..Pass::default() }))
@@ -309,7 +309,7 @@ impl<B: Invoices> Relay<B> {
                 return Err(failed(Why::Refused, message));
             }
         }
-        let answer = self.invoices.settlement(hash, quote.sats, &quote.invoice).await;
+        let answer = self.asking().await.settlement(hash, quote.sats, &quote.invoice).await;
         if answer != Err(InvoiceError::Missing) {
             let _ = self.invoice_result(answer);
             return Err(failed(Why::Refused, KNOWN));
@@ -601,7 +601,7 @@ mod tests {
         relay.administer(settle(1, None)).await.unwrap();
         assert!(relay.administer(settle(1, None)).await.is_err());
         // Who still wanted to ask the node about it need not any more.
-        assert!(relay.settle(&keys[1], &quote(1)).await.unwrap().pending.is_none());
+        assert!(relay.settle(&keys[1], &quote(1), None).await.unwrap().pending.is_none());
         assert_eq!(relay.administer(Admin::Unknown).await, Ok(vec![]));
         let paid = relay.purchase(&keys[0], false, VISITOR).await.unwrap().1;
         assert_eq!(
@@ -705,7 +705,7 @@ mod tests {
     #[tokio::test]
     async fn a_pass_given_by_hand_ends_when_it_was_said_and_its_invoice_buys_no_other() {
         let mut lab = Lab::new();
-        lab.config.limits.total_connections = lab.config.limits.unauthenticated_connections + 3;
+        lab.config.limits.total_connections = lab.config.limits.unauthenticated_connections + 2;
         let relay = lab.relay(Node::default());
         relay.reconcile_once().await.unwrap();
         let signers = [1, 2, 3, 4, 5].map(Signer::new);
@@ -738,7 +738,7 @@ mod tests {
         assert_eq!(status(1).await["status"], "pending");
         assert_eq!(why(give(1, 1, NOW + 86400).await), Why::OpenQuote);
         assert_eq!(why(relay.administer(Admin::Revoke(keys[1].clone())).await), Why::OpenQuote);
-        // With the quote, two more passes fill the three tunnels.
+        // An open quote holds no place, so two more passes fill the two tunnels.
         give(2, 1, NOW + 86400).await.unwrap();
         give(3, 2, NOW + 86400).await.unwrap();
         let hash = "12".repeat(32);

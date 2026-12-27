@@ -88,7 +88,9 @@ impl<B: Invoices> Relay<B> {
             None => {
                 let _guard = Issuing(&self.state, key);
                 let sats = self.config.price_sat;
-                let Ok((hash, invoice)) = self.invoice_result(self.invoices.issue(sats).await) else {
+                let issued = self.asking().await.issue(sats).await;
+                self.keep_issued(&issued);
+                let Ok((hash, invoice)) = self.invoice_result(issued) else {
                     return Ok(unavailable("invoice-unconfirmed"));
                 };
                 if !self.deliverable() {
@@ -111,7 +113,7 @@ impl<B: Invoices> Relay<B> {
             }
         };
         if let Some(invoice) = &pass.pending {
-            match self.settle(key, invoice).await {
+            match self.settle(key, invoice, None).await {
                 Ok(updated) if !self.wrong_node() => pass = updated,
                 _ => return Ok(unavailable("payment-unavailable")),
             }

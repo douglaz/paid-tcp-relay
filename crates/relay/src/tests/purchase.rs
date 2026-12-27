@@ -2,10 +2,10 @@
 
 use crate::{
     admin::{Admin, Why},
-    ledger::{self, NEWEST, Newest, STARTS, load},
+    ledger::{self, Invoice, NEWEST, Newest, STARTS, load},
     lnd::{InvoiceError, Invoices},
     operations::Round,
-    relay::{Relay, held},
+    relay::{NodeState, Relay, held},
     testing::{HOST, Lab, NOW, Node, Signer, VISITOR, pass, vacated, write_private},
     timing::timing,
 };
@@ -17,6 +17,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
     time::Duration,
 };
+use tokio::time::Instant;
 
 #[tokio::test]
 async fn a_pass_is_bought_used_revoked_and_never_comes_back() {
@@ -137,7 +138,7 @@ async fn too_many_purchases_are_refused() {
 }
 
 #[tokio::test]
-async fn every_pass_that_is_sold_finds_a_tunnel_free() {
+async fn only_paid_passes_hold_places_and_each_finds_its_first_tunnel() {
     let mut lab = Lab::new();
     let limits = &mut lab.config.limits;
     // Six tunnels, for at most three passes.
@@ -151,29 +152,39 @@ async fn every_pass_that_is_sold_finds_a_tunnel_free() {
     for key in &keys[..2] {
         relay.update(key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
     }
-    // The open quote counts like a pass, and so it can be paid and used whatever the others take.
-    assert_eq!(relay.purchase(&keys[2], true, VISITOR).await.unwrap().0, 402);
-    assert_eq!(relay.purchase(&keys[3], true, VISITOR).await.unwrap().1["reason"], "sales-paused");
-    assert_eq!(relay.published().1["reason"], "sales-paused");
+    // Quotes that nobody has paid stop no sale, and take nothing from the passes.
+    for key in &keys[2..] {
+        assert_eq!(relay.purchase(key, true, VISITOR).await.unwrap().0, 402);
+    }
+    assert!(relay.sales_open());
     let take = |n: usize| {
         let state = held(&relay.state);
-        relay.usage.session(&keys[n], state.entitled(NOW)).ok()
+        relay.usage.session(&keys[n], state.active(NOW)).ok()
     };
     let mut taken: Vec<_> = (0..4).map(|_| take(0).unwrap()).collect();
     assert!(take(0).is_none());
-    taken.push(take(1).unwrap());
-    assert!(take(1).is_none());
-    assert_eq!(crate::testing::attempt(&relay, &lab.config, &signers[1], HOST, 22).await.0, "pace");
+    taken.extend([take(1).unwrap(), take(1).unwrap()]);
+    // Every tunnel is taken, and then both are paid: one pass more than are sold.
     relay.invoices.answers(Ok(Some(NOW)));
-    assert_eq!(relay.purchase(&keys[2], false, VISITOR).await.unwrap().1["status"], "active");
-    taken.push(take(2).unwrap());
-    // The house is full. Who leaves can come back, and nobody else takes that place.
-    taken.remove(4);
-    assert!(take(0).is_none() && take(2).is_none());
-    taken.push(take(1).unwrap());
-    // More passes could be sold, but there is no tunnel left for one.
-    relay.revoke(&keys[2]).await.unwrap();
+    for key in &keys[2..] {
+        assert_eq!(relay.purchase(key, false, VISITOR).await.unwrap().1["status"], "active");
+    }
+    assert_eq!(relay.published().1["reason"], "sales-paused");
+    relay.update(&keys[2], |_, _| Ok(pass(&[HOST]))).await.unwrap();
+    assert_eq!(crate::testing::attempt(&relay, &lab.config, &signers[2], HOST, 22).await.0, "pace");
+    // Each tunnel that gets free goes to a pass that has none.
+    for new in [2, 3] {
+        drop(taken.remove(0));
+        assert!(take(0).is_none() && take(1).is_none());
+        taken.push(take(new).unwrap());
+    }
+    // Who leaves can come back, and nobody else takes that place.
     drop(taken.pop());
+    assert!([0, 1, 2].iter().all(|n| take(*n).is_none()));
+    taken.push(take(3).unwrap());
+    // One more pass could be sold, but there is no tunnel left for it.
+    relay.revoke(&keys[2]).await.unwrap();
+    relay.revoke(&keys[3]).await.unwrap();
     assert!(!relay.sales_open());
     taken.clear();
     assert!(relay.sales_open());
@@ -182,6 +193,120 @@ async fn every_pass_that_is_sold_finds_a_tunnel_free() {
     // A pass that has expired counts no more.
     lab.world.now.store(NOW + 86400, Relaxed);
     assert!(relay.sales_open());
+}
+
+/// A relay on a ledger of so many quotes, open or lapsed. Each stands under its number.
+fn quoted(lab: &Lab, count: usize, open: bool) -> (Relay<Node>, Vec<String>) {
+    let keys = (1_u64..).map(|n| format!("{n:064x}")).filter(|key| crate::auth::public_key(key).is_some());
+    let keys: Vec<String> = keys.take(count).collect();
+    let row = |key: &String| {
+        let invoice = crate::bolt11::tests::invoice(NOW, crate::testing::INVOICE_LIFETIME);
+        let quote = Invoice { operator: "o".into(), hash: key.clone(), invoice, sats: 1, length: 86400 };
+        let lapsed = (!open).then(|| key.clone());
+        ledger::Pass { pending: open.then_some(quote), bound_invoice: lapsed, ..Default::default() }
+    };
+    let book: ledger::Book = keys.iter().map(|key| (key.clone(), row(key))).collect();
+    write_private(&lab.state("passes.json"), serde_json::to_vec(&book).unwrap());
+    (lab.relay(Node::default()), keys)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_node_gets_few_questions_however_many_quotes_are_open() {
+    let lab = Lab::new();
+    let limits = &lab.config.limits;
+    let (relay, keys) = quoted(&lab, limits.max_pending, true);
+    let (most, start) = (limits.node_questions, Instant::now());
+    let asked = || relay.invoices.asked.lock().unwrap().clone();
+    let holder = async {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        // In the middle of a round, one is paid and its holder asks.
+        let (paid, before) = (keys.last().unwrap(), Instant::now());
+        relay.invoices.answers(Ok(Some(NOW)));
+        let status = relay.purchase(paid, false, VISITOR).await.unwrap().1;
+        relay.invoices.answers(Ok(None));
+        assert_eq!(status["status"], "active");
+        assert!(before.elapsed() < Duration::from_secs(1), "{:?}", before.elapsed());
+    };
+    let (round, ()) = tokio::join!(relay.reconcile_once(), holder);
+    assert!(round.is_ok() && relay.sales_open());
+    assert!(asked().len() >= keys.len() - 10);
+    // One second's worth may come at once.
+    for (n, at) in asked().iter().enumerate() {
+        assert!(n as f64 <= (at.duration_since(start).as_secs_f64() + 1.0) * most as f64);
+    }
+    // A node that does not answer is not asked about every quote.
+    let before = asked().len();
+    relay.invoices.answers(Err(InvoiceError::Unavailable));
+    assert!(relay.reconcile_once().await.is_err());
+    assert!(!relay.sales_open() && asked().len() <= before + limits.node_at_once);
+    // Once it answers, sales go on before the next round is over, because every quote was asked about.
+    relay.invoices.answers(Ok(None));
+    let sells = async {
+        while !relay.sales_open() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! { biased; _ = relay.reconcile_once() => panic!("not before its end"), _ = sells => {} }
+}
+
+#[tokio::test]
+async fn quotes_that_end_unpaid_together_are_stored_together() {
+    let lab = Lab::new();
+    let (relay, keys) = quoted(&lab, 40, true);
+    relay.invoices.answers(Ok(Some(0)));
+    let before = held(&relay.state).number();
+    // Nothing counts when it turns out meanwhile that another node answers.
+    let other = async {
+        while relay.invoices.asked.lock().unwrap().len() < 10 {
+            tokio::task::yield_now().await;
+        }
+        relay.node.send_replace(NodeState::WrongNode);
+    };
+    assert!(tokio::join!(relay.reconcile_once(), other).0.is_err());
+    assert_eq!(held(&relay.state).number(), before);
+    relay.reconcile_once().await.unwrap();
+    let state = held(&relay.state);
+    assert!(state.number() <= before + 3, "{} changes", state.number() - before);
+    for key in &keys {
+        let pass = &state.records.passes[key];
+        assert!(pass.pending.is_none() && !pass.began() && pass.bound_invoice.as_ref() == Some(key));
+    }
+    assert_eq!(state.unanswered(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_about_an_open_quote_is_used_again_for_a_moment() {
+    let mut lab = Lab::new();
+    let reuse = Duration::from_secs(1);
+    lab.config.limits.answer_reuse = reuse;
+    let relay = lab.relay(Node::default());
+    relay.reconcile_once().await.unwrap();
+    let key = Signer::new(1).public();
+    for _ in 0..10 {
+        assert_eq!(relay.purchase(&key, true, VISITOR).await.unwrap().0, 402);
+    }
+    assert_eq!(relay.invoices.asked.lock().unwrap().len(), 1);
+    relay.invoices.answers(Ok(Some(NOW)));
+    tokio::time::sleep(reuse).await;
+    assert_eq!(relay.purchase(&key, false, VISITOR).await.unwrap().1["status"], "active");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_thousand_lapsed_quotes_leave_no_thousand_records() {
+    let lab = Lab::new();
+    let (relay, _) = quoted(&lab, 1000, false);
+    assert!(relay.changes_copied().await);
+    let before = Files::of(&lab);
+    relay.invoices.answers(Ok(Some(0)));
+    relay.tidy_once(&mut Round::default()).await.unwrap();
+    drop(relay);
+    // One stays, because the program takes a file without any for a lost one.
+    let stored: ledger::Book = load(&lab.state("passes.json")).unwrap().unwrap();
+    assert_eq!(stored.len(), 1);
+    // A stop right after the removal, or between it and the copy before it, is no loss.
+    assert!(starts(&lab));
+    before.put(&lab);
+    assert!(starts(&lab));
 }
 
 #[tokio::test]
@@ -268,7 +393,7 @@ async fn an_invoice_is_not_shown_after_a_change_that_came_while_it_was_copied() 
             1 => relay.invoice_result::<()>(Err(InvoiceError::WrongNode)).unwrap_err(),
             2 => {
                 relay.invoices.answers(Ok(Some(0)));
-                relay.settle(&key, &quote).await.unwrap();
+                relay.settle(&key, &quote, None).await.unwrap();
             }
             _ => {}
         }

@@ -2,8 +2,9 @@
 
 use crate::{
     auth::Refusal,
+    bolt11::payable_until,
     dns,
-    ledger::{self, Edit, Invoice, Pass, Records},
+    ledger::{self, Edit, Invoice, Pass, Records, Tidied},
     limits::Usage,
     lnd::{InvoiceError, Invoices, Lnd},
     log,
@@ -13,6 +14,7 @@ use crate::{
     settings::Settings,
     timing::Limits,
 };
+use futures_util::future::join_all;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
@@ -44,8 +46,10 @@ pub struct State {
     /// Payment hashes of quotes the node has no record of, as of its last answer.
     pub unknown: BTreeSet<String>,
     /// Payment hashes of open quotes that the node said, since the start, can still be paid, and
-    /// did not forget since.
-    pub answered: BTreeSet<String>,
+    /// did not forget since. With each, when it said so last.
+    pub answered: BTreeMap<String, Instant>,
+    /// Whether the node failed to make the last invoice it was asked for, although it answers.
+    pub no_invoices: bool,
     /// Since when a change is being written.
     pub writing: Option<Instant>,
     /// By relay key and host, how often the operator removed it since the start. A connection from before a
@@ -68,6 +72,12 @@ impl State {
             Edit::Pass(_, Pass { pending: None, bound_invoice: Some(hash), .. }) => {
                 self.answered.remove(hash);
                 self.unknown.remove(hash);
+            }
+            Edit::Tidy(records) => {
+                for quote in records.iter().filter_map(|record| record.was.pending.as_ref()) {
+                    self.answered.remove(&quote.hash);
+                    self.unknown.remove(&quote.hash);
+                }
             }
             Edit::Refuse { pass, host } => {
                 *self.removals.entry(pass.clone()).or_default().entry(host.clone()).or_default() += 1;
@@ -111,17 +121,15 @@ impl State {
     /// relay restored from a copy may still owe somebody a pass.
     pub fn unanswered(&self) -> usize {
         let quotes = self.records.passes.values().filter_map(|pass| pass.pending.as_ref());
-        quotes.filter(|quote| !self.answered.contains(&quote.hash)).count()
+        quotes.filter(|quote| !self.answered.contains_key(&quote.hash)).count()
     }
 
-    /// The keys that have a pass, or that can have one at any moment because they have a quote or get one now.
-    pub fn entitled(&self, now: u64) -> impl Iterator<Item = &str> {
+    /// The keys that have a paid pass now. An unpaid quote holds no place.
+    pub fn active(&self, now: u64) -> impl Iterator<Item = &str> {
         let passes = self.records.passes.iter();
-        let passes = passes.filter(move |(_, pass)| pass.active(now) || pass.pending.is_some());
-        passes.map(|(key, _)| key.as_str()).chain(self.issuing.iter().map(String::as_str))
+        passes.filter(move |(_, pass)| pass.active(now)).map(|(key, _)| key.as_str())
     }
 
-    /// Whether the operator blocked one of these addresses.
     /// What was `admitted` of these answers, unless the operator blocked one of them.
     pub fn unblocked(
         &self,
@@ -266,7 +274,8 @@ impl<B: Invoices> Relay<B> {
                 numbered: 0,
                 issuing: BTreeSet::new(),
                 unknown: BTreeSet::new(),
-                answered: BTreeSet::new(),
+                answered: BTreeMap::new(),
+                no_invoices: false,
                 writing: None,
                 removals: BTreeMap::new(),
                 pace: Pace::new(restart, limits.paced_destinations),
@@ -397,6 +406,22 @@ impl<B: Invoices> Relay<B> {
         })
     }
 
+    /// Keeps whether the node makes invoices. While it does not, sales pause until the next round of questions, and
+    /// then somebody may try again.
+    pub fn keep_issued<T>(&self, issued: &Result<T, InvoiceError>) {
+        let mut state = held(&self.state);
+        match issued {
+            Ok(_) => state.no_invoices = false,
+            Err(InvoiceError::Invalid | InvoiceError::Missing) => {
+                state.no_invoices = true;
+                if !self.wrong_node() {
+                    self.node.send_replace(NodeState::Unavailable);
+                }
+            }
+            Err(InvoiceError::Unavailable | InvoiceError::WrongNode) => {}
+        }
+    }
+
     /// Whether another node than the expected one answered last. Nothing it says about an invoice counts.
     pub fn wrong_node(&self) -> bool {
         *self.node.borrow() == NodeState::WrongNode
@@ -404,10 +429,10 @@ impl<B: Invoices> Relay<B> {
 
     pub async fn reconcile_once(&self) -> Result<(), ()> {
         let mut observed = self.node.subscribe();
-        self.invoice_result(self.invoices.verify().await)?;
+        self.invoice_result(self.asking().await.verify().await)?;
         {
             // A failure that came meanwhile wins over this answer.
-            let _state = held(&self.state);
+            let state = held(&self.state);
             if observed.has_changed().map_err(|_| ())? {
                 return Err(());
             }
@@ -416,16 +441,35 @@ impl<B: Invoices> Relay<B> {
                 observed.mark_unchanged();
                 log(format_args!("the expected node answers again"));
             }
+            // Only the first round since the start has to end before the relay sells.
+            if state.unanswered() == 0 {
+                self.node.send_replace(NodeState::Ready);
+                observed.mark_unchanged();
+            }
         }
-        let pending: Vec<_> = held(&self.state)
+        let mut pending: Vec<_> = held(&self.state)
             .records
             .passes
             .iter()
             .filter_map(|(key, pass)| Some((key.clone(), pass.pending.clone()?)))
             .collect();
-        for (key, invoice) in pending {
-            let _ = self.settle(&key, &invoice).await;
-            if self.wrong_node() {
+        // Those whose time ends first, because they may be about to give their places back.
+        pending.sort_by_cached_key(|(_, invoice)| payable_until(&invoice.invoice));
+        let (lapsed, mut since) = (Mutex::default(), Instant::now());
+        let mut chunks = pending.chunks(self.limits.node_at_once).peekable();
+        while let Some(some) = chunks.next() {
+            join_all(some.iter().map(|(key, invoice)| self.settle(key, invoice, Some(&lapsed)))).await;
+            // Of a node that does not answer, the next round asks again.
+            let failed = observed.has_changed().map_err(|_| ())?;
+            if failed || chunks.peek().is_none() || since.elapsed() >= self.limits.lapse_interval {
+                since = Instant::now();
+                let lapsed = std::mem::take(&mut *held(&lapsed));
+                // Nothing counts that another node may have said. What is not stored is asked about again.
+                if !lapsed.is_empty() && !self.wrong_node() {
+                    let _ = self.store(&self.writer().await?, Edit::Tidy(lapsed.into())).await;
+                }
+            }
+            if failed {
                 return Err(());
             }
         }
@@ -456,16 +500,22 @@ impl<B: Invoices> Relay<B> {
             && self.deliverable()
     }
 
-    /// Whether one more pass can be sold and always find a tunnel free.
+    /// Whether there is room for one more pass, and a tunnel for it.
     pub fn vacancy(&self, state: &State) -> bool {
-        let entitled = || state.entitled(self.now());
-        entitled().count() < self.limits.active_passes && self.usage.spare(entitled())
+        let active = || state.active(self.now());
+        active().count() < self.limits.active_passes && self.usage.spare(active())
     }
 
     /// Whether what the relay knows of its addresses lets a new pass record and dial at all.
     pub fn deliverable(&self) -> bool {
         Inventory::load(&self.config.inventory_file).is_ok_and(|inventory| inventory.valid_until > self.now())
             && (self.machine.interfaces)().is_some()
+    }
+
+    /// The node, once it may be asked one more question.
+    pub async fn asking(&self) -> &B {
+        self.usage.question().await;
+        &self.invoices
     }
 
     /// The addresses of a host. A pass has only so many names looked up at once, and the next one waits.
@@ -493,8 +543,13 @@ impl<B: Invoices> Relay<B> {
     }
 
     /// Asks the node about one quote and records what it says (`PAS-11`). An error means that nobody
-    /// can tell, and the quote stands.
-    pub async fn settle(&self, key: &str, invoice: &Invoice) -> Result<Pass, ()> {
+    /// can tell, and the quote stands. One that ended unpaid goes to `lapsed`, for whoever stores many at once.
+    pub async fn settle(
+        &self,
+        key: &str,
+        invoice: &Invoice,
+        lapsed: Option<&Mutex<Vec<Tidied>>>,
+    ) -> Result<Pass, ()> {
         let _turn = self.turn(&invoice.hash, 1).await;
         {
             // Whoever had the turn before may have decided it.
@@ -503,8 +558,13 @@ impl<B: Invoices> Relay<B> {
             if pass.pending.as_ref().is_none_or(|quote| quote.hash != invoice.hash) {
                 return Ok(pass.clone());
             }
+            // The word of a moment ago still holds.
+            let last = state.answered.get(&invoice.hash);
+            if last.is_some_and(|at| at.elapsed() < self.limits.answer_reuse) && !self.wrong_node() {
+                return Ok(pass.clone());
+            }
         }
-        let result = self.invoices.settlement(&invoice.hash, invoice.sats, &invoice.invoice).await;
+        let result = self.asking().await.settlement(&invoice.hash, invoice.sats, &invoice.invoice).await;
         if result == Err(InvoiceError::Missing) {
             let mut state = held(&self.state);
             state.unknown.insert(invoice.hash.clone());
@@ -512,6 +572,13 @@ impl<B: Invoices> Relay<B> {
         }
         let settlement = self.invoice_result(result)?;
         held(&self.state).unknown.remove(&invoice.hash);
+        if let Some(lapsed) = lapsed.filter(|_| settlement == Some(0)) {
+            let was = held(&self.state).records.passes.get(key).cloned().ok_or(())?;
+            let left =
+                Pass { pending: None, expires: 0, bound_invoice: Some(invoice.hash.clone()), ..was.clone() };
+            held(lapsed).push(Tidied { key: key.into(), was, left: Some(left.clone()) });
+            return Ok(left);
+        }
         let writer = match settlement {
             Some(_) => Some(self.writer().await?),
             None => None,
@@ -522,7 +589,7 @@ impl<B: Invoices> Relay<B> {
                 return Err(());
             }
             if settlement.is_none() {
-                state.answered.insert(invoice.hash.clone());
+                state.answered.insert(invoice.hash.clone(), Instant::now());
             }
             state.records.passes.get(key).cloned().ok_or(())?
         };

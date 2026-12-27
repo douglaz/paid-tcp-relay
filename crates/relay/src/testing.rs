@@ -198,6 +198,8 @@ impl Lab {
         let mut config = Config::parse(&LIVE.replace("/run/relay", dir.0.to_str().unwrap())).unwrap();
         config.listen = (Ipv4Addr::LOCALHOST, 0).into();
         config.paid.readiness_listen = (Ipv4Addr::LOCALHOST, 0).into();
+        // A test changes the node's answer and asks again at once.
+        config.limits.answer_reuse = std::time::Duration::ZERO;
         let world = World {
             now: Arc::new(NOW.into()),
             interfaces: Arc::new(Mutex::new(Some(vec!["8.8.4.4".parse().unwrap()]))),
@@ -251,11 +253,18 @@ pub struct Node {
     /// Whether it makes no invoice now.
     pub failing: AtomicBool,
     pub answer: Mutex<Result<Option<u64>, InvoiceError>>,
+    /// When it was asked about an invoice.
+    pub asked: Mutex<Vec<tokio::time::Instant>>,
 }
 
 impl Default for Node {
     fn default() -> Self {
-        Self { issued: AtomicUsize::new(0), failing: false.into(), answer: Mutex::new(Ok(None)) }
+        Self {
+            issued: AtomicUsize::new(0),
+            failing: false.into(),
+            answer: Mutex::new(Ok(None)),
+            asked: Mutex::default(),
+        }
     }
 }
 
@@ -284,12 +293,14 @@ impl Invoices for Node {
 
     async fn settlement(&self, _: &str, _: u64, _: &str) -> Result<Option<u64>, InvoiceError> {
         let answer = *self.answer.lock().unwrap();
+        self.asked.lock().unwrap().push(tokio::time::Instant::now());
         // On its way, for as long as a test polls nothing.
         tokio::task::yield_now().await;
         answer
     }
 
     async fn ended(&self, _: &str) -> Result<bool, InvoiceError> {
+        self.asked.lock().unwrap().push(tokio::time::Instant::now());
         self.answer.lock().unwrap().map(|answer| answer == Some(0))
     }
 }

@@ -54,6 +54,12 @@ pub struct Limits {
     pub settlement_poll: Duration,
     #[serde(deserialize_with = "duration")]
     pub node_timeout: Duration,
+    pub node_questions: usize,
+    pub node_at_once: usize,
+    #[serde(deserialize_with = "duration")]
+    pub lapse_interval: Duration,
+    #[serde(deserialize_with = "duration")]
+    pub answer_reuse: Duration,
     pub total_connections: usize,
     pub unauthenticated_connections: usize,
     pub unauthenticated_per_visitor: usize,
