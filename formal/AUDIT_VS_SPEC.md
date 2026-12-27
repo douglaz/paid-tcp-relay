@@ -250,6 +250,14 @@ this (`Session.policyFor`):
 - `Session.options_refuse_under_v2_only`: each option refuses under `/v2/` what `/v1/` admits in the
   same world.
 
+`DST-5` says what an uncovered family does to a name with answers in both: "The uncovered answers MUST
+pass `DST-4` all the same".
+
+- `Destination.dns_any_forbidden_answer_refused`: a forbidden answer refuses the name, covered or not.
+- `Destination.first_covered_answer_dialed`: if none is forbidden, the first covered one is dialed, whatever
+  uncovered ones come before it.
+- `Destination.uncovered_answers_refused`: a name with uncovered answers only is refused.
+
 So a relay that serves both prefixes does not protect an excluded public environment address, or keep
 to its declared coverage, against a `/v1/` connection. The `Destination` theorems about exclusions and
 coverage are about a policy that has them, and so about `/v2/`. Registration-time use of the exclusions

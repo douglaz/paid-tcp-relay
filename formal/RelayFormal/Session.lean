@@ -521,11 +521,11 @@ theorem no_byte_before_ok (C : Crypto Key Id Sig) (ctx : Ctx) (t0 : Nat) (c : Co
       cases i <;> simp [handle] at hx
       subst hx; cases data
 
-/-- `DST-4`, `DST-5`: if any answer the AUTH was accepted on is no longer admitted when the queued dial
+/-- `DST-4`, `DST-5`: if any answer the AUTH was accepted on is forbidden by `DST-4` when the queued dial
 would start, no dial starts and the refusal is `address`, whichever answer was going to be dialed. -/
 theorem queued_dial_rechecks_every_answer (C : Crypto Key Id Sig) (ctx : Ctx) (w : World Key)
     (k : Key) (a b : Addr) (as : List Addr) (since : Nat) (mem : b ∈ as)
-    (bad : admitTarget (policyFor ctx w.policy) ctx.port b = false)
+    (bad : eligible (policyFor ctx w.policy) b = false)
     (ungated : gate ctx w (⟨.admitted k a as, since⟩ : Conn Key Id Sig) = none) :
     step C ctx w ⟨.admitted k a as, since⟩ .startDial =
       (⟨.closed, since⟩, [.refuse .address, .close 1008]) := by

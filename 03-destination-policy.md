@@ -21,7 +21,8 @@ relay MUST refuse a port or family outside it before any dial, evaluated with `W
 refused with the existing reason `address`, with no change to frame, reason string, close code,
 check order or pass record. The record is still read at the host. Omitted coverage MUST be
 reported as unavailable in the same way as a DST-4 exclusion, and supports no equal-view claim
-until an eligible external route for it is demonstrated. For why this is an exception and not the
+until an eligible external route for it is demonstrated. For a DNS name with answers in both families, see
+DST-5. For why this is an exception and not the
 rule, see `ADR-0003`.
 
 **DST-3** Dials to a recorded destination MUST be **paced**: each pass has a budget of its own, and
@@ -114,6 +115,11 @@ refreshed DNS results; a redirect or an alternate target is a new destination re
 authorization and the same check. Under both profiles the relay dials one address, the first answer: IPv4
 answers come before IPv6 ones, each in the order the resolver gave them. Check 6 of `WIR-6` is for that address: a dial its
 ceiling refuses is not tried at the next answer.
+
+Where a declared tunnel coverage (`DST-2`) leaves out an address family, that one address is the first
+answer in the covered family. The uncovered answers MUST pass `DST-4` all the same, so one forbidden
+answer in either family refuses the name. A name whose answers are all in the uncovered family is refused
+as an address of that family is.
 
 A name that yields no address to check is refused with reason `address` and close code 1008: it does
 not exist, its answer holds no address, the resolver fails, or the resolver has not answered within

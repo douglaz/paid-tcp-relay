@@ -192,7 +192,10 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       unrelated public positive controls. Check reporting against DST-2: "A DST-4 exclusion
       MUST be reported as unavailable coverage, never as closed ports or a successful outside-in
       verification." Refuse a public DNS name changing to a private address, mixed public and
-      private answers, and retries. Refuse as address/1008, with no dial, a name that does not exist,
+      private answers, and retries. Where the tunnel coverage leaves out a family, serve a name with admitted
+      answers in both and observe the dial to the first covered one, add a forbidden answer in either
+      family and observe address/1008 with no dial, and the same for a name with uncovered answers only.
+      Refuse as address/1008, with no dial, a name that does not exist,
       one with an empty answer, a failing resolver and one slower than `relay.dns_timeout`. Refuse
       every address on the operator's metadata list, one of them globally unicast. Observe numeric dialer targets and successful public controls on
       SSH and another port, or on the covered ports where a narrower tunnel coverage is declared.

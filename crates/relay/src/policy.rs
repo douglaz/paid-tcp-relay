@@ -245,6 +245,10 @@ mod tests {
             assert_eq!(admit(&[eligible, at(ip)]), Err(Refusal::Address), "{ip}");
         }
         assert_eq!(admit(&[eligible_v6, eligible, at("11.93.74.9")]), Ok(eligible));
+        // A forbidden address refuses the name whatever family the others are of (`DST-5`).
+        for ip in ["10.1.2.3", "::1"] {
+            assert_eq!(admit(&[eligible_v6, at(ip)]), Err(Refusal::Address), "{ip}");
+        }
         assert_eq!(admit(&[eligible_v6]), Err(Refusal::Family));
         assert_eq!(admit(&[]), Err(Refusal::Address));
         // Nothing is known to be safe without the machine's own addresses or a current inventory.

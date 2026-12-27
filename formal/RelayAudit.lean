@@ -48,6 +48,7 @@ end RelayAudit
 #print axioms RelayFormal.Destination.global6_false_of_row
 #print axioms RelayFormal.Destination.forbidden_ipv6_class_refused
 #print axioms RelayFormal.Destination.encapsulation_never_global
+#print axioms RelayFormal.Destination.ssrf_encapsulated_ipv4_ineligible
 #print axioms RelayFormal.Destination.ssrf_encapsulated_ipv4_refused
 #print axioms RelayFormal.Destination.ssrf_encapsulated_class_refused
 #print axioms RelayFormal.Destination.ssrf_encapsulated_self_refused
@@ -56,11 +57,14 @@ end RelayAudit
 #print axioms RelayFormal.Destination.translated_prefix_judged_by_embedded_ipv4
 #print axioms RelayFormal.Destination.embedding_prefix_refused_outright
 #print axioms RelayFormal.Destination.admitted_address_sound
+#print axioms RelayFormal.Destination.admitAddr_eq
 #print axioms RelayFormal.Destination.stale_inventory_fails_closed
 #print axioms RelayFormal.Destination.options_only_refuse
 #print axioms RelayFormal.Destination.environment_exclusion_covers_every_port
 #print axioms RelayFormal.Destination.uncovered_port_refused
 #print axioms RelayFormal.Destination.dns_any_forbidden_answer_refused
+#print axioms RelayFormal.Destination.first_covered_answer_dialed
+#print axioms RelayFormal.Destination.uncovered_answers_refused
 #print axioms RelayFormal.Destination.no_forbidden_ipv4_behind_ipv6
 #print axioms RelayFormal.Destination.dialed_address_was_checked
 #print axioms RelayFormal.Destination.registry_only_admits_every_nat64_wrapping
