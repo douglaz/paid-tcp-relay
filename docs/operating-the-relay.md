@@ -79,9 +79,9 @@ lists ranges:
 
 List every address of the workload, the node, the service and the public front in `own`, and the pod and
 service pools, the control plane and shared services in `environment`. Neither may be empty. The program adds
-the addresses on its machine's own interfaces, which it lists again before each dial. Without a valid, current inventory
-it records and dials nothing. Replace the file by renaming a new one over it, before a change of addresses and
-before `valid_until`. The program reads it again without a restart.
+the addresses on its machine's own interfaces, which it lists again before each dial. Without a valid, current
+inventory it records and dials nothing. Replace the file by renaming a new one over it, before a change of
+addresses and before `valid_until`. The program reads it again without a restart.
 
 Metadata endpoints of the platform go into `metadata_endpoints`. The usual ones are built in.
 

@@ -17,8 +17,8 @@ specification.
 you report done. Run it unpiped — a pipe reports the pipeline's status, not the gate's. Name one gate
 instead of `all` to run it alone.
 
-After changing a fixture, `bundle/timing.toml`, a rule a fixture exercises, the workflow or `crates/`, also run, each under
-`nix develop --command`: `cargo fmt --all --check`,
+After changing a fixture, a rule a fixture exercises, `bundle/timing.toml`, the workflow or `crates/`, also
+run, each under `nix develop --command`: `cargo fmt --all --check`,
 `cargo clippy --locked --workspace --all-targets -- -D warnings` and
 `cargo test --locked --workspace`. After changing `Cargo.lock`, write the relay's licence texts again with
 `cargo run --locked -p notices`.
@@ -57,9 +57,9 @@ list or count names its source instead of restating it.
   specification does not name goes into `crates/relay/limits.toml` with its default (`OPR-7`).
 - **The files in the state directory outlive the program.** An earlier version refuses a member it does not
   know, so new data gets a file of its own. `crates/relay/tests/live/` holds files that version wrote.
-- **A test takes no network and no real time.** `Machine` supplies the clock, the resolver, the interfaces and
-  the dial; `crates/relay/src/testing.rs` has the stand-ins.
-- **The relay prints nothing about a connection** (`OPR-5`), in an error message either.
+- **A test needs no network beyond loopback, no privilege and no waiting.** `Machine` supplies the clock, the
+  resolver, the interfaces and the dial; `crates/relay/src/testing.rs` has the stand-ins.
+- **The relay prints nothing about a connection** (`OPR-5`), not even in an error message.
 
 ## Consumers
 
