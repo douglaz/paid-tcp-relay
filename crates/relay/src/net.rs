@@ -13,7 +13,7 @@ use std::{
     task::{Context, Poll, ready},
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_rustls::rustls::{
     self, RootCertStore, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
@@ -22,7 +22,7 @@ use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
         Error, Message,
-        protocol::{CloseFrame, WebSocketConfig},
+        protocol::{CloseFrame, WebSocketConfig, frame::Frame},
     },
 };
 
@@ -54,11 +54,13 @@ pub struct Watched<S> {
     payload: u64,
     pub messages: usize,
     pub binary: bool,
+    /// How many bytes the stream has taken from the library to send.
+    pub taken: u64,
 }
 
 impl<S> Watched<S> {
     pub fn new(inner: S) -> Self {
-        Self { inner, watching: false, header: Vec::new(), payload: 0, messages: 0, binary: false }
+        Self { inner, watching: false, header: Vec::new(), payload: 0, messages: 0, binary: false, taken: 0 }
     }
 
     pub fn watch(&mut self) {
@@ -120,7 +122,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, bytes)
+        let taken = ready!(Pin::new(&mut self.inner).poll_write(cx, bytes))?;
+        self.taken += taken as u64;
+        Poll::Ready(Ok(taken))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -197,6 +201,21 @@ pub async fn send_json(ws: &mut Ws, value: Value, within: Duration) -> bool {
 pub async fn close(ws: &mut Ws, code: u16, reason: &'static str, within: Duration) {
     let frame = CloseFrame { code: code.into(), reason: reason.into() };
     let _ = tokio::time::timeout(within, ws.send(Message::Close(Some(frame)))).await;
+}
+
+/// Sends a Close in place of a message that the library holds and of which the stream has taken nothing. It goes
+/// past the library, which must not be used again, so that the message never goes out.
+pub async fn close_instead(ws: &mut Ws, code: u16, reason: &'static str, within: Duration) {
+    let mut frame = Vec::new();
+    if Frame::close(Some(CloseFrame { code: code.into(), reason: reason.into() })).format(&mut frame).is_ok()
+    {
+        let stream = ws.get_mut();
+        let _ = tokio::time::timeout(within, async {
+            stream.write_all(&frame).await?;
+            stream.flush().await
+        })
+        .await;
+    }
 }
 
 // The provider without a post-quantum key exchange, for its light build. What a tunnel carries has an

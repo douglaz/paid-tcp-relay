@@ -191,8 +191,8 @@ async fn a_dial_is_counted_exactly_when_it_starts() {
     let refused = attempt(&range.relay, &config, &Signer::new(1), "two.example", 22).await;
     assert_eq!((refused, range.dials()), (("address".into(), 1008), 0));
 
-    // A message comes in at that same moment, or while the step that starts the dial is under way.
-    for (moment, dials) in [(0, 0), (1, 1)] {
+    // A message comes in at that same moment, or while the addresses are checked for the last time.
+    for moment in [0, 1] {
         let (server, mut ws) = sockets(&config, 4096).await;
         let slot = Arc::new(Mutex::new(None::<WebSocketStream<DuplexStream>>));
         let (client, looks) = (slot.clone(), AtomicUsize::new(0));
@@ -210,14 +210,52 @@ async fn a_dial_is_counted_exactly_when_it_starts() {
         };
         tokio::join!(authorized, range.relay.tunnel(server, FIRST, "22", places(&range.relay)));
         let mut ws = slot.lock().unwrap().take().unwrap();
-        assert_eq!((next(&mut ws).await, range.dials()), (Err((1002, String::new())), dials));
+        assert_eq!((next(&mut ws).await, range.dials()), (Err((1002, String::new())), 0));
     }
 
-    // Only the dial that started has taken anything.
+    // Only a dial that started takes anything.
     range.relay.machine.interfaces = Box::new(|| Some(vec![]));
-    assert_eq!(range.attempt(1, "two.example").await, "started");
-    assert_eq!(range.attempt(1, FIRST).await, "paced");
+    for host in ["two.example", FIRST] {
+        assert_eq!(range.attempt(1, host).await, "started");
+        assert_eq!(range.attempt(1, host).await, "paced");
+    }
     assert_eq!(range.dials(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_last_check_leaves_the_dial_its_time_and_sees_a_pass_that_expired() {
+    let mut range = Range::new(&[], &[FIRST]).await;
+    *range.lab.world.outside.lock().unwrap() = Outside::Silent;
+    let (config, brief) = (range.lab.config.clone(), Duration::from_millis(2));
+    // The second look at the interfaces takes as long as a dial may, and the clock goes on by `passed` seconds.
+    let slow = |range: &mut Range, passed: u64| {
+        let (looks, clock) = (AtomicUsize::new(0), range.lab.world.now.clone());
+        range.relay.machine.interfaces = Box::new(move || {
+            if looks.fetch_add(1, Relaxed) == 1 {
+                let _ = advance(timing().dial_timeout).now_or_never();
+                clock.fetch_add(passed, Relaxed);
+            }
+            Some(vec![])
+        });
+    };
+    slow(&mut range, 0);
+    let (server, mut client) = sockets(&config, 4096).await;
+    let client = async {
+        authorize(&mut client, &Signer::new(1), FIRST, 22).await;
+        while range.dials() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let mut answer = std::pin::pin!(next(&mut client));
+        advance(timing().dial_timeout - brief).await;
+        tokio::task::yield_now().await;
+        assert!(answer.as_mut().now_or_never().is_none());
+        advance(2 * brief).await;
+        assert_eq!(answer.await.unwrap()["reason"], "dial");
+    };
+    tokio::join!(client, range.relay.tunnel(server, FIRST, "22", places(&range.relay)));
+    slow(&mut range, 86400);
+    let refused = attempt(&range.relay, &config, &Signer::new(2), FIRST, 22).await;
+    assert_eq!((refused, range.dials()), (("pass".into(), 1008), 1));
 }
 
 #[tokio::test(start_paused = true)]

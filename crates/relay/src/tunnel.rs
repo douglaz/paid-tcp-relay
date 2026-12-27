@@ -90,10 +90,15 @@ async fn refuse(ws: &mut Ws, refusal: Refusal, within: Duration) {
     net::close(ws, code, reason, within).await;
 }
 
-async fn finish(ws: &mut Ws, ending: Ending, payload_pending: bool, within: Duration) {
-    // A cancelled WebSocket send can leave payload in the library or in TLS. Any further write, even a
-    // policy Close, could flush that payload.
-    if payload_pending {
+/// `unsent` is there while a data message is on its way: what the stream had taken before it.
+async fn finish(ws: &mut Ws, ending: Ending, unsent: Option<u64>, within: Duration) {
+    if let Some(before) = unsent {
+        // Once some of the message may be out, the rest would have to go before any Close (`WIR-12`).
+        if let Ending::Close(code, reason) = ending
+            && ws.get_ref().taken == before
+        {
+            net::close_instead(ws, code, reason, within).await;
+        }
         return;
     }
     match ending {
@@ -109,7 +114,7 @@ async fn bridge(
     ws: &mut Ws,
     mut tcp: impl Io,
     session: &mut Session<'_>,
-    payload_pending: &mut bool,
+    unsent: &mut Option<u64>,
     most: usize,
 ) -> Ending {
     let mut buf = [0; 16384];
@@ -120,11 +125,15 @@ async fn bridge(
                 Err(_) => return Ending::Close(1011, ""),
                 Ok(n) => {
                     session.transfer(n).await;
-                    *payload_pending = true;
+                    // What the library still holds goes first, so that then the stream takes only this message.
+                    if ws.flush().await.is_err() {
+                        return Ending::Disconnect;
+                    }
+                    *unsent = Some(ws.get_ref().taken);
                     if ws.send(Message::binary(buf[..n].to_vec())).await.is_err() {
                         return Ending::Disconnect;
                     }
-                    *payload_pending = false;
+                    *unsent = None;
                 }
             },
             frame = ws.next() => match frame {
@@ -216,7 +225,7 @@ impl<B: Invoices> Relay<B> {
                 self.forward(ws, opened).await;
             }
             Err(Stop::Refuse(refusal)) => refuse(&mut ws, refusal, within).await,
-            Err(Stop::End(ending)) => finish(&mut ws, ending, false, within).await,
+            Err(Stop::End(ending)) => finish(&mut ws, ending, None, within).await,
         }
     }
 
@@ -260,26 +269,25 @@ impl<B: Invoices> Relay<B> {
             reason = self.terminated(&claim) => return Err(reason.into()),
             checked = check => checked?,
         };
-        let deadline = Instant::now() + timing().dial_timeout;
-        // One step under the lock (`DST-3`, `WIR-7`): the pass and every answer pass again, every count has
-        // room and is taken, and the dial starts, which it does when it is first polled. So each dial that
-        // is counted has started, and each that has started is counted.
+        // One step under the lock (`DST-3`, `WIR-7`). The interfaces and the inventory are read first, because
+        // that can take a while: then come data that arrived too early (`WIR-8`), the pass and its expiry, and
+        // the counts, and the dial starts, which it does when it is first polled. So each dial that is counted
+        // has started, and each that has started is counted.
         let start = poll_fn(|cx| {
             let mut state = held(&self.state);
-            self.standing(&state, &claim)?;
             let to = self.eligible(&state, &answers)?;
+            if let Poll::Ready(ending) = poll_early(ws, cx) {
+                return Poll::Ready(Err(ending.into()));
+            }
+            self.standing(&state, &claim)?;
             let session = self.usage.session(&claim.key)?;
-            state.pace.start(&claim.key, host, to.ip(), Instant::now())?;
+            let now = Instant::now();
+            state.pace.start(&claim.key, host, to.ip(), now)?;
             let mut dial = (self.machine.connect)(to);
             let first = dial.as_mut().poll(cx);
-            Poll::Ready(Ok::<_, Refusal>((to.ip(), session, dial, first)))
+            Poll::Ready(Ok::<_, Stop>((to.ip(), session, now + timing().dial_timeout, dial, first)))
         });
-        let (address, session, dial, first) = tokio::select! { biased;
-            ending = early(ws) => return Err(ending.into()),
-            reason = self.terminated(&claim) => return Err(reason.into()),
-            _ = sleep_until(deadline) => return Err(Refusal::Dial.into()),
-            started = start => started?,
-        };
+        let (address, session, deadline, dial, first) = start.await?;
         claim.address = Some(address);
         let dialed = async {
             match first {
@@ -324,10 +332,9 @@ impl<B: Invoices> Relay<B> {
 
     async fn forward(&self, mut ws: Ws, opened: Opened<'_, impl Io>) {
         let Opened { tcp, mut session, claim } = opened;
-        let mut payload_pending = false;
+        let mut unsent = None;
         let ending = {
-            let bridge =
-                bridge(&mut ws, tcp, &mut session, &mut payload_pending, self.limits.message_max_bytes);
+            let bridge = bridge(&mut ws, tcp, &mut session, &mut unsent, self.limits.message_max_bytes);
             tokio::pin!(bridge);
             let forward = poll_fn(|cx| {
                 let state = held(&self.state);
@@ -341,7 +348,7 @@ impl<B: Invoices> Relay<B> {
                 ending = forward => ending,
             }
         };
-        finish(&mut ws, ending, payload_pending, self.limits.send_timeout).await;
+        finish(&mut ws, ending, unsent, self.limits.send_timeout).await;
     }
 }
 #[cfg(test)]
@@ -380,11 +387,11 @@ mod tests {
     async fn carry(lab: &Lab, mut server: Ws, tcp: impl Io) -> String {
         let usage = Usage::new(&lab.config.limits);
         let mut session = usage.session("key").unwrap();
-        let mut pending = false;
+        let mut unsent = None;
         let ending =
-            bridge(&mut server, tcp, &mut session, &mut pending, lab.config.limits.message_max_bytes).await;
+            bridge(&mut server, tcp, &mut session, &mut unsent, lab.config.limits.message_max_bytes).await;
         let said = format!("{ending:?}");
-        finish(&mut server, ending, pending, lab.config.limits.send_timeout).await;
+        finish(&mut server, ending, unsent, lab.config.limits.send_timeout).await;
         said
     }
 
@@ -511,6 +518,38 @@ mod tests {
                 let mut rest = Vec::new();
                 client.read_to_end(&mut rest).await.unwrap();
                 assert!(rest.is_empty());
+            };
+            tokio::join!(relay.forward(ws, opened), peer);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_ends_before_any_byte_of_a_message_went_out_gets_its_close() {
+        for block in [false, true] {
+            let lab = Lab::new();
+            let relay = lab.relay(Node::default());
+            let key = Signer::new(1).public();
+            relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
+            // The transport has no room from the beginning.
+            let (mut socket, mut client) = duplex(1);
+            socket.write_all(b"x").await.unwrap();
+            let (tcp, mut destination) = duplex(14);
+            let ws = relay_socket(&lab.config, Box::new(socket)).await;
+            let session = relay.usage.session(&key).unwrap();
+            let opened = Opened { tcp, session, claim: claim(&key, Some(HOST.parse().unwrap())) };
+            let peer = async {
+                destination.write_all(b"queued payload").await.unwrap();
+                // There is room for this once the relay has the rest, which it then tries to send.
+                destination.write_all(b"!").await.unwrap();
+                if block {
+                    relay.administer(Admin::Block(HOST.into())).await.unwrap();
+                } else {
+                    relay.revoke(&key).unwrap();
+                }
+                let mut seen = Vec::new();
+                client.read_to_end(&mut seen).await.unwrap();
+                let reason: &[u8] = if block { b"destination" } else { b"pass" };
+                assert_eq!(seen, [b"x\x88", &[2 + reason.len() as u8, 3, 0xf0][..], reason].concat());
             };
             tokio::join!(relay.forward(ws, opened), peer);
         }
