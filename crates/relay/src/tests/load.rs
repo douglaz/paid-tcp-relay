@@ -197,8 +197,11 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         if kind.is_dir() {
             found.append(&mut files(&entry.path()));
         } else {
-            let bytes = if kind.is_file() { std::fs::read(entry.path()).unwrap() } else { vec![] };
-            found.insert(entry.path(), bytes);
+            match if kind.is_file() { std::fs::read(entry.path()) } else { Ok(vec![]) } {
+                Ok(bytes) => drop(found.insert(entry.path(), bytes)),
+                // The relay renames and retires copies while this looks.
+                Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+            }
         }
     }
     found
@@ -216,7 +219,12 @@ async fn a_connection_leaves_nothing_behind() {
         tcp.write_all(&header).await.unwrap();
         tcp
     };
-    let copies = || files(&process.lab.config.paid.backup_dir);
+    let copies = || {
+        let mut all = files(&process.lab.config.paid.backup_dir);
+        // Not the one being written, which gets its name when it is complete.
+        all.retain(|path, _| path.extension().is_some_and(|end| end == "json"));
+        all
+    };
     let steady = || {
         let mut all = files(&process.lab.dir.0);
         all.retain(|path, _| !path.starts_with(&process.lab.config.paid.backup_dir));

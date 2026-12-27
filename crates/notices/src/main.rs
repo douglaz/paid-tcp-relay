@@ -2,6 +2,8 @@
 //! of its own package. A crate that names a licence and packages no text gets the standard text from
 //! another linked crate, and one with neither fails.
 //!
+//! Run it from the root of the repository:
+//!
 //!     cargo run --locked -p notices              write the file
 //!     cargo run --locked -p notices -- --check   fail when the committed one is out of date
 
@@ -11,7 +13,7 @@ use std::{
     error::Error,
     fmt::Write,
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, ExitCode, Stdio},
 };
 
@@ -31,13 +33,9 @@ const EXTRAS: [(&str, &str); 2] =
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
 fn cargo(arguments: &[&str]) -> Result<String> {
     let cargo = std::env::var_os("CARGO").unwrap_or("cargo".into());
-    let output = Command::new(cargo).args(arguments).current_dir(root()).stderr(Stdio::inherit()).output()?;
+    let output = Command::new(cargo).args(arguments).stderr(Stdio::inherit()).output()?;
     if !output.status.success() {
         return Err(format!("cargo {} failed", arguments[0]).into());
     }
@@ -174,10 +172,10 @@ fn generate() -> Result<String> {
         writeln!(out, "\n{rule}\n{title}\n{rule}\n\n{}", text.trim_matches('\n'))
     };
     for name in ["LICENSE-MIT", "LICENSE-APACHE"] {
-        section(&format!("{PROGRAM}, {name}"), &fs::read_to_string(root().join(name))?)?;
+        section(&format!("{PROGRAM}, {name}"), &fs::read_to_string(name)?)?;
     }
     for (name, file) in EXTRAS {
-        section(name, &fs::read_to_string(root().join("crates/notices/licenses").join(file))?)?;
+        section(name, &fs::read_to_string(Path::new("crates/notices/licenses").join(file))?)?;
     }
     for (_, users, text) in &sections {
         section(&users.join("\n"), text)?;
@@ -186,10 +184,10 @@ fn generate() -> Result<String> {
 }
 
 fn run() -> Result<()> {
-    let (path, text) = (root().join(OUTPUT), generate()?);
+    let text = generate()?;
     match std::env::args().nth(1).as_deref() {
-        None => fs::write(path, text)?,
-        Some("--check") if fs::read_to_string(path).unwrap_or_default() == text => {}
+        None => fs::write(OUTPUT, text)?,
+        Some("--check") if fs::read_to_string(OUTPUT).unwrap_or_default() == text => {}
         Some("--check") => return Err(format!("{OUTPUT} is out of date; run cargo run -p notices").into()),
         Some(other) => return Err(format!("unknown option {other}").into()),
     }
