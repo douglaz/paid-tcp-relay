@@ -112,6 +112,15 @@ impl Process {
         Served { address: self.address, trust: &self.lab.world.trust, task: None }
     }
 
+    /// A connection of a front that names `visitor`.
+    async fn through_front(&self, visitor: Ipv4Addr) -> TcpStream {
+        let mut tcp = TcpStream::connect(self.address).await.unwrap();
+        let mut header = b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c".to_vec();
+        header.extend([visitor.octets(), [127, 0, 0, 1], [0, 80, 1, 187]].concat());
+        tcp.write_all(&header).await.unwrap();
+        tcp
+    }
+
     async fn ready(&self) -> String {
         let mut reply = String::new();
         if let Ok(mut stream) = TcpStream::connect(self.lab.config.paid.readiness_listen).await {
@@ -233,13 +242,7 @@ async fn a_connection_leaves_nothing_behind() {
     const VISITOR: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
     let process = Process::start(&["8.8.8.8".into()], true).await;
     let served = process.served();
-    let connect = async || {
-        let mut tcp = TcpStream::connect(process.address).await.unwrap();
-        let mut header = b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c".to_vec();
-        header.extend([VISITOR.octets(), [127, 0, 0, 1], [0, 80, 1, 187]].concat());
-        tcp.write_all(&header).await.unwrap();
-        tcp
-    };
+    let connect = async || process.through_front(VISITOR).await;
     let numbered = |path: &Path| path.file_name().unwrap().to_string_lossy().starts_with("ledger-");
     let copies = || {
         let mut all = files(&process.lab.config.paid.backup_dir);
@@ -294,6 +297,33 @@ async fn a_connection_leaves_nothing_behind() {
         let since = begun.duration_since(std::time::UNIX_EPOCH).unwrap() - year;
         assert!(u128::from(name.parse::<u64>().unwrap()) < since.as_secs().into());
     }
+}
+
+#[tokio::test]
+async fn the_last_places_behind_a_front_go_to_visitors_that_hold_none() {
+    let process = Process::start(&[], true).await;
+    let (served, limits) = (process.served(), &process.lab.config.limits);
+    let visitor = |n: usize| Ipv4Addr::new(198, 51, 100, n as u8);
+    let mut held = Vec::new();
+    for n in 0..limits.unauthenticated_connections - limits.unauthenticated_reserve {
+        let named = visitor(n / limits.unauthenticated_per_visitor);
+        held.push(served.tls_over(process.through_front(named).await).await);
+    }
+    // From here on everybody gets one place.
+    for n in 0..limits.unauthenticated_reserve {
+        let mut tls = served.tls_over(process.through_front(visitor(100 + n)).await).await;
+        let mut second = process.through_front(visitor(100 + n)).await;
+        let refused = timeout(Duration::from_secs(5), second.read_u8()).await;
+        assert!(refused.expect("a second place").is_err());
+        // The last one gets its answer, too, and gives its place back.
+        tls.write_all(b"GET /pass HTTP/1.1\r\nHost: relay.example\r\n\r\n").await.unwrap();
+        let mut reply = String::new();
+        let _ = tls.read_to_string(&mut reply).await;
+        assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+        held.push(served.tls_over(process.through_front(visitor(100 + n)).await).await);
+    }
+    let mut late = process.through_front(visitor(200)).await;
+    assert!(timeout(Duration::from_secs(5), late.read_u8()).await.expect("no place is left").is_err());
 }
 
 #[tokio::test]
