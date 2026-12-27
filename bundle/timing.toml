@@ -25,7 +25,7 @@ max_destinations = 4       # per pass, recorded hosts allowed (PAS-8)
 # acting. Nothing renews a pass, so this is also how often a holder pays and records again (PAS-11).
 pass_expiry = "30d"        # per pass, lifetime from settlement (PAS-8)
 
-auth_timeout = "30s"      # placeholder; challenge to complete AUTH, required under /v2/ (WIR-13)
+auth_timeout = "5s"       # placeholder; challenge to complete AUTH, required under /v2/ (WIR-13)
 dial_timeout = "15s"      # placeholder; accepted AUTH through OK, required under /v2/ (WIR-13)
 dns_timeout = "3s"        # placeholder; one DNS destination's lookup, before any dial (DST-5)
 auth_max_bytes = 65536    # one AUTH message, all fragments; an honest one is far smaller (WIR-5)

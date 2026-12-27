@@ -330,7 +330,7 @@ fn timing() {
             Fail("relay.window_cap = -5 is not a positive"),
         ),
         (vec![swap(BUNDLE, "\"15m\"", "\"0m\"")], Fail("relay.window = \"0m\" is not a positive")),
-        (vec![swap(BUNDLE, "\"30s\"", "\"soon\"")], Fail("relay.auth_timeout = \"soon\" is not a positive")),
+        (vec![swap(BUNDLE, "\"5s\"", "\"soon\"")], Fail("relay.auth_timeout = \"soon\" is not a positive")),
         (
             vec![swap(BUNDLE, "\nwindow_cap = 200", "\nwindow_cap = \"200s\"")],
             Fail("relay.window_cap = \"200s\" is not an integer count"),
