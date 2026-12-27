@@ -2,7 +2,6 @@
 
 use crate::{
     auth::{self, Refusal},
-    dns,
     limits::{Flow, Guest, Session},
     lnd::Invoices,
     net::{self, Ending, Io, Ws, ended, poll_early},
@@ -306,21 +305,22 @@ impl<B: Invoices> Relay<B> {
                 return Err(Refusal::Port);
             }
             // The lookup has a deadline of its own.
-            let answers = dns::resolve(self.machine.resolver, host, port).await?;
-            self.eligible(&held(&self.state), &answers).map(|_| answers)
+            let answers = self.lookup(&claim.key, host, port).await?;
+            self.eligible(&answers).map(|_| answers)
         };
         let answers = tokio::select! { biased;
             ending = early(ws) => return Err(ending.into()),
             stop = self.terminated(&claim) => return Err(stop),
             checked = check => checked?,
         };
-        // One step under the lock (`DST-3`, `WIR-7`). The interfaces and the inventory are read first, because
+        // One step (`DST-3`, `WIR-7`). The interfaces and the inventory are read first, and before the lock, because
         // that can take a while: then come data that arrived too early (`WIR-8`), the pass and its expiry, and
         // the counts, and the dial starts, which it does when it is first polled. So each dial that is counted
         // has started, and each that has started is counted.
         let start = poll_fn(|cx| {
+            let admitted = self.admitted(&answers);
             let mut state = held(&self.state);
-            let to = self.eligible(&state, &answers)?;
+            let to = state.unblocked(&answers, admitted)?;
             if let Poll::Ready(ending) = poll_early(ws, cx) {
                 return Poll::Ready(Err(ending.into()));
             }
@@ -367,12 +367,16 @@ impl<B: Invoices> Relay<B> {
         }
     }
 
-    /// `DST-4` and the operator's blocks for a whole list of answers. Returns the address to dial.
-    pub fn eligible(&self, state: &State, answers: &[SocketAddr]) -> Result<SocketAddr, Refusal> {
-        if state.blocks(answers) {
-            return Err(Refusal::Address);
-        }
+    /// `DST-4` for a whole list of answers, by the inventory and the interfaces as they are now. Returns the address
+    /// to dial.
+    fn admitted(&self, answers: &[SocketAddr]) -> Result<SocketAddr, Refusal> {
         self.config.admit(answers, (self.machine.interfaces)(), self.now())
+    }
+
+    /// The same with the operator's blocks.
+    pub fn eligible(&self, answers: &[SocketAddr]) -> Result<SocketAddr, Refusal> {
+        let admitted = self.admitted(answers);
+        held(&self.state).unblocked(answers, admitted)
     }
 
     async fn forward(&self, mut ws: Ws, opened: Opened<'_, impl Io>) {

@@ -2,7 +2,6 @@
 
 use crate::{
     auth::{self, Refusal},
-    dns,
     ledger::{Invoice, Pass},
     lnd::Invoices,
     net::Io,
@@ -172,8 +171,8 @@ impl<B: Invoices> Relay<B> {
             }
         }
         let checked = async {
-            let answers: Vec<_> = dns::resolve(self.machine.resolver, host, 1).await?;
-            self.eligible(&held(&self.state), &answers).map(|_| answers)
+            let answers = self.lookup(key, host, 1).await?;
+            self.eligible(&answers).map(|_| answers)
         };
         let answers = match checked.await {
             Ok(answers) => answers,

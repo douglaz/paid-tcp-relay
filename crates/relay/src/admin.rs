@@ -293,7 +293,7 @@ impl<B: Invoices> Relay<B> {
             }
             Ok((key.clone(), pass.clone(), quote.clone()))
         };
-        let _turn = self.turn(hash).await;
+        let _turn = self.turn(hash, 1).await;
         let (key, pass, quote) = waiting(&held(&self.state))?;
         if paid_at.is_some_and(|at| at == 0 || at > self.now()) {
             return Err(failed(

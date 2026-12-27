@@ -540,6 +540,57 @@ async fn a_pass_that_ends_while_its_dial_is_open_gets_no_ok() {
 }
 
 #[tokio::test]
+async fn what_the_machine_says_is_read_while_nobody_waits_for_the_state() {
+    let lab = Lab::new();
+    let mut relay = lab.relay(Node::default());
+    let holder = Signer::new(1);
+    relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).await.unwrap();
+    let (state, looks) = (relay.state.clone(), Arc::new(std::sync::Mutex::new(Vec::new())));
+    let seen = looks.clone();
+    relay.machine.interfaces = Box::new(move || {
+        seen.lock().unwrap().push(state.try_lock().is_ok());
+        Some(vec![])
+    });
+    assert_eq!(attempt(&relay, &lab.config, &holder, HOST, 22).await.0, "dial");
+    assert!(relay.action(&holder.control(&["record", "1.1.1.1"]), crate::testing::VISITOR).await.is_ok());
+    // Twice for the dial, before its lookup counts and when it starts, and once for the record.
+    assert_eq!(*looks.lock().unwrap(), [true; 3]);
+}
+
+#[tokio::test]
+async fn a_pass_has_only_so_many_names_looked_up_at_once() {
+    let (mut lab, slow) = (Lab::new(), Arc::new(Held::default()));
+    let names = ["a.example", "b.example", "c.example", "d.example"];
+    let answers = names.map(|name| (name, Name::Later(slow.clone(), HOST)));
+    lab.world.resolver = resolver(&answers).await;
+    let relay = lab.relay(Node::default());
+    let [one, other] = [1, 2].map(|n| Signer::new(n).public());
+    let most = relay.limits.lookups_per_pass;
+    let all = async {
+        tokio::join!(
+            relay.lookup(&one, names[0], 22),
+            relay.lookup(&one, names[1], 22),
+            relay.lookup(&one, names[2], 22),
+            relay.lookup(&one, names[3], 22),
+        )
+    };
+    let watch = async {
+        // Each takes two questions, and no more come.
+        slow.asked(2 * most).await;
+        assert!(tokio::time::timeout(Duration::from_millis(50), slow.asked(2 * most + 1)).await.is_err());
+        // Neither an address nor another pass waits for them.
+        assert!(relay.lookup(&one, HOST, 22).await.is_ok());
+        let more = async {
+            slow.asked(2 * most + 2).await;
+            slow.permits.add_permits(100);
+        };
+        assert!(tokio::join!(relay.lookup(&other, names[0], 22), more).0.is_ok());
+    };
+    let ((a, b, c, d), ()) = tokio::join!(all, watch);
+    assert!([a, b, c, d].iter().all(Result::is_ok));
+}
+
+#[tokio::test]
 async fn a_state_volume_that_hangs_holds_up_no_tunnel() {
     let mut lab = Lab::new();
     lab.config.limits.ledger_timeout = Duration::from_millis(50);

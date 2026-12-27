@@ -2,6 +2,7 @@
 
 use crate::{
     auth::Refusal,
+    dns,
     ledger::{self, Edit, Invoice, Pass, Records},
     limits::Usage,
     lnd::{InvoiceError, Invoices, Lnd},
@@ -15,12 +16,12 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::Path,
     sync::{Arc, Mutex, MutexGuard, Weak},
 };
 use tokio::{
-    sync::{OwnedMutexGuard, watch},
+    sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, watch},
     time::{Instant, timeout, timeout_at},
 };
 
@@ -121,6 +122,16 @@ impl State {
     }
 
     /// Whether the operator blocked one of these addresses.
+    /// What was `admitted` of these answers, unless the operator blocked one of them.
+    pub fn unblocked(
+        &self,
+        answers: &[SocketAddr],
+        admitted: Result<SocketAddr, Refusal>,
+    ) -> Result<SocketAddr, Refusal> {
+        if self.blocks(answers) { Err(Refusal::Address) } else { admitted }
+    }
+
+    /// Whether the operator blocked one of these addresses.
     pub fn blocks(&self, answers: &[SocketAddr]) -> bool {
         answers.iter().any(|answer| self.records.blocked.contains(&answer.ip().to_string()))
     }
@@ -190,8 +201,8 @@ pub struct Relay<B = Lnd> {
     pub node: watch::Sender<NodeState>,
     /// Set once the relay ends.
     pub stopping: watch::Sender<bool>,
-    /// By payment hash, the turns of those who ask the node about a quote now.
-    turns: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    /// The turns of those who ask now: the node about a quote, by its payment hash, or the resolver for a pass.
+    turns: Mutex<HashMap<String, Weak<Semaphore>>>,
     pub usage: Usage,
     pub operations: Operations,
     /// The state directory, locked against a second process.
@@ -457,23 +468,34 @@ impl<B: Invoices> Relay<B> {
             && (self.machine.interfaces)().is_some()
     }
 
-    /// One question about a quote at a time. Whoever holds the turn asks the node and applies the answer, so
-    /// that no answer finds its quote decided by another one meanwhile.
-    pub async fn turn(&self, hash: &str) -> OwnedMutexGuard<()> {
+    /// The addresses of a host. A pass has only so many names looked up at once, and the next one waits.
+    pub async fn lookup(&self, key: &str, host: &str, port: u16) -> Result<Vec<SocketAddr>, Refusal> {
+        let named = host.parse::<IpAddr>().is_err();
+        let _turn = match named {
+            true => Some(self.turn(&format!("names of {key}"), self.limits.lookups_per_pass).await),
+            false => None,
+        };
+        dns::resolve(self.machine.resolver, host, port).await
+    }
+
+    /// One of so many `places` for the same thing. A quote has one: whoever holds it asks the node and applies the
+    /// answer, so that no answer finds its quote decided by another one meanwhile.
+    pub async fn turn(&self, of: &str, places: usize) -> OwnedSemaphorePermit {
         let turn = {
             let mut turns = held(&self.turns);
             turns.retain(|_, turn| turn.strong_count() > 0);
-            let turn = turns.get(hash).and_then(Weak::upgrade).unwrap_or_default();
-            turns.insert(hash.to_owned(), Arc::downgrade(&turn));
+            let known = turns.get(of).and_then(Weak::upgrade);
+            let turn = known.unwrap_or_else(|| Arc::new(Semaphore::new(places)));
+            turns.insert(of.to_owned(), Arc::downgrade(&turn));
             turn
         };
-        turn.lock_owned().await
+        turn.acquire_owned().await.expect("nobody closes it")
     }
 
     /// Asks the node about one quote and records what it says (`PAS-11`). An error means that nobody
     /// can tell, and the quote stands.
     pub async fn settle(&self, key: &str, invoice: &Invoice) -> Result<Pass, ()> {
-        let _turn = self.turn(&invoice.hash).await;
+        let _turn = self.turn(&invoice.hash, 1).await;
         {
             // Whoever had the turn before may have decided it.
             let state = held(&self.state);

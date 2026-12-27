@@ -30,6 +30,7 @@ visitor_window = "60s"
 visitor_purchases = 10              # new invoices, per purchase_window
 purchase_window = "10m"
 visitor_entries = 8192              # visitors remembered at once
+lookups_per_pass = 2                # names looked up at once for one pass; the next one waits
 paced_destinations = 16384          # pass budgets kept at once (DST-3)
 
 # Tunnels
