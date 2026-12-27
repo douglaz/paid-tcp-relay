@@ -99,6 +99,10 @@ impl Settings {
 
     /// The offer while the relay sells: the terms, and beside them the limits it enforces (`WIR-19`).
     pub fn offer(&self, limits: &Limits) -> Value {
+        json!({"status": "none", "terms": self.terms(), "limits": self.published_limits(limits)})
+    }
+
+    pub fn published_limits(&self, limits: &Limits) -> Value {
         let mut ports: Vec<[u16; 2]> = Vec::new();
         for port in self.allowed_ports.iter().copied().filter(|port| self.covers(*port)) {
             match ports.last_mut() {
@@ -107,20 +111,16 @@ impl Settings {
             }
         }
         json!({
-            "status": "none",
-            "terms": self.terms(),
-            "limits": {
-                "ports": ports,
-                "families": ["ipv4"],
-                "sessions_per_pass": limits.sessions_per_pass,
-                "bytes_per_second": limits.session_bytes_per_second,
-                "dial_pace": {
-                    "min_spacing_secs": timing().min_spacing.as_secs(),
-                    "window_secs": timing().window.as_secs(),
-                    "window_cap": timing().window_cap,
-                    "address_cap": timing().address_cap,
-                    "reserved_dials": timing().reserved_dials,
-                },
+            "ports": ports,
+            "families": ["ipv4"],
+            "sessions_per_pass": limits.sessions_per_pass,
+            "bytes_per_second": limits.session_bytes_per_second,
+            "dial_pace": {
+                "min_spacing_secs": timing().min_spacing.as_secs(),
+                "window_secs": timing().window.as_secs(),
+                "window_cap": timing().window_cap,
+                "address_cap": timing().address_cap,
+                "reserved_dials": timing().reserved_dials,
             },
         })
     }

@@ -206,13 +206,13 @@ async fn control(fixtures: &mut Fixtures, challenge: &Value) {
     };
 
     let closed = relay(false, &lab.world);
-    answers.has("GET", Ok(closed.offer()));
+    answers.has("GET", Ok(closed.published()));
     answers.has("status", closed.action(&status, visitor).await);
     drop(closed);
     let relay = relay(true, &lab.world);
-    answers.has("GET", Ok(relay.offer()));
+    answers.has("buy", relay.action(&buy, visitor).await);
     relay.reconcile_once().await.unwrap();
-    let offer = relay.offer();
+    let offer = relay.published();
     assert_eq!(buy["tags"][2][2], offer.1["terms"].to_string());
     answers.has("GET", Ok(offer));
 

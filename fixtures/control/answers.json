@@ -89,6 +89,40 @@
   },
   {
     "to": [
+      "GET"
+    ],
+    "code": 200,
+    "body": {
+      "status": "unavailable",
+      "reason": "sales-off",
+      "limits": {
+        "ports": [
+          [
+            22,
+            22
+          ],
+          [
+            443,
+            443
+          ]
+        ],
+        "families": [
+          "ipv4"
+        ],
+        "sessions_per_pass": 8,
+        "bytes_per_second": 524288,
+        "dial_pace": {
+          "min_spacing_secs": 1,
+          "window_secs": 900,
+          "window_cap": 200,
+          "address_cap": 800,
+          "reserved_dials": 20
+        }
+      }
+    }
+  },
+  {
+    "to": [
       "GET",
       "status",
       "buy"

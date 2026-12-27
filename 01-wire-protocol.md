@@ -238,7 +238,7 @@ grammar and names no port, because the record is read at the host (`DST-2`).
 | To | HTTP code | `status` | Other members |
 |---|---|---|---|
 | `GET`, `status`, `buy` | 200 | `none` | `terms`; `limits` may stand beside it (`WIR-19`) |
-| `GET`, `status`, `buy` | 200 | `unavailable` | `reason` |
+| `GET`, `status`, `buy` | 200 | `unavailable` | `reason`; in answer to a `GET`, `limits` may stand beside it (`WIR-19`) |
 | `status`, `buy` | 402 | `pending` | `id`, `invoice`, `terms` |
 | `status`, `buy` | 200 | `active` | `expires`, `remaining` |
 | `status`, `buy` | 200 | `expired` | `expires`, `remaining` |
@@ -297,6 +297,9 @@ operator applies on this relay, in a form a client can read. Its members are:
 - `dial_pace`: the figures `DST-3` applies. `min_spacing_secs`, `window_secs` and `window_cap` are the
   pass budget's; `address_cap` and `reserved_dials` are those of the address ceiling and the reserved
   share, in the same window.
+
+While sales are off or paused, the answer to `GET /pass` MAY carry `limits` beside `reason`: the passes
+already sold go on, and that is where their holders read what the relay carries.
 
 A `limits` object MUST carry `ports`, `families` and `dial_pace`, and MUST leave out either of the
 other two that the relay does not bound. `dial_pace` SHOULD carry `address_cap` and `reserved_dials`.

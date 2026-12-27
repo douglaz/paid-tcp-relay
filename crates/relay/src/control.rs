@@ -31,6 +31,14 @@ impl Drop for Issuing<'_> {
 }
 
 impl<B: Invoices> Relay<B> {
+    /// The answer to a `GET`. The limits hold for the passes already sold, so they stand there whether or not
+    /// the relay sells (`WIR-19`).
+    pub fn published(&self) -> (u16, Value) {
+        let (code, mut offer) = self.offer();
+        offer["limits"] = self.config.published_limits(&self.limits);
+        (code, offer)
+    }
+
     pub fn offer(&self) -> (u16, Value) {
         if self.sales_open() {
             (200, self.config.offer(&self.limits))
@@ -234,7 +242,7 @@ impl<B: Invoices> Relay<B> {
         let answer = if !self.addressed(head) {
             Err(())
         } else if head.starts_with(b"GET ") {
-            Ok(self.offer())
+            Ok(self.published())
         } else {
             self.post(stream, head, visitor).await
         };

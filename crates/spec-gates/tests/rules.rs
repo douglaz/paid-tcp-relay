@@ -174,6 +174,10 @@ fn answer_examples_and_the_rule_name_the_same_statuses_and_reasons() {
         asked.map(move |to| format!("{to} {} {status}", answer["code"]))
     });
     assert_eq!(shown.collect::<BTreeSet<_>>(), listed);
+    // Without an offer, only a `GET` shows the limits (WIR-19).
+    let closed = answers.iter().filter(|answer| answer["body"]["status"] == "unavailable");
+    let closed: Vec<_> = closed.filter(|answer| answer["body"].get("limits").is_some()).collect();
+    assert!(!closed.is_empty() && closed.iter().all(|answer| answer["to"] == json!(["GET"])));
     let given = answers.iter().filter_map(|answer| answer["body"]["reason"].as_str()).map(str::to_owned);
     assert_eq!(given.collect::<BTreeSet<_>>(), reasons);
 }
@@ -319,6 +323,8 @@ fn a_dial_counts_against_its_pass_and_its_address() {
     assert_eq!(paces.next(), Some(whole.clone()));
     // A client accepts one without the two newer members.
     assert_eq!(paces.next(), Some(budget));
+    // The limits of a relay that sells nothing now are no others.
+    assert_eq!(paces.next(), Some(whole.clone()));
     assert_eq!(paces.next(), None);
     let rule = rule("WIR-19");
     for member in whole.as_object().unwrap().keys() {
