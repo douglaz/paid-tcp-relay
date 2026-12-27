@@ -181,9 +181,12 @@ pub fn lost(config: &Settings) -> Result<bool, ()> {
     let removed = load::<Removed>(&state.join("removed.json"))?.is_none_or(|r| r.is_empty());
     let missing = load::<BTreeSet<String>>(&state.join("missing.json"))?.is_none_or(|m| m.is_empty());
     let incomplete = passes || blocked || removed;
+    // A numbered copy that nobody can read says nothing against a state that `newest.json` vouches for.
+    let mut vouched = false;
     let newest = match load::<Newest>(&dir.join(NEWEST)) {
         Ok(None) => false,
         Ok(Some(copy)) => {
+            vouched = true;
             let starts = starts(state)?;
             let follows = |last: &Start| starts.iter().any(|s| s.id == last.id && s.number >= last.number);
             !copy.starts.last().is_none_or(follows)
@@ -200,12 +203,12 @@ pub fn lost(config: &Settings) -> Result<bool, ()> {
     let ledgers = (passes || blocked)
         && copies(dir, "ledger-")?.iter().any(|(_, path)| match load::<Snapshot>(path) {
             Ok(Some(copy)) => passes && !copy.passes.is_empty() || blocked && !copy.blocked.is_empty(),
-            _ => true,
+            _ => !vouched,
         });
     let removals = removed
         && copies(dir, "removed-")?.iter().any(|(_, path)| match load::<Removed>(path) {
             Ok(Some(copy)) => !copy.is_empty(),
-            _ => true,
+            _ => !vouched,
         });
     Ok(ledgers || removals)
 }
@@ -271,7 +274,7 @@ mod tests {
         ];
         let [last, last_blocks, last_removed, last_missing, last_other] =
             last.each_ref().map(|text| ("newest", text.as_str()));
-        let cases: [Case; 24] = [
+        let cases: [Case; 26] = [
             (&[full], [None, None, None], false),
             (&[full, ledger(empty)], [None, None, None], false),
             (&[full], [Some(passes), None, None], false),
@@ -297,6 +300,8 @@ mod tests {
             (&[("newest", "{")], [Some(passes), Some(blocks), Some(removed)], true),
             (&[last], [Some(passes), None, None], true),
             (&[full, last], [Some(passes), Some(blocks), None], true),
+            (&[("ledger", "{"), ("removed", "{"), last], [Some(passes), None, None], true),
+            (&[full, last], [Some(passes), None, None], false),
         ];
         for (number, (kept, state, starts)) in cases.into_iter().enumerate() {
             let lab = Lab::new();

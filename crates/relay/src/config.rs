@@ -9,7 +9,7 @@ use crate::{
 use serde::Deserialize;
 use std::{
     fs::File,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
 };
 
@@ -91,7 +91,13 @@ fn base_url(text: &str) -> bool {
         return false;
     };
     let (host, port) = authority.rsplit_once(':').unwrap_or((authority, "8443"));
+    // A URL parser reads a host whose last label is a number as an IPv4 address, and writes it as one.
+    let last = host.rsplit('.').next().unwrap_or_default();
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let hex = |text: &str| text.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let number = digits(last) || last.strip_prefix("0x").is_some_and(hex);
     dns_name(host)
+        && (!number || host.parse::<Ipv4Addr>().is_ok())
         && port.parse::<u16>().is_ok_and(|number| number != 0 && number != 443 && number.to_string() == port)
 }
 
@@ -231,9 +237,14 @@ mod tests {
             "wss://relay.example:08443/",
             "wss://Relay.example/",
             "wss://u@relay.example/",
+            "wss://127.1/",
+            "wss://relay.1/",
+            "wss://relay.0x1f/",
         ] {
             assert!(swap("wss://relay.example/", url).starts_with("url must be"), "{url}");
         }
-        assert!(base_url("wss://relay.example:8443/"));
+        for url in ["wss://relay.example:8443/", "wss://192.0.2.1/", "wss://relay.1a/"] {
+            assert!(base_url(url), "{url}");
+        }
     }
 }

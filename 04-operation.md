@@ -69,9 +69,10 @@ over content; a party that also serves the consumer's software is a bigger obser
 that serves the software alone. Per-purchase keys (`PAS-2`) bound what a key reveals; the
 destination set correlates purchases anyway.
 
-**OPR-7** Every cadence, timeout and cap the relay enforces lives in
+**OPR-7** Every cadence, timeout and cap that a rule of this specification sets lives in
 `bundle/timing.toml` by name, and its owning rule cites
-the name. The numbers live only there; a value marked placeholder is replaced by the first
+the name. The numbers live only there. An implementation names the further limits it enforces, with their
+defaults, in one place of its own. A value marked placeholder is replaced by the first
 integrated run's measurement, in one commit.
 
 **OPR-8** A relay MUST be reachable as `wss://` under a certificate a browser's own trust store

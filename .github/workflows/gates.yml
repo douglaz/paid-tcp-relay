@@ -187,7 +187,10 @@ jobs:
           static="$(read_headers static)"
           grep -F "INTERP" <<< "$package"
           grep -F "(NEEDED)" <<< "$package"
-          if grep -E "INTERP|\(NEEDED\)" <<< "$static"; then exit 1; fi
+          # 1 is "no match"; a grep that failed says 2 or more.
+          status=0
+          grep -E "INTERP|\(NEEDED\)" <<< "$static" || status=$?
+          test "$status" -eq 1
 
       - name: Run both
         run: |

@@ -37,7 +37,8 @@ everything linked into it.
 3. Provide the files it names: certificate and key, inventory, node certificate and macaroon. A secret has
    mode 0600, or belongs to root and the relay's group with mode 0440.
 4. Start the resolver with [`packaging/unbound.conf`](../packaging/unbound.conf) or a like configuration.
-   It must validate DNSSEC, return private addresses unchanged, and log no question.
+   It must validate DNSSEC, return private addresses unchanged, and log no question. Its head says how to make the
+   root anchor, which the resolver then keeps up to date.
 5. Run `paid-tcp-relay check-config --config paid.toml`. It names what is missing or unusable.
 6. Run `paid-tcp-relay serve --config paid.toml`.
    [`packaging/paid-tcp-relay.service`](../packaging/paid-tcp-relay.service) does it under systemd.
@@ -263,15 +264,18 @@ number to `removed.json`, if there is one, and take `missing.json` from the old 
 everything that happened after it was made:
 
 - **Quotes and passes.** The relay does not know an invoice made since, although it can be paid, and it would sell the
-  same key another one. Before step 5, wait until the time of every invoice made before the stop has passed. Then
-  look at the node for paid invoices that no pass or quote in the copy names, and settle those with their buyers.
+  same key another one. Before step 5, wait until the time of every invoice made before the stop has passed, and until
+  no payment to such an invoice is under way: none of their hashes is in the `pending_htlcs` of `lncli listchannels`, and
+  `lncli pendingchannels` shows no closing channel that may still carry one. Only then look at the node for paid
+  invoices that no pass or quote in the copy names, and settle those with their buyers.
 - **Records.** Holders have to record destinations again that they added since.
 - **Revocations, removals and blocks.** A pass revoked since is active again. Repeat the ones you know of.
 
 The program refuses to start when the state directory is older than `newest.json`, when it is one that was set aside for
 a restore and `newest.json` comes from the restored one, or when it lacks records that a copy holds. So such a directory
 or an empty volume never replaces good copies. Do not start a directory that was set aside before the restored relay
-has written its first `newest.json` (`"copies":"ok"`): until then the two look the same. To begin again without the old records, move all the copies away first.
+has written its first `newest.json` (`"copies":"ok"`): until then the two look the same. To begin again without the old records, move
+all the copies away first.
 
 ## Going back to the earlier version
 

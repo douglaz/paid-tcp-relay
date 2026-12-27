@@ -40,7 +40,8 @@ pub struct State {
     pub missing: BTreeSet<String>,
     /// Payment hashes of quotes the node has no record of, as of its last answer.
     pub unknown: BTreeSet<String>,
-    /// Payment hashes of open quotes that the node said, since the start, can still be paid.
+    /// Payment hashes of open quotes that the node said, since the start, can still be paid, and
+    /// did not forget since.
     pub answered: BTreeSet<String>,
     pub blocked: BTreeSet<String>,
     pub removed: Removed,
@@ -368,7 +369,9 @@ impl<B: Invoices> Relay<B> {
         }
         let result = self.invoices.settlement(&invoice.hash, invoice.sats, &invoice.invoice).await;
         if result == Err(InvoiceError::Missing) {
-            held(&self.state).unknown.insert(invoice.hash.clone());
+            let mut state = held(&self.state);
+            state.unknown.insert(invoice.hash.clone());
+            state.answered.remove(&invoice.hash);
         }
         let settlement = self.invoice_result(result)?;
         let mut state = held(&self.state);

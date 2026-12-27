@@ -595,5 +595,9 @@ mod tests {
         relay.invoices.answers(Err(InvoiceError::Invalid));
         relay.reconcile_once().await.unwrap();
         assert_eq!(counts(), [0, 1]);
+        // A node that forgets the invoice after that takes its word back.
+        relay.invoices.answers(Err(InvoiceError::Missing));
+        relay.reconcile_once().await.unwrap();
+        assert_eq!(counts(), [1, 2]);
     }
 }

@@ -101,11 +101,17 @@ impl<B: Invoices> Relay<B> {
     async fn request(&self, mut stream: Box<dyn Io>, visitor: IpAddr) -> Option<(Ws, String)> {
         let mut head = Vec::new();
         let mut searched = 0;
-        while !head[searched..].windows(4).any(|end| end == b"\r\n\r\n") {
+        let end = loop {
+            if let Some(end) = head[searched..].windows(4).position(|end| end == b"\r\n\r\n") {
+                break searched + end + 4;
+            }
             searched = head.len().saturating_sub(3);
             if head.len() >= self.limits.request_max_bytes || stream.read_buf(&mut head).await.ok()? == 0 {
                 return None;
             }
+        };
+        if end > self.limits.request_max_bytes {
+            return None;
         }
         if head.starts_with(b"POST /pass HTTP/1.1\r\n") || head.starts_with(b"GET /pass HTTP/1.1\r\n") {
             self.http(&mut stream, &head, visitor).await;

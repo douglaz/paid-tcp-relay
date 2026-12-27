@@ -213,6 +213,22 @@ async fn a_request_names_this_relay_in_any_spelling_and_no_other() {
     }
 }
 
+#[tokio::test]
+async fn a_request_head_over_the_limit_gets_no_answer() {
+    let mut lab = Lab::new();
+    lab.config.limits.request_max_bytes = 200;
+    let served = lab.serve().await;
+    // The whole request comes in one read. A body does not count.
+    let answers = async |method: &str, bytes: usize| {
+        let start = format!("{method} /pass HTTP/1.1\r\nHost: relay.example\r\nContent-Length: 90\r\nX: ");
+        let head = format!("{start}{}\r\n\r\n", "x".repeat(bytes - start.len() - 4));
+        !served.request(&(head + &" ".repeat(90))).await.0.is_empty()
+    };
+    for method in ["GET", "POST"] {
+        assert!(answers(method, 200).await && !answers(method, 201).await, "{method}");
+    }
+}
+
 /// The first byte after the answer to an upgrade with these headers, if there is an upgrade.
 async fn first_frame(served: &Served<'_>, headers: &str) -> Option<u8> {
     let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\

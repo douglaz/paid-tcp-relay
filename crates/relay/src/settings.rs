@@ -49,6 +49,8 @@ fn pass_expiry() -> u64 {
 
 impl Settings {
     pub fn check(&self, limits: &Limits) -> Result<(), String> {
+        // `serve` goes on without the copies and reports them, because they may come back.
+        ledger::private_dir(&self.backup_dir).map_err(|()| "backup_dir must be an owner-only directory")?;
         self.invoice_client(limits).map(drop)
     }
 
@@ -137,8 +139,23 @@ pub fn terms(length_secs: u64, operator: &str, price_sat: u64) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::Lab;
+    use crate::{config::Config, testing::Lab};
     use serde_json::json;
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn a_check_wants_a_private_directory_for_the_copies() {
+        let lab = Lab::new();
+        let Config { paid, limits, .. } = &lab.config;
+        let wrong = |paid: &super::Settings| {
+            paid.check(limits).is_err_and(|error| error == "backup_dir must be an owner-only directory")
+        };
+        assert!(!wrong(paid));
+        std::fs::set_permissions(&paid.backup_dir, Permissions::from_mode(0o755)).unwrap();
+        assert!(wrong(paid));
+        std::fs::remove_dir(&paid.backup_dir).unwrap();
+        assert!(wrong(paid));
+    }
 
     #[test]
     fn the_offer_publishes_the_limits_in_force() {

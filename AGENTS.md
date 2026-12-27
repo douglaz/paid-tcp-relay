@@ -42,7 +42,7 @@ identifier and never restates it (`OVR-1`). **Arguments have owners too** — re
 in a second document is how a second normative copy gets written.
 
 **Cite the list; let it hold the number.** A count written into prose is wrong the first time either
-end moves. Every cadence and cap lives in `bundle/timing.toml` by name; a rule cites the name
+end moves. Every cadence and cap of the specification lives in `bundle/timing.toml` by name; a rule cites the name
 (`OPR-7`).
 
 **No implementation status.** No sentence of the specification says what is built. A requirement no
@@ -92,4 +92,4 @@ Single-context: `CONTEXT.md` and `docs/adr/` at the root. See `docs/agents/domai
 - What an implementation must demonstrate → `05-conformance-checklist.md`.
 - What is still undecided → `06-open-findings.md`.
 - The wire fixtures every implementation loads → `fixtures/wire/` and `fixtures/control/`.
-- Every cadence and cap, by name → `bundle/timing.toml`.
+- Every cadence and cap of the specification, by name → `bundle/timing.toml`.
