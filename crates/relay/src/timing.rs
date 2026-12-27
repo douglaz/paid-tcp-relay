@@ -98,6 +98,7 @@ pub struct Limits {
     #[serde(deserialize_with = "duration")]
     pub backup_interval: Duration,
     pub backup_keep: usize,
+    pub backup_days: usize,
 }
 
 impl Limits {

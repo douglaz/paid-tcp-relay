@@ -2,8 +2,8 @@
 //!
 //! `passes.json`, `blocked.json`, `missing.json` and the copies called `ledger-…` have a fixed form,
 //! and their readers refuse a member they do not know. Anything new gets a file of its own, which an
-//! earlier version does not open: `removed.json` and its copies, `starts.json`, and `newest.json` beside
-//! the copies.
+//! earlier version does not open: `removed.json` and its copies, `starts.json`, and `newest.json` and one
+//! `daily-…` for each day beside the copies.
 
 use crate::settings::Settings;
 use data_encoding::HEXLOWER;
@@ -136,6 +136,10 @@ pub struct Snapshot {
 /// The file beside the numbered copies that holds the state after its last change.
 pub const NEWEST: &str = "newest.json";
 
+/// Beside the numbered copies, the copies of single days begin with this. Their number is the day, counted from
+/// 1 January 1970, and their form that of `newest.json`.
+const DAILY: &str = "daily-";
+
 /// The file in the state directory that says which starts of the program led to this state, and how far. It is
 /// written after each change, and `newest.json` after both, so a stop in between never makes the state look
 /// older than the copy.
@@ -184,10 +188,31 @@ pub struct Newest {
 }
 
 impl Newest {
+    pub fn new(starts: Vec<Start>, records: Records) -> Self {
+        let Records { passes, blocked, removed, missing } = records;
+        Self { starts, passes, blocked, removed, missing }
+    }
+
     pub fn write(&self, dir: &Path) -> Result<(), ()> {
+        self.write_as(dir, NEWEST)
+    }
+
+    fn write_as(&self, dir: &Path, name: &str) -> Result<(), ()> {
         private_dir(dir)?;
-        replace(dir, NEWEST, self)?;
+        replace(dir, name, self)?;
         File::open(dir).and_then(|dir| dir.sync_all()).map_err(|_| ())
+    }
+
+    /// Keeps the first copy of each day, for the last `keep` days that have one. However often the program starts,
+    /// that pushes none of them out.
+    pub fn write_daily(&self, dir: &Path, now: u64, keep: usize) -> Result<(), ()> {
+        let name = format!("{DAILY}{:020}.json", now / 86400);
+        if !dir.join(&name).try_exists().map_err(|_| ())? {
+            self.write_as(dir, &name)?;
+        }
+        let days = copies(dir, DAILY)?;
+        let excess = days.len().saturating_sub(keep);
+        days.iter().take(excess).try_for_each(|(_, path)| fs::remove_file(path)).map_err(|_| ())
     }
 }
 
@@ -245,7 +270,7 @@ pub fn lost(config: &Settings) -> Result<bool, ()> {
     let blocked = load::<BTreeSet<String>>(&state.join("blocked.json"))?.is_none_or(|b| b.is_empty());
     let removed = load::<Removed>(&state.join("removed.json"))?.is_none_or(|r| r.is_empty());
     let missing = load::<BTreeSet<String>>(&state.join("missing.json"))?.is_none_or(|m| m.is_empty());
-    let incomplete = passes || blocked || removed;
+    let incomplete = passes || blocked || removed || missing;
     // A numbered copy that nobody can read says nothing against a state that `newest.json` vouches for.
     let mut vouched = false;
     let newest = match load::<Newest>(&dir.join(NEWEST)) {
@@ -260,7 +285,7 @@ pub fn lost(config: &Settings) -> Result<bool, ()> {
                 || removed && !copy.removed.is_empty()
                 || missing && !copy.missing.is_empty()
         }
-        Err(()) => incomplete,
+        Err(()) => passes || blocked || removed,
     };
     if newest || !incomplete || !dir.try_exists().map_err(|_| ())? {
         return Ok(newest);
@@ -275,7 +300,16 @@ pub fn lost(config: &Settings) -> Result<bool, ()> {
             Ok(Some(copy)) => !copy.is_empty(),
             _ => !vouched,
         });
-    Ok(ledgers || removals)
+    let days = copies(dir, DAILY)?.iter().any(|(_, path)| match load::<Newest>(path) {
+        Ok(Some(copy)) => {
+            passes && !copy.passes.is_empty()
+                || blocked && !copy.blocked.is_empty()
+                || removed && !copy.removed.is_empty()
+                || missing && !copy.missing.is_empty()
+        }
+        _ => !vouched && (passes || blocked || removed),
+    });
+    Ok(ledgers || removals || days)
 }
 
 /// Adds one copy and lets the oldest go, so that `keep` stay. Removals are copied beside the ledger,
@@ -339,7 +373,7 @@ mod tests {
         ];
         let [last, last_blocks, last_removed, last_missing, last_other] =
             last.each_ref().map(|text| ("newest", text.as_str()));
-        let cases: [Case; 26] = [
+        let cases: [Case; 31] = [
             (&[full], [None, None, None], false),
             (&[full, ledger(empty)], [None, None, None], false),
             (&[full], [Some(passes), None, None], false),
@@ -367,6 +401,12 @@ mod tests {
             (&[full, last], [Some(passes), Some(blocks), None], true),
             (&[("ledger", "{"), ("removed", "{"), last], [Some(passes), None, None], true),
             (&[full, last], [Some(passes), None, None], false),
+            // The copy of a day counts like the others, with all its parts.
+            (&[("daily", last_blocks.1)], [Some(passes), None, None], false),
+            (&[("daily", last_missing.1)], [Some(passes), Some(blocks), Some(removed)], false),
+            (&[("daily", last.1)], [Some(passes), None, None], true),
+            (&[("daily", "{")], [Some(passes), Some(blocks), None], false),
+            (&[("daily", "{")], [Some(passes), Some(blocks), Some(removed)], true),
         ];
         for (number, (kept, state, starts)) in cases.into_iter().enumerate() {
             let lab = Lab::new();
@@ -402,6 +442,38 @@ mod tests {
         assert_eq!((numbers("ledger-"), numbers("removed-")), (vec![4, 5, 6], vec![4, 5, 6]));
         let kept: Removed = load(&dir.join("removed-00000000000000000006.json")).unwrap().unwrap();
         assert_eq!(kept, removed);
+    }
+
+    #[tokio::test]
+    async fn quick_restarts_leave_the_copies_of_the_last_days() {
+        let lab = Lab::new();
+        let dir = &lab.config.paid.backup_dir;
+        let (keep, days) = (lab.config.limits.backup_keep, lab.config.limits.backup_days as u64);
+        let first = crate::testing::NOW / 86400;
+        for day in 0..days + 2 {
+            for start in 0..=keep as u64 {
+                let relay = lab.relay(Node::default());
+                let pass = Pass { expires: day * 100 + start, ..Pass::default() };
+                relay.update(&Signer::new(1).public(), |_, _| Ok(pass)).await.unwrap();
+                relay.copy().await.unwrap();
+            }
+            lab.world.now.fetch_add(86400, std::sync::atomic::Ordering::Relaxed);
+        }
+        let kept = copies(dir, DAILY).unwrap();
+        assert_eq!(
+            kept.iter().map(|(n, _)| *n - first).collect::<Vec<_>>(),
+            (2..days + 2).collect::<Vec<_>>()
+        );
+        for (day, path) in kept {
+            // It is the day's first.
+            let copy: Newest = load(&path).unwrap().unwrap();
+            assert_eq!(copy.passes.values().next().unwrap().expires, (day - first) * 100);
+        }
+        // Every numbered copy is of the last day.
+        for (_, path) in copies(dir, "ledger-").unwrap() {
+            let copy: Snapshot = load(&path).unwrap().unwrap();
+            assert!(copy.passes.values().next().unwrap().expires > (days + 1) * 100);
+        }
     }
 
     #[test]

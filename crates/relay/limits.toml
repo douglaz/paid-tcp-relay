@@ -50,3 +50,4 @@ copy_timeout = "1s"                 # how long an invoice or a revocation waits 
 stop_timeout = "8s"                 # from the signal to stop until the program has ended
 backup_interval = "5m"
 backup_keep = 8
+backup_days = 7                     # days of which the first copy is kept besides

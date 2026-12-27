@@ -253,12 +253,13 @@ The state directory holds these files:
 | `missing.json` | the payment hashes of invoices the node did not know |
 | `starts.json` | a random mark for each start of the program, at least the last 256, and how many changes were stored by then |
 
-The program writes two kinds of copies to `backup_dir`:
+The program writes three kinds of copies to `backup_dir`:
 
 | File | Content | Written |
 |---|---|---|
 | `newest.json` | all five files, as its members `passes`, `blocked`, `removed`, `missing` and `starts` | after every change |
-| `ledger-N.json`, `removed-N.json` | the passes and the blocks; the removals, if there are any | at the interval and in the number `limits.toml` gives |
+| `ledger-N.json`, `removed-N.json` | the passes and the blocks; the removals, if there are any | at each start and at `backup_interval`; the last `backup_keep` stay |
+| `daily-N.json` | the same as `newest.json` | first of each day; the last `backup_days` of them stay, however often the program starts |
 
 A buyer is shown an invoice only once `newest.json` holds its quote. So it knows every invoice that anyone can pay.
 Keep the copies on another volume, and as private as the state. The holder has no copy of a pass: what is lost here
@@ -283,9 +284,11 @@ To restore:
 
 **If `newest.json` is missing or is not valid JSON**, the second choice is the `ledger-N.json` with the highest number
 that is valid. In step 2, write its `passes` and `blocked` to files of those names, copy `removed-N.json` of the same
-number to `removed.json`, if there is one, and take `missing.json` from the old state directory if you can. Leave
-`starts.json` out. Move an unusable `newest.json` out of `backup_dir`. Such a copy lacks
-everything that happened after it was made:
+number to `removed.json`, if there is one, and take `missing.json` from the old state directory, or else `missing` from
+the `daily-N.json` with the highest number. Leave `starts.json` out. Move an unusable `newest.json` out of `backup_dir`.
+If the numbered copies are no good either, take a `daily-N.json` in place of `newest.json` in step 2, and move the
+unusable files out of `backup_dir`. There `N` is the day of the copy, counted from 1 January 1970; `ls -l` shows the
+dates. Such a copy lacks everything that happened after it was made:
 
 - **Quotes and passes.** The relay does not know an invoice made since, although it can be paid, and it would sell the
   same key another one. Before step 5, wait until the time of every invoice made before the stop has passed, and until
@@ -319,7 +322,7 @@ Before going back:
    requires the last and refuses the others.
 2. Note the content of `removed.json`. The earlier version does not read it. The destinations stay off their
    passes, but a holder can record one again there. Block a destination that must stay refused.
-3. Leave `removed.json`, `starts.json` and the `removed-N.json` files where they are. When this program
+3. Leave `removed.json`, `starts.json` and the `removed-N.json` and `daily-N.json` files where they are. When this program
    runs again, it takes those destinations off the passes once more.
 4. Move `newest.json` out of `backup_dir`. The earlier version leaves it alone and does not keep it up to date, so it
    would not be the newest state for long. This program writes it anew when it starts.

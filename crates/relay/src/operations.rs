@@ -381,8 +381,7 @@ impl<B: Invoices> Relay<B> {
             return true;
         }
         let Ok((starts, records)) = self.numbered().await else { return false };
-        let ledger::Records { passes, blocked, removed, missing } = records;
-        let newest = ledger::Newest { starts, passes, blocked, removed, missing };
+        let newest = ledger::Newest::new(starts, records);
         let dir = self.config.backup_dir.clone();
         let written = tokio::task::spawn_blocking(move || {
             let _turn = turn;
@@ -410,23 +409,31 @@ impl<B: Invoices> Relay<B> {
         }
     }
 
+    /// Adds a numbered copy, and the one of today if there is none yet.
+    pub async fn copy(&self) -> Result<(), ()> {
+        let numbered = timeout(self.limits.ledger_timeout, self.numbered()).await.map_err(|_| ()).flatten();
+        let records = {
+            let state = held(&self.state);
+            state.durable.then(|| state.records.clone())
+        };
+        let (dir, now) = (self.config.backup_dir.clone(), self.now());
+        let (keep, days) = (self.limits.backup_keep, self.limits.backup_days);
+        let copied = tokio::task::spawn_blocking(move || {
+            ledger::private_dir(&dir)?;
+            let ledger::Records { passes, blocked, removed, .. } = records.ok_or(())?;
+            ledger::copy(&dir, &ledger::Snapshot { passes, blocked }, &removed, keep)?;
+            let (starts, records) = numbered?;
+            ledger::Newest::new(starts, records).write_daily(&dir, now, days)
+        });
+        copied.await.map_err(|_| ())?
+    }
+
     pub async fn backup(&self) {
         let mut tick = interval(self.limits.backup_interval);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
-            let records = {
-                let state = held(&self.state);
-                let ledger::Records { passes, blocked, removed, .. } = state.records.clone();
-                state.durable.then_some((ledger::Snapshot { passes, blocked }, removed))
-            };
-            let (dir, keep) = (self.config.backup_dir.clone(), self.limits.backup_keep);
-            let copied = tokio::task::spawn_blocking(move || {
-                ledger::private_dir(&dir)?;
-                let (snapshot, removed) = records.ok_or(())?;
-                ledger::copy(&dir, &snapshot, &removed, keep)
-            });
-            let ok = copied.await.is_ok_and(|result| result.is_ok());
+            let ok = self.copy().await.is_ok();
             *held(&self.operations.backup_status) = Some(ok);
         }
     }
