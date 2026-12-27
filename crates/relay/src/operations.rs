@@ -5,8 +5,8 @@ use crate::{
     admin,
     config::{Tls, mounted_secret},
     control::respond,
-    ledger,
-    lnd::Invoices,
+    ledger::{self, Edit, Pass, Tidied},
+    lnd::{InvoiceError, Invoices},
     log,
     net::{self, provider},
     policy::Inventory,
@@ -16,7 +16,7 @@ use crate::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::Read,
     net::SocketAddr,
@@ -30,6 +30,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UnixListener},
+    sync::OwnedMutexGuard,
     time::{Instant, MissedTickBehavior, interval, sleep, timeout},
 };
 use tokio_rustls::{
@@ -207,6 +208,15 @@ struct Copied {
     quotes: BTreeSet<String>,
 }
 
+/// What one round through the old records leaves for the next.
+#[derive(Default)]
+pub struct Round {
+    /// The payment hashes of which the node did not say that they ended unpaid. It is not asked again.
+    kept: BTreeSet<String>,
+    /// The keys whose destinations were due to go.
+    over: BTreeSet<String>,
+}
+
 impl Operations {
     pub fn copied_since_start(&self) -> bool {
         held(&self.copied).number > 0
@@ -372,27 +382,98 @@ impl<B: Invoices> Relay<B> {
     }
 
     /// Writes the state as it is now to `newest.json`, unless somebody did while this waited to and that is
-    /// `enough`. A write goes on when nobody waits for it any more. The next one waits for its end, so that
-    /// an older state never replaces a newer one.
+    /// `enough`.
     async fn write_newest(&self, enough: impl Fn(&Copied) -> bool) -> bool {
         let turn = self.operations.newest_turn.clone().lock_owned().await;
-        let copied = self.operations.copied.clone();
-        if enough(&held(&copied)) {
-            return true;
-        }
-        let Ok((starts, records)) = self.numbered().await else { return false };
-        let newest = ledger::Newest::new(starts, records);
-        let dir = self.config.backup_dir.clone();
+        enough(&held(&self.operations.copied)) || self.put_newest(turn, |_| ()).await.is_ok()
+    }
+
+    /// Writes the state as it is now, but for `changes`, to `newest.json`. That goes on when nobody waits for it
+    /// any more. The next one waits for its end, so that an older state never replaces a newer one.
+    async fn put_newest(
+        &self,
+        turn: OwnedMutexGuard<()>,
+        changes: impl FnOnce(&mut ledger::Records) + Send + 'static,
+    ) -> Result<OwnedMutexGuard<()>, ()> {
+        let (starts, mut records) = self.numbered().await?;
+        let (dir, copied) = (self.config.backup_dir.clone(), self.operations.copied.clone());
         let written = tokio::task::spawn_blocking(move || {
-            let _turn = turn;
+            changes(&mut records);
+            let newest = ledger::Newest::new(starts, records);
             newest.write(&dir)?;
             let number = newest.starts.last().map_or(0, |start| start.number);
             let quotes = newest.passes.values().filter_map(|pass| pass.pending.as_ref());
             let quotes = quotes.map(|quote| quote.hash.clone()).collect();
             *held(&copied) = Copied { number, quotes };
-            Ok::<_, ()>(())
+            Ok(turn)
         });
-        written.await.is_ok_and(|result| result.is_ok())
+        written.await.map_err(|_| ())?
+    }
+
+    /// Looks through the old records now and then, and lets go what nobody needs any more.
+    pub async fn tidy(&self) {
+        let mut tick = interval(self.limits.tidy_interval);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut round = Round::default();
+        loop {
+            tick.tick().await;
+            // What fails is tried in the next round.
+            let _ = self.tidy_once(&mut round).await;
+        }
+    }
+
+    pub async fn tidy_once(&self, round: &mut Round) -> Result<(), ()> {
+        let records = held(&self.state).records.clone();
+        let mut old = Vec::new();
+        // The row of a key that never had a pass and whose invoice the node says has ended unpaid.
+        for (key, pass) in records.passes.iter() {
+            let Some(hash) = pass.bound_invoice.as_ref().filter(|_| pass.pending.is_none() && !pass.began())
+            else {
+                continue;
+            };
+            // Whoever paid an invoice that the node has lost is known by this row alone.
+            if records.missing.contains(hash) || round.kept.contains(hash) {
+                continue;
+            }
+            match self.invoices.ended(hash).await {
+                Ok(true) => old.push(Tidied { key: key.clone(), was: pass.clone(), left: None }),
+                Ok(false) | Err(InvoiceError::Missing | InvoiceError::Invalid) => {
+                    round.kept.insert(hash.clone());
+                }
+                error => {
+                    let _ = self.invoice_result(error);
+                    break;
+                }
+            }
+        }
+        // One row stays, because a file without any looks like a lost one.
+        old.truncate(records.passes.len() - 1.min(records.passes.len()));
+        let forgotten = !old.is_empty();
+
+        // The destinations of a pass that ended a while ago. The clock has to say so in two rounds, because a
+        // pass goes on when a clock that was wrong is set right.
+        let kept_for = self.limits.ended_hosts.as_secs();
+        let over = |pass: &Pass| pass.began() && pass.expires.saturating_add(kept_for) <= self.now();
+        let over = records.passes.iter().filter(|(_, pass)| !pass.hosts.is_empty() && over(pass));
+        let over: BTreeMap<_, _> = over.collect();
+        for (key, pass) in over.iter().filter(|(key, _)| round.over.contains(**key)) {
+            let left = Some(Pass { hosts: BTreeSet::new(), ..(*pass).clone() });
+            old.push(Tidied { key: (*key).clone(), was: (*pass).clone(), left });
+        }
+        round.over = over.into_keys().cloned().collect();
+        if old.is_empty() {
+            return Ok(());
+        }
+        let old = Arc::new(old);
+        // `newest.json` lets a row go first, so that the state never lacks one that the copy has.
+        let mut turn = self.operations.newest_turn.clone().lock_owned().await;
+        if forgotten {
+            let old = old.clone();
+            turn = self.put_newest(turn, move |records| records.tidy(&old)).await?;
+        }
+        let stored = self.store(&self.writer().await?, Edit::Tidy(old)).await;
+        drop(turn);
+        stored
     }
 
     /// Keeps `newest.json` at the last change. What fails is tried again.
@@ -444,7 +525,6 @@ mod tests {
     use super::*;
     use crate::{
         admin::Admin,
-        lnd::InvoiceError,
         testing::{Dir, INVOICE_LIFETIME, Lab, NOW, Node, Signer, VISITOR, write_private},
     };
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};

@@ -65,6 +65,7 @@ pub fn start(
                 _ = relay.usage.expire() => {}
                 _ = relay.backup() => {}
                 _ = relay.follow_changes() => {}
+                _ = relay.tidy() => {}
             }
         };
         tokio::select! {

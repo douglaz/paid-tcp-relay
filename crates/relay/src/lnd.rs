@@ -28,6 +28,8 @@ pub trait Invoices: Send + Sync {
     /// When an invoice was paid, in Unix seconds; 0 when it ended unpaid, `None` while it can still be
     /// paid.
     async fn settlement(&self, hash: &str, sats: u64, payment: &str) -> Result<Option<u64>, InvoiceError>;
+    /// Whether the node reports that an invoice ended unpaid and can no longer be paid.
+    async fn ended(&self, hash: &str) -> Result<bool, InvoiceError>;
 }
 // LND's default self-signed server certificate has CA:TRUE. Trust the
 // configured certificate as a peer pin, with name, time and handshake checks.
@@ -354,6 +356,22 @@ impl Lnd {
         R::decode(message).map_err(|_| Unavailable)
     }
 
+    async fn status(
+        &self,
+        sender: h2::client::SendRequest<Bytes>,
+        hash: &[u8],
+    ) -> Result<InvoiceStatus, InvoiceError> {
+        let request = PaymentHash { r_hash: hash.to_vec() };
+        let status: InvoiceStatus = self.unary(sender, "LookupInvoice", request).await?;
+        if status.r_hash != hash
+            || (status.state == 2
+                && [status.settle_date, status.amt_paid, status.amt_paid_sat, status.amt_paid_msat] != [0; 4])
+        {
+            return Err(Unavailable);
+        }
+        Ok(status)
+    }
+
     async fn lookup(
         &self,
         sender: h2::client::SendRequest<Bytes>,
@@ -361,17 +379,9 @@ impl Lnd {
         sats: u64,
         payment: &str,
     ) -> Result<InvoiceStatus, InvoiceError> {
-        let request = PaymentHash { r_hash: hash.to_vec() };
-        let status: InvoiceStatus = self.unary(sender, "LookupInvoice", request).await?;
-        if status.r_hash != hash
-            || u64::try_from(status.value) != Ok(sats)
-            || status.payment_request != payment
-            || (status.state == 2
-                && [status.settle_date, status.amt_paid, status.amt_paid_sat, status.amt_paid_msat] != [0; 4])
-        {
-            return Err(Unavailable);
-        }
-        Ok(status)
+        let status = self.status(sender, hash).await?;
+        let ours = u64::try_from(status.value) == Ok(sats) && status.payment_request == payment;
+        ours.then_some(status).ok_or(Unavailable)
     }
 }
 
@@ -413,6 +423,11 @@ impl Invoices for Lnd {
             }
             _ => Err(InvoiceError::Invalid),
         }
+    }
+
+    async fn ended(&self, hash: &str) -> Result<bool, InvoiceError> {
+        let r_hash = HEXLOWER.decode(hash.as_bytes()).map_err(|_| InvoiceError::Invalid)?;
+        Ok(self.checked(async |sender| self.status(sender, &r_hash).await).await?.state == 2)
     }
 }
 
@@ -593,7 +608,17 @@ pub mod tests {
         assert_eq!(methods(), ["GetInfo", "AddInvoice", "LookupInvoice", "GetInfo", "LookupInvoice"]);
         fault(Cancelled);
         assert_eq!(client.settlement(&hash, 5000, &text).await, Ok(Some(0)));
+        assert_eq!(client.ended(&hash).await, Ok(true));
         *peer.paid.lock().unwrap() = NOW as i64;
+        for (spoiled, wanted) in [
+            (Honest, Ok(false)),
+            (CancelledWithDate, Err(InvoiceError::Invalid)),
+            (Unknown, Err(InvoiceError::Missing)),
+            (OtherIdentity, Err(WrongNode)),
+        ] {
+            fault(spoiled);
+            assert_eq!(client.ended(&hash).await, wanted, "{spoiled:?}");
+        }
         fault(UppercaseIdentity);
         assert_eq!(client.settlement(&hash, 5000, &text).await, Ok(Some(NOW)));
         for spoiled in [NoIdentity, BadIdentity] {

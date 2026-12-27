@@ -253,6 +253,14 @@ The state directory holds these files:
 | `missing.json` | the payment hashes of invoices the node did not know |
 | `starts.json` | a random mark for each start of the program, at least the last 256, and how many changes were stored by then |
 
+Two things go away by themselves:
+
+- **The row of a key whose invoice ended unpaid.** It goes once the node reports the invoice as cancelled. A row stays
+  for good when its key ever had a pass, or when the node does not know the invoice. The last row of all stays too,
+  because the program takes an empty file for a lost one.
+- **The destinations of a pass that ended**, `ended_hosts` after its expiry, revoked or not. The pass stays on record
+  as ended, and its key never gets another one (`PAS-11`). The copies hold the destinations until they are replaced.
+
 The program writes three kinds of copies to `backup_dir`:
 
 | File | Content | Written |

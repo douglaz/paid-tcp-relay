@@ -4,6 +4,7 @@ use crate::{
     admin::Admin,
     ledger::{self, NEWEST, Newest, STARTS, load},
     lnd::{InvoiceError, Invoices},
+    operations::Round,
     relay::{Relay, held},
     testing::{HOST, Lab, NOW, Node, Signer, VISITOR, pass, vacated, write_private},
     timing::timing,
@@ -514,6 +515,94 @@ async fn a_stop_between_two_writes_never_blocks_the_start() {
 }
 
 #[tokio::test]
+async fn the_row_of_an_unpaid_invoice_goes_when_the_node_says_that_it_ended() {
+    let lab = Lab::new();
+    let relay = lab.relay(Node::default());
+    relay.reconcile_once().await.unwrap();
+    let keys = [1, 2, 3, 4].map(|n| Signer::new(n).public());
+    let row = |relay: &Relay<Node>, n: usize| held(&relay.state).records.passes.get(&keys[n]).cloned();
+    // The first two lapse, the third is lost by the node and given up, and the last stays open.
+    for (n, ends) in [(0, Ok(Some(0))), (1, Ok(Some(0))), (2, Err(InvoiceError::Missing)), (3, Ok(None))] {
+        relay.invoices.answers(Ok(None));
+        assert_eq!(relay.purchase(&keys[n], true, VISITOR).await.unwrap().0, 402);
+        relay.invoices.answers(ends);
+        let _ = relay.purchase(&keys[n], false, VISITOR).await;
+    }
+    lab.world.now.fetch_add(3600, Relaxed);
+    relay.invoices.answers(Err(InvoiceError::Missing));
+    let hash = format!("{:064x}", 3);
+    relay.administer(Admin::Settle { hash, paid_at: None }).await.unwrap();
+    // No other answer of the node lets a row go, and neither does no answer.
+    for answer in [Ok(None), Ok(Some(NOW)), Err(InvoiceError::Missing), Err(InvoiceError::Unavailable)] {
+        relay.invoices.answers(answer);
+        let _ = relay.tidy_once(&mut Round::default()).await;
+        assert!((0..4).all(|n| row(&relay, n).is_some()), "{answer:?}");
+    }
+    relay.reconcile_once().await.unwrap_err();
+    assert!(relay.changes_copied().await);
+    let before = Files::of(&lab);
+    relay.invoices.answers(Ok(Some(0)));
+    relay.tidy_once(&mut Round::default()).await.unwrap();
+    assert_eq!([0, 1, 2, 3].map(|n| row(&relay, n).is_some()), [false, false, true, true]);
+    assert_eq!(relay.purchase(&keys[0], false, VISITOR).await.unwrap().1["reason"], "sales-paused");
+    drop(relay);
+    // `newest.json` was written before the state, so a stop between the two is no loss either way.
+    let after = Files::of(&lab);
+    before.put(&lab);
+    assert!(starts(&lab));
+    after.put(&lab);
+    assert!(starts(&lab));
+
+    // A copy does not always say what was given up. The buyer's row still stays, because the node does not know.
+    fs::remove_file(lab.state("missing.json")).unwrap();
+    fs::remove_file(lab.config.paid.backup_dir.join(NEWEST)).unwrap();
+    let relay = lab.relay(Node::answering(Err(InvoiceError::Missing)));
+    let mut round = Round::default();
+    relay.tidy_once(&mut round).await.unwrap();
+    assert!(row(&relay, 2).is_some());
+    // The last row stays, so that the file never looks like a lost one.
+    relay.invoices.answers(Ok(Some(0)));
+    relay.reconcile_once().await.unwrap();
+    relay.tidy_once(&mut Round::default()).await.unwrap();
+    assert_eq!(held(&relay.state).records.passes.len(), 1);
+    relay.copy().await.unwrap();
+    drop(relay);
+    assert!(starts(&lab));
+}
+
+#[tokio::test]
+async fn the_destinations_of_an_ended_pass_go_and_its_end_stays() {
+    let lab = Lab::new();
+    let relay = lab.relay(Node::default());
+    relay.reconcile_once().await.unwrap();
+    let keys = [1, 2, 3].map(|n| Signer::new(n).public());
+    let long = ledger::Pass { expires: NOW + 100 * 86400, ..pass(&[HOST]) };
+    for (key, pass) in keys.iter().zip([pass(&[HOST, "1.1.1.1"]), pass(&[HOST]), long]) {
+        relay.update(key, |_, _| Ok(pass)).await.unwrap();
+    }
+    relay.administer(Admin::Remove { pass: keys[0].clone(), host: "1.1.1.1".into() }).await.unwrap();
+    relay.revoke(&keys[1]).await.unwrap();
+    let hosts = || keys.each_ref().map(|key| held(&relay.state).records.passes[key].hosts.len());
+    let mut round = Round::default();
+    let mut at = async |time: u64| {
+        lab.world.now.store(time, Relaxed);
+        relay.tidy_once(&mut round).await.unwrap();
+        hosts()
+    };
+    let due = NOW + 86400 + relay.limits.ended_hosts.as_secs();
+    assert_eq!(at(due - 1).await, [1, 1, 1]);
+    // A clock that is wrong for one round takes nothing.
+    assert_eq!(at(due + 1000 * 86400).await, [1, 1, 1]);
+    assert_eq!(at(due - 1).await, [1, 1, 1]);
+    assert_eq!(at(due).await, [1, 1, 1]);
+    assert_eq!(at(due).await, [0, 0, 1]);
+    for (key, status) in keys.iter().zip(["expired", "revoked", "active"]) {
+        assert_eq!(relay.purchase(key, true, VISITOR).await.unwrap().1["status"], status);
+    }
+    assert!(held(&relay.state).is_removed(&keys[0], "1.1.1.1"));
+}
+
+#[tokio::test]
 async fn a_refusal_is_acknowledged_only_once_the_copy_volume_holds_it() {
     let lab = Lab::new();
     let relay = lab.relay(Node::default());
@@ -576,6 +665,10 @@ impl Invoices for Interrupted {
 
     async fn settlement(&self, hash: &str, sats: u64, text: &str) -> Result<Option<u64>, InvoiceError> {
         self.1.settlement(hash, sats, text).await
+    }
+
+    async fn ended(&self, hash: &str) -> Result<bool, InvoiceError> {
+        self.1.ended(hash).await
     }
 }
 

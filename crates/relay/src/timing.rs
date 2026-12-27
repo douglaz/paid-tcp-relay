@@ -90,6 +90,10 @@ pub struct Limits {
     #[serde(deserialize_with = "duration")]
     pub inventory_warning: Duration,
     #[serde(deserialize_with = "duration")]
+    pub tidy_interval: Duration,
+    #[serde(deserialize_with = "duration")]
+    pub ended_hosts: Duration,
+    #[serde(deserialize_with = "duration")]
     pub ledger_timeout: Duration,
     #[serde(deserialize_with = "duration")]
     pub copy_timeout: Duration,

@@ -288,6 +288,10 @@ impl Invoices for Node {
         tokio::task::yield_now().await;
         answer
     }
+
+    async fn ended(&self, _: &str) -> Result<bool, InvoiceError> {
+        self.answer.lock().unwrap().map(|answer| answer == Some(0))
+    }
 }
 
 #[derive(Clone)]

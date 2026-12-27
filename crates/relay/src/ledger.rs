@@ -89,6 +89,15 @@ pub enum Edit {
         host: String,
     },
     Missing(String),
+    /// Other records in place of some passes, or none.
+    Tidy(Arc<Vec<Tidied>>),
+}
+
+/// An old record, and what is left of it. It counts only while the pass is still the one it was.
+pub struct Tidied {
+    pub key: String,
+    pub was: Pass,
+    pub left: Option<Pass>,
 }
 
 impl Records {
@@ -121,8 +130,24 @@ impl Records {
                 Arc::make_mut(&mut self.missing).insert(hash.clone());
                 replace(dir, "missing.json", &self.missing)?;
             }
+            Edit::Tidy(records) => {
+                self.tidy(records);
+                replace(dir, "passes.json", &self.passes)?;
+            }
         }
         Ok(self)
+    }
+
+    pub fn tidy(&mut self, records: &[Tidied]) {
+        let passes = Arc::make_mut(&mut self.passes);
+        for Tidied { key, was, left } in records {
+            if passes.get(key) == Some(was) {
+                match left {
+                    Some(left) => drop(passes.insert(key.clone(), left.clone())),
+                    None => drop(passes.remove(key)),
+                }
+            }
+        }
     }
 }
 
