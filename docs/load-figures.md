@@ -57,8 +57,10 @@ The figure of 28 includes the second's worth of questions that may come at once.
   160 connections take 288 sockets, and 1024 take 2,016.
 - **`total_bytes_per_second = 8388608`** takes about 2 % of one processor. What it protects is the line of the machine,
   so set it by that.
-- **`unauthenticated_connections = 32`** is enough: a connection needs its place for about a millisecond of work, and
-  otherwise only for the time its client and the network take.
+- **`unauthenticated_connections = 32`** was not measured. The measurement had 256 such places and opened 128 connections
+  at a time, so it shows what a handshake costs, about a millisecond of processor time, and not how many arrive at once.
+  For the rest of the time that a connection holds its place, it waits for its client, the network, the resolver and the
+  destination. When clients are refused there, raise the number together with `total_connections`.
 - **`ledger_timeout = "2s"`** leaves room for a disk many times slower, also with 10,000 rows.
 - **`active_passes = 85`** follows from the tunnels and not from the ledger, which holds many times that.
 - **`max_pending = 2048`** follows from `node_questions = 25`: more open quotes make a round longer, and not the node

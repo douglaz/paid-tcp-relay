@@ -81,8 +81,10 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       the code. Policy termination does not drain queued bytes. Bound AUTH and delayed dialing
       with the named WIR-13 values, observing the corresponding JSON refusal, close and no OK;
       late dial success remains closed. A healthy payload-quiet connection is not idle-evicted.
-      Stop the relay while one connection waits for its OK and another is open: `WIR-12` names 1001 with an
-      empty reason and no refusal JSON for both, and the pass works again after the start.
+      Stop the relay while one connection waits for its OK and another is open. `WIR-12` says "A relay that is
+      being stopped SHOULD close each connection with 1001 and an empty reason, before OK without a refusal JSON,
+      because no check has failed and the pass stands." Record what each client observed. Another close needs a
+      recorded reason, and it is not a refusal. The pass works again after the start.
       (`WIR-12`, `WIR-13`, `DST-3`)
 
       Under `/v2/`, verify WIR-4, WIR-5 and WIR-6 URL binding using two configured aliases. A connection opened under each alias receives that alias as its advertised public base, and matching AUTH succeeds. AUTH for another alias is refused as auth/1008 before dialing. A client receiving a challenge whose relay differs from its dialed base sends no AUTH; the browser closes with 4002. Include a non-default public port and WHATWG default-port elision.
