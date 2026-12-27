@@ -3,7 +3,9 @@
 use crate::{
     auth::{Refusal, public_key, signed, verify},
     lnd::InvoiceError,
-    testing::{Lab, Name, Node, Outside, Signer, World, authorize, next, pass, places, resolver, sockets},
+    testing::{
+        Lab, Name, Node, Outside, Signer, World, authorize, next, pass, places, resolver, sockets, vacated,
+    },
 };
 use futures_util::SinkExt;
 use hickory_proto::op::ResponseCode;
@@ -199,6 +201,7 @@ async fn control(fixtures: &mut Fixtures, challenge: &Value) {
     let relay = |sales: bool, world: &World| {
         let mut paid = config.paid.clone();
         paid.sales_enabled = sales;
+        vacated(&paid.state_dir);
         crate::relay::Relay::load(BASE, &paid, &config.limits, machine(world), Node::default()).unwrap()
     };
 
@@ -270,6 +273,7 @@ async fn control(fixtures: &mut Fixtures, challenge: &Value) {
     world.resolver = (std::net::Ipv4Addr::LOCALHOST, 1).into();
     let mut limited = config.limits.clone();
     limited.visitor_purchases = 1;
+    vacated(&config.paid.state_dir);
     let relay = crate::relay::Relay::load(BASE, &config.paid, &limited, machine(&world), Node::default());
     let relay = relay.unwrap();
     relay.reconcile_once().await.unwrap();

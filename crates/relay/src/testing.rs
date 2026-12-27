@@ -100,6 +100,19 @@ impl Drop for Dir {
     }
 }
 
+/// Waits a little until the lock of a relay that is gone is free. A child process that another test starts holds
+/// a copy of every open file until it runs its own program.
+pub fn vacated(state_dir: &Path) {
+    let dir = std::fs::File::open(state_dir).unwrap();
+    for _ in 0..1000 {
+        if dir.try_lock().is_ok() {
+            // For every copy of this one, too.
+            return dir.unlock().unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 pub fn write_private(path: &Path, bytes: impl AsRef<[u8]>) {
     let mut options = std::fs::File::options();
     let mut file = options.write(true).create(true).truncate(true).mode(0o600).open(path).unwrap();
@@ -201,6 +214,7 @@ impl Lab {
 
     pub fn relay<B: Invoices>(&self, invoices: B) -> Relay<B> {
         let Config { url, paid, limits, .. } = &self.config;
+        vacated(&paid.state_dir);
         Relay::load(url, paid, limits, self.world.machine(), invoices).unwrap()
     }
 
