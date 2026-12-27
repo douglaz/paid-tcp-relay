@@ -12,12 +12,17 @@ use std::net::{IpAddr, SocketAddr};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 
 /// Every address `host` has, IPv4 before IPv6 and each in the resolver's order. A name with none is a
-/// refusal.
-pub async fn resolve(resolver: SocketAddr, host: &str, port: u16) -> Result<Vec<SocketAddr>, Refusal> {
+/// refusal, and so is one that is not known at `until`.
+pub async fn resolve(
+    resolver: SocketAddr,
+    host: &str,
+    port: u16,
+    until: Instant,
+) -> Result<Vec<SocketAddr>, Refusal> {
     if !canonical(host) {
         return Err(Refusal::Address);
     }
@@ -25,7 +30,7 @@ pub async fn resolve(resolver: SocketAddr, host: &str, port: u16) -> Result<Vec<
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
     let name = Name::from_ascii(format!("{host}.")).map_err(|_| Refusal::Address)?;
-    let (v4, v6) = timeout(timing().dns_timeout, async {
+    let (v4, v6) = timeout_at(until, async {
         tokio::try_join!(
             query(resolver, name.clone(), RecordType::A),
             query(resolver, name, RecordType::AAAA)
@@ -37,6 +42,12 @@ pub async fn resolve(resolver: SocketAddr, host: &str, port: u16) -> Result<Vec<
         return Err(Refusal::Lookup);
     }
     Ok(v4.into_iter().chain(v6).map(|ip| (ip, port).into()).collect())
+}
+
+/// Whether the resolver answers a question that every resolver can: it is about the root, and says nothing of a
+/// destination.
+pub async fn answers(resolver: SocketAddr) -> bool {
+    matches!(timeout(timing().dns_timeout, query(resolver, Name::root(), RecordType::NS)).await, Ok(Ok(_)))
 }
 
 async fn query(resolver: SocketAddr, name: Name, kind: RecordType) -> Result<Vec<IpAddr>, Refusal> {

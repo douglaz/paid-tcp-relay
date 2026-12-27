@@ -22,12 +22,16 @@ use tokio_rustls::{
 
 /// The node that sells the passes' invoices.
 pub trait Invoices: Send + Sync {
-    async fn verify(&self) -> Result<(), InvoiceError>;
+    /// Checks that it is the expected one. Returns the time of the newest block it knows, in Unix seconds; 0 if it
+    /// names none.
+    async fn verify(&self) -> Result<u64, InvoiceError>;
     /// A new invoice: its payment hash and its text.
     async fn issue(&self, sats: u64) -> Result<(String, String), InvoiceError>;
     /// When an invoice was paid, in Unix seconds; 0 when it ended unpaid, `None` while it can still be
     /// paid.
     async fn settlement(&self, hash: &str, sats: u64, payment: &str) -> Result<Option<u64>, InvoiceError>;
+    /// Whether the node reports that an invoice ended unpaid and can no longer be paid.
+    async fn ended(&self, hash: &str) -> Result<bool, InvoiceError>;
 }
 // LND's default self-signed server certificate has CA:TRUE. Trust the
 // configured certificate as a peer pin, with name, time and handshake checks.
@@ -104,6 +108,8 @@ struct Empty {}
 struct Node {
     #[prost(string, tag = "1")]
     identity_pubkey: String,
+    #[prost(int64, tag = "13")]
+    best_header_timestamp: i64,
 }
 
 #[derive(Clone, Message)]
@@ -238,7 +244,7 @@ impl Lnd {
 
     async fn checked<R>(
         &self,
-        call: impl AsyncFnOnce(h2::client::SendRequest<Bytes>) -> Result<R, InvoiceError>,
+        call: impl AsyncFnOnce(h2::client::SendRequest<Bytes>, Node) -> Result<R, InvoiceError>,
     ) -> Result<R, InvoiceError> {
         let mut verified = false;
         let result = timeout(self.patience, async {
@@ -259,7 +265,7 @@ impl Lnd {
                     return Err(WrongNode);
                 }
                 verified = true;
-                call(sender).await
+                call(sender, node).await
             };
             tokio::select! {
                 biased;
@@ -354,18 +360,14 @@ impl Lnd {
         R::decode(message).map_err(|_| Unavailable)
     }
 
-    async fn lookup(
+    async fn status(
         &self,
         sender: h2::client::SendRequest<Bytes>,
         hash: &[u8],
-        sats: u64,
-        payment: &str,
     ) -> Result<InvoiceStatus, InvoiceError> {
         let request = PaymentHash { r_hash: hash.to_vec() };
         let status: InvoiceStatus = self.unary(sender, "LookupInvoice", request).await?;
         if status.r_hash != hash
-            || u64::try_from(status.value) != Ok(sats)
-            || status.payment_request != payment
             || (status.state == 2
                 && [status.settle_date, status.amt_paid, status.amt_paid_sat, status.amt_paid_msat] != [0; 4])
         {
@@ -373,11 +375,23 @@ impl Lnd {
         }
         Ok(status)
     }
+
+    async fn lookup(
+        &self,
+        sender: h2::client::SendRequest<Bytes>,
+        hash: &[u8],
+        sats: u64,
+        payment: &str,
+    ) -> Result<InvoiceStatus, InvoiceError> {
+        let status = self.status(sender, hash).await?;
+        let ours = u64::try_from(status.value) == Ok(sats) && status.payment_request == payment;
+        ours.then_some(status).ok_or(Unavailable)
+    }
 }
 
 impl Invoices for Lnd {
-    async fn verify(&self) -> Result<(), InvoiceError> {
-        self.checked(async |_| Ok(())).await
+    async fn verify(&self) -> Result<u64, InvoiceError> {
+        self.checked(async |_, node| Ok(node.best_header_timestamp.try_into().unwrap_or(0))).await
     }
 
     async fn issue(&self, sats: u64) -> Result<(String, String), InvoiceError> {
@@ -386,7 +400,7 @@ impl Invoices for Lnd {
             expiry: self.invoice_lifetime.as_secs() as i64,
             memo: "paid-tcp-relay pass".into(),
         };
-        self.checked(async |sender| {
+        self.checked(async |sender, _| {
             let issued: Issued = self.unary(sender.clone(), "AddInvoice", invoice).await?;
             let payment = issued.payment_request;
             if issued.r_hash.len() != 32
@@ -404,7 +418,7 @@ impl Invoices for Lnd {
 
     async fn settlement(&self, hash: &str, sats: u64, payment: &str) -> Result<Option<u64>, InvoiceError> {
         let r_hash = HEXLOWER.decode(hash.as_bytes()).map_err(|_| InvoiceError::Invalid)?;
-        let v = self.checked(async |sender| self.lookup(sender, &r_hash, sats, payment).await).await?;
+        let v = self.checked(async |sender, _| self.lookup(sender, &r_hash, sats, payment).await).await?;
         match v.state {
             0 | 3 => Ok(None),
             2 => Ok(Some(0)),
@@ -413,6 +427,11 @@ impl Invoices for Lnd {
             }
             _ => Err(InvoiceError::Invalid),
         }
+    }
+
+    async fn ended(&self, hash: &str) -> Result<bool, InvoiceError> {
+        let r_hash = HEXLOWER.decode(hash.as_bytes()).map_err(|_| InvoiceError::Invalid)?;
+        Ok(self.checked(async |sender, _| self.status(sender, &r_hash).await).await?.state == 2)
     }
 }
 
@@ -432,6 +451,7 @@ pub mod tests {
         NoIdentity,
         BadIdentity,
         UppercaseIdentity,
+        OtherIdentity,
         TwoStatuses,
         TwoTypes,
         OtherText,
@@ -453,10 +473,10 @@ pub mod tests {
         pub calls: Arc<Mutex<Vec<String>>>,
     }
 
+    const OTHER: &str = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
     const IDENTITY: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 
     fn answer(method: &str, data: &[u8], fault: Fault, paid: i64, number: u8) -> Bytes {
-        let text = |hash: u8| format!("lnbc50u1{}", char::from(b'a' + hash % 26).to_string().repeat(100));
         match method {
             "/lnrpc.Lightning/GetInfo" => {
                 assert_eq!(data, [0; 5]);
@@ -464,9 +484,10 @@ pub mod tests {
                     NoIdentity => String::new(),
                     BadIdentity => "02".to_owned() + &"ff".repeat(32),
                     UppercaseIdentity => IDENTITY.to_uppercase(),
+                    OtherIdentity => OTHER.into(),
                     _ => IDENTITY.into(),
                 };
-                frame(Node { identity_pubkey })
+                frame(Node { identity_pubkey, best_header_timestamp: NOW as i64 })
             }
             "/lnrpc.Lightning/AddInvoice" => {
                 let request = NewInvoice::decode(&data[5..]).unwrap();
@@ -494,6 +515,11 @@ pub mod tests {
             }
             _ => panic!("{method} is none of the three methods the credential allows"),
         }
+    }
+
+    /// The invoice of which the peer knows this payment hash.
+    pub fn text(hash: u8) -> String {
+        format!("lnbc50u1{}", char::from(b'a' + hash % 26).to_string().repeat(300))
     }
 
     pub async fn peer(lab: &Lab) -> Peer {
@@ -584,13 +610,28 @@ pub mod tests {
             let calls = std::mem::take(&mut *peer.calls.lock().unwrap());
             calls.iter().map(|call| call.rsplit('/').next().unwrap().to_owned()).collect()
         };
+        assert_eq!(client.verify().await, Ok(NOW));
+        // LND's number for the field, which the peer here would not contradict.
+        let node = Node { identity_pubkey: String::new(), best_header_timestamp: 1 };
+        assert_eq!(node.encode_to_vec(), [13 << 3, 1]);
+        methods();
         let (hash, text) = client.issue(5000).await.unwrap();
         assert_eq!(hash, "01".repeat(32));
         assert_eq!(client.settlement(&hash, 5000, &text).await, Ok(None));
         assert_eq!(methods(), ["GetInfo", "AddInvoice", "LookupInvoice", "GetInfo", "LookupInvoice"]);
         fault(Cancelled);
         assert_eq!(client.settlement(&hash, 5000, &text).await, Ok(Some(0)));
+        assert_eq!(client.ended(&hash).await, Ok(true));
         *peer.paid.lock().unwrap() = NOW as i64;
+        for (spoiled, wanted) in [
+            (Honest, Ok(false)),
+            (CancelledWithDate, Err(InvoiceError::Invalid)),
+            (Unknown, Err(InvoiceError::Missing)),
+            (OtherIdentity, Err(WrongNode)),
+        ] {
+            fault(spoiled);
+            assert_eq!(client.ended(&hash).await, wanted, "{spoiled:?}");
+        }
         fault(UppercaseIdentity);
         assert_eq!(client.settlement(&hash, 5000, &text).await, Ok(Some(NOW)));
         for spoiled in [NoIdentity, BadIdentity] {
@@ -610,11 +651,9 @@ pub mod tests {
         methods();
 
         // Another identity than the expected one gets no further than GetInfo.
-        lab.config.paid.expected_node_pubkey =
-            "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5".into();
-        let other = open(&lab);
-        assert_eq!(other.issue(5000).await, Err(WrongNode));
-        assert_eq!(other.settlement(&hash, 5000, &text).await, Err(WrongNode));
+        fault(OtherIdentity);
+        assert_eq!(client.issue(5000).await, Err(WrongNode));
+        assert_eq!(client.settlement(&hash, 5000, &text).await, Err(WrongNode));
         assert_eq!(methods(), ["GetInfo", "GetInfo"]);
         // Another certificate, or another name on it, gets nothing at all.
         lab.config.paid.lnd_tls_server_name = "other.example".into();

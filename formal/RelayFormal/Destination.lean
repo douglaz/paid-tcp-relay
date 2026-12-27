@@ -312,10 +312,23 @@ def admit6 (p : Policy) (n : Nat) : Bool :=
     p.translated.all (fun t => !t.prefix_.has n || admit4 p (t.embedded n)) &&
     (global6 n || (p.decodeNat64 && nat64.has n && admit4 p (n % 2 ^ 32)))
 
-/-- `DST-4` admission of a numeric address. -/
+/-- `DST-4` for a numeric address, whatever the declared coverage says of its family. -/
+def eligible (p : Policy) : Addr → Bool
+  | .v4 a => admit4 p a.val
+  | .v6 a => admit6 p a.val
+
+/-- `DST-2`: the declared coverage has the address family. -/
+def covers (p : Policy) : Addr → Bool
+  | .v4 _ => p.covers4
+  | .v6 _ => p.covers6
+
+/-- `DST-2` and `DST-4` admission of a numeric address. -/
 def admitAddr (p : Policy) : Addr → Bool
   | .v4 a => p.covers4 && admit4 p a.val
   | .v6 a => p.covers6 && admit6 p a.val
+
+theorem admitAddr_eq (p : Policy) (a : Addr) : admitAddr p a = (covers p a && eligible p a) := by
+  cases a <;> rfl
 
 /-- Check 5 for one address and port. -/
 def admitTarget (p : Policy) (port : Nat) (a : Addr) : Bool :=
@@ -323,14 +336,14 @@ def admitTarget (p : Policy) (port : Nat) (a : Addr) : Bool :=
 
 /-- **SSRF soundness.** If the policy refuses an IPv4 address, for whatever reason (class,
 metadata endpoint, own address, excluded environment, stale inventory), then it refuses every
-IPv6 address that encapsulates it. -/
-theorem ssrf_encapsulated_ipv4_refused (p : Policy) (e : Encap) (v : V4) (x : V6)
+IPv6 address that encapsulates it, whether or not the coverage has IPv6. -/
+theorem ssrf_encapsulated_ipv4_ineligible (p : Policy) (e : Encap) (v : V4) (x : V6)
     (carries : e.Carries x.val v.val) (refused : admit4 p v.val = false) :
-    admitAddr p (.v6 x) = false := by
+    eligible p (.v6 x) = false := by
   have hg := encapsulation_never_global e x.val v.val v.isLt carries
   have hv := v.isLt
   suffices h : (nat64.has x.val && admit4 p (x.val % 2 ^ 32)) = false by
-    simp only [admitAddr, admit6, hg, Bool.false_or, Bool.and_assoc, h, Bool.and_false]
+    simp only [eligible, admit6, hg, Bool.false_or, Bool.and_assoc, h, Bool.and_false]
   cases hn : nat64.has x.val with
   | false => rfl
   | true =>
@@ -344,6 +357,11 @@ theorem ssrf_encapsulated_ipv4_refused (p : Policy) (e : Encap) (v : V4) (x : V6
       all_goals omega
     rw [this, refused]
     rfl
+
+theorem ssrf_encapsulated_ipv4_refused (p : Policy) (e : Encap) (v : V4) (x : V6)
+    (carries : e.Carries x.val v.val) (refused : admit4 p v.val = false) :
+    admitAddr p (.v6 x) = false := by
+  simp [admitAddr_eq, ssrf_encapsulated_ipv4_ineligible p e v x carries refused]
 
 /-- The class form: any IPv6 wrapping of a loopback, private, link-local, CGNAT, multicast, ...
 IPv4 address is refused under every policy. -/
@@ -477,22 +495,36 @@ theorem uncovered_port_refused (p : Policy) (port : Nat) (a : Addr)
 
 /-! ## DNS answers (`DST-5`, `WIR-11`) -/
 
-/-- All answers must be admitted; the first is dialed. The list is in the order `DST-5` gives, IPv4 answers
+/-- All answers must pass `DST-4`; the first in a covered family is dialed. The list is in the order `DST-5` gives, IPv4 answers
 before IPv6 ones: ordering what the resolver returned is the relay's step before this one. A name that yields no answer is the empty list,
 which `DST-5` refuses as `address` (finding A-12). -/
-def admitAnswers (p : Policy) (port : Nat) : List Addr → Option Addr
-  | [] => none
-  | a :: rest => if (a :: rest).all (admitTarget p port) then some a else none
+def admitAnswers (p : Policy) (port : Nat) (as : List Addr) : Option Addr :=
+  if p.coversPort port && as.all (eligible p) then as.find? (covers p) else none
 
-/-- One forbidden answer refuses the connection, wherever it is in the answer list. -/
+/-- One forbidden answer refuses the connection, wherever it is in the answer list and whether or not its
+family is covered. -/
 theorem dns_any_forbidden_answer_refused (p : Policy) (port : Nat) (as : List Addr) (a : Addr)
-    (mem : a ∈ as) (bad : admitTarget p port a = false) : admitAnswers p port as = none := by
-  cases as with
-  | nil => rfl
-  | cons b rest =>
-    have : (b :: rest).all (admitTarget p port) = false :=
-      List.all_eq_false.mpr ⟨a, mem, by simp [bad]⟩
-    simp only [admitAnswers, this, Bool.false_eq_true, ite_false]
+    (mem : a ∈ as) (bad : eligible p a = false) : admitAnswers p port as = none := by
+  have : as.all (eligible p) = false := List.all_eq_false.mpr ⟨a, mem, by simp [bad]⟩
+  simp [admitAnswers, this]
+
+/-- `DST-5`: when no answer is forbidden, the first covered one is dialed, whatever uncovered ones come
+before it. -/
+theorem first_covered_answer_dialed (p : Policy) (port : Nat) (before rest : List Addr) (a : Addr)
+    (open_ : p.coversPort port = true) (fine : ∀ b ∈ before ++ a :: rest, eligible p b = true)
+    (skipped : ∀ b ∈ before, covers p b = false) (covered : covers p a = true) :
+    admitAnswers p port (before ++ a :: rest) = some a := by
+  have all : (before ++ a :: rest).all (eligible p) = true := List.all_eq_true.mpr fine
+  have none_ : before.find? (covers p) = none :=
+    List.find?_eq_none.mpr fun b hb => by simp [skipped b hb]
+  simp only [admitAnswers, open_, all, Bool.and_self, if_true, List.find?_append, none_,
+    Option.none_or, List.find?_cons, covered]
+
+/-- `DST-5`: a name whose answers are all in an uncovered family is refused. So is one without answers. -/
+theorem uncovered_answers_refused (p : Policy) (port : Nat) (as : List Addr)
+    (h : ∀ a ∈ as, covers p a = false) : admitAnswers p port as = none := by
+  have : as.find? (covers p) = none := List.find?_eq_none.mpr fun a ha => by simp [h a ha]
+  simp [admitAnswers, this]
 
 /-- **`DST-4`, IPv4 behind IPv6 (finding A-01).** Take any IPv4 address in a class `DST-4` names
 (loopback, link-local with the metadata service, RFC 1918, unspecified, ...), any listed metadata
@@ -508,23 +540,22 @@ theorem no_forbidden_ipv4_behind_ipv6 (p : Policy) (e : Encap) (v : V4) (x : V6)
     · simp [admit4, forbidden_ipv4_class_refused k v.val h]
     · simp [admit4, metadata_endpoint_refused v.val h]
     · simp [admit4, h]
-  have key : ∀ port, admitTarget p port (.v6 x) = false := fun port => by
-    simp [admitTarget, ssrf_encapsulated_ipv4_refused p e v x carries refused]
-  exact ⟨key, fun port as mem => dns_any_forbidden_answer_refused p port as _ mem (key port)⟩
+  exact ⟨fun port => by simp [admitTarget, ssrf_encapsulated_ipv4_refused p e v x carries refused],
+    fun port as mem => dns_any_forbidden_answer_refused p port as _ mem
+      (ssrf_encapsulated_ipv4_ineligible p e v x carries refused)⟩
 
 /-- The address given to the dialer is one of the checked answers and passed the check, so there
 is no second resolution to rebind. -/
 theorem dialed_address_was_checked (p : Policy) (port : Nat) (as : List Addr) (a : Addr)
     (h : admitAnswers p port as = some a) : a ∈ as ∧ admitTarget p port a = true := by
-  cases as with
-  | nil => simp [admitAnswers] at h
-  | cons b rest =>
-    simp only [admitAnswers] at h
-    split at h
-    · next hall =>
-      cases h
-      exact ⟨List.mem_cons_self, List.all_eq_true.mp hall _ List.mem_cons_self⟩
-    · cases h
+  simp only [admitAnswers] at h
+  split at h
+  · next hall =>
+    simp only [Bool.and_eq_true] at hall
+    have mem := List.mem_of_find?_eq_some h
+    have fine := List.all_eq_true.mp hall.2 a mem
+    exact ⟨mem, by simp [admitTarget, admitAddr_eq, hall.1, List.find?_some h, fine]⟩
+  · cases h
 
 /-! ## What the registries alone would admit
 

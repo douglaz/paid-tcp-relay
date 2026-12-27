@@ -45,7 +45,7 @@ impl Range {
         lab.world.resolver = resolver(&names).await;
         let mut relay = lab.relay(Node::default());
         for n in 1..=5 {
-            relay.update(&Signer::new(n).public(), |_, _| Ok(pass(hosts))).unwrap();
+            relay.update(&Signer::new(n).public(), |_, _| Ok(pass(hosts))).await.unwrap();
         }
         relay.usage = Usage::new(&relay.limits);
         Self { lab, relay, _clock }
@@ -195,22 +195,25 @@ async fn a_dial_is_counted_exactly_when_it_starts() {
     for moment in [0, 1] {
         let (server, mut ws) = sockets(&config, 4096).await;
         let slot = Arc::new(Mutex::new(None::<WebSocketStream<DuplexStream>>));
-        let (client, looks) = (slot.clone(), AtomicUsize::new(0));
+        let sent = Arc::new(tokio::sync::Notify::new());
+        let (client, looks, done) = (slot.clone(), AtomicUsize::new(0), sent.clone());
         range.relay.machine.interfaces = Box::new(move || {
             if looks.fetch_add(1, Relaxed) == moment {
                 let message = [0x82, 0x81, 0, 0, 0, 0, 1];
                 let mut client = client.lock().unwrap();
                 client.as_mut().unwrap().get_mut().write_all(&message).now_or_never().unwrap().unwrap();
+                done.notify_one();
             }
             Some(vec![])
         });
         let authorized = async {
             authorize(&mut ws, &Signer::new(1), FIRST, 22).await;
             *slot.lock().unwrap() = Some(ws);
+            sent.notified().await;
+            let mut ws = slot.lock().unwrap().take().unwrap();
+            assert_eq!((next(&mut ws).await, range.dials()), (Err((1002, String::new())), 0));
         };
         tokio::join!(authorized, range.relay.tunnel(server, FIRST, "22", places(&range.relay)));
-        let mut ws = slot.lock().unwrap().take().unwrap();
-        assert_eq!((next(&mut ws).await, range.dials()), (Err((1002, String::new())), 0));
     }
 
     // Only a dial that started takes anything.
@@ -239,8 +242,10 @@ async fn a_slow_last_check_leaves_the_dial_its_time_and_sees_a_pass_that_expired
         });
     };
     slow(&mut range, 0);
-    let (server, mut client) = sockets(&config, 4096).await;
+    let (server, client) = sockets(&config, 4096).await;
     let client = async {
+        // Gone when this ends, so that the relay waits for no Close.
+        let mut client = client;
         authorize(&mut client, &Signer::new(1), FIRST, 22).await;
         while range.dials() == 0 {
             tokio::task::yield_now().await;

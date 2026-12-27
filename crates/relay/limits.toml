@@ -7,42 +7,68 @@
 [limits]
 # Sales
 invoice_lifetime = "15m"            # how long a new invoice can be paid
-max_pending = 256                   # invoices waiting for payment; at this many, no new one is made
-settlement_poll = "10s"             # how often each of them is looked up at the node
+active_passes = 85                  # paid passes that have not ended; at this many, sales pause
+max_pending = 2048                  # invoices waiting for payment; at this many, no new one is made
+pending_reserve = 512               # the last of these places, only for networks that asked for none within
+                                    # purchase_window
+settlement_poll = "10s"             # how often a round of questions about all of them begins at the node
 node_timeout = "4s"                 # one exchange with the Lightning node
+node_questions = 25                 # exchanges with it per second, for whatever reason
+node_at_once = 4                    # how many quotes a round asks about at a time
+lapse_interval = "1s"               # quotes that a round finds ended unpaid are stored together, this often
+answer_reuse = "1s"                 # how long its word that an invoice is still open is not asked for again
 
 # Connections
-total_connections = 128             # tunnels get what the next limit leaves of these
+total_connections = 160             # tunnels get what the next limit leaves of these
 unauthenticated_connections = 32    # connections that have not reached OK, and those to /pass
 unauthenticated_per_visitor = 12
 unauthenticated_reserve = 8         # the last of those places, only for visitors that hold none
-sessions_per_pass = 8               # connections one pass holds at once, published in the offer
+sessions_per_pass = 8               # connections one pass holds at once, published in the offer; fewer when
+                                    # the free tunnels are needed for passes that hold none
+first_tunnels = 16                  # free tunnels left to passes that hold none, on top of one for each active
+                                    # pass without one
 proxy_timeout = "2s"                # accept to the first TLS byte, a PROXY header included
 handshake_timeout = "5s"            # the TLS handshake; also one exchange on a local socket
 request_timeout = "10s"             # the HTTP request, up to its answer or the upgrade
 request_max_bytes = 16384           # the head of that request
 
-# Visitors. A visitor is one IPv4 address or one IPv6 /64.
+# Visitors. A visitor is one IPv4 address or one IPv6 /64. The network around it is the IPv4 /24 or the
+# IPv6 /48.
 visitor_connections = 240           # per visitor_window
+network_connections = 960           # the same for a whole IPv6 network
 visitor_window = "60s"
 visitor_purchases = 10              # new invoices, per purchase_window
-purchase_window = "10m"
-visitor_entries = 8192              # visitors remembered at once
+network_purchases = 40              # the same for a whole network
+purchase_window = "20m"             # longer than invoice_lifetime, so that no network holds two places of
+                                    # pending_reserve
+visitor_entries = 8192              # visitors, and networks, remembered at once; the others share one count,
+                                    # which goes up to this number and takes no place of pending_reserve
+lookups_per_pass = 2                # names looked up at once for one pass; the next one waits
 paced_destinations = 16384          # pass budgets kept at once (DST-3)
 
 # Tunnels
 message_max_bytes = 65536           # one data message from a client
+message_min_bytes = 64              # what a smaller frame, such as a ping, costs of the two rates below
 session_bytes_per_second = 524288   # one connection, both directions together, published in the offer
 total_bytes_per_second = 8388608
 write_stall = "60s"                 # a write that makes no progress for this long ends the tunnel
-send_timeout = "10s"                # one handshake frame, refusal or Close
+send_timeout = "10s"                # one handshake frame or refusal; a Close and the client's answer to it
+clock_poll = "2s"                   # how soon a clock that was set forward ends an expired pass
 keepalive_idle = "90s"              # TCP keepalive on both sides of a tunnel
 keepalive_interval = "15s"
 keepalive_probes = 6
 
 # Upkeep
+resolver_poll = "1m"                # how often readiness asks whether the resolver answers
 maintenance_poll = "5s"             # how often the certificate and the inventory are read again
+tidy_interval = "10m"               # how often old records are looked through
+ended_hosts = "7d"                  # how long after its expiry a pass that ended keeps its destinations; the
+                                    # newest block of the Lightning node has to be that late, too
 inventory_warning = "14d"           # how long before its end an inventory is reported
+ledger_timeout = "2s"               # how long a request waits for its change to be stored; sales pause then
 copy_timeout = "1s"                 # how long an invoice or a revocation waits for its copy
+stop_timeout = "12s"                # from the signal to stop until the program has ended: longer than node_timeout
+                                    # and twice ledger_timeout and copy_timeout
 backup_interval = "5m"
 backup_keep = 8
+backup_days = 7                     # days of which the first copy is kept besides

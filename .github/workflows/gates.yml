@@ -196,3 +196,20 @@ jobs:
         run: |
           package/bin/paid-tcp-relay --version
           static/bin/paid-tcp-relay --version
+
+      - name: Build the container image
+        run: nix build --print-build-logs --out-link image .#image
+
+      - name: Run it as an ordinary user, on a read-only root and as process 1
+        run: nix shell --inputs-from . nixpkgs#openssl --command sh crates/relay/tests/image.sh image
+
+      - name: Prove the image test can fail
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+          printf 'FROM paid-tcp-relay:%s\nCOPY LICENSE-MIT /more\n' "$(nix eval --raw .#image.imageTag)" |
+            docker build --quiet --tag paid-tcp-relay-more --file - .
+          docker save --output "$tmp/more" paid-tcp-relay-more
+          nix shell --inputs-from . nixpkgs#openssl --command \
+            "$SPEC_GATES" expect-fail "other files than expected, added: more missing:" \
+            sh crates/relay/tests/image.sh "$tmp/more"

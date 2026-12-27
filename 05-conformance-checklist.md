@@ -81,6 +81,10 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       the code. Policy termination does not drain queued bytes. Bound AUTH and delayed dialing
       with the named WIR-13 values, observing the corresponding JSON refusal, close and no OK;
       late dial success remains closed. A healthy payload-quiet connection is not idle-evicted.
+      Stop the relay while one connection waits for its OK and another is open. `WIR-12` says "A relay that is
+      being stopped SHOULD close each connection with 1001 and an empty reason, before OK without a refusal JSON,
+      because no check has failed and the pass stands." Record what each client observed. Another close needs a
+      recorded reason, and it is not a refusal. The pass works again after the start.
       (`WIR-12`, `WIR-13`, `DST-3`)
 
       Under `/v2/`, verify WIR-4, WIR-5 and WIR-6 URL binding using two configured aliases. A connection opened under each alias receives that alias as its advertised public base, and matching AUTH succeeds. AUTH for another alias is refused as auth/1008 before dialing. A client receiving a challenge whose relay differs from its dialed base sends no AUTH; the browser closes with 4002. Include a non-default public port and WHATWG default-port elision.
@@ -190,7 +194,10 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       unrelated public positive controls. Check reporting against DST-2: "A DST-4 exclusion
       MUST be reported as unavailable coverage, never as closed ports or a successful outside-in
       verification." Refuse a public DNS name changing to a private address, mixed public and
-      private answers, and retries. Refuse as address/1008, with no dial, a name that does not exist,
+      private answers, and retries. Where the tunnel coverage leaves out a family, serve a name with admitted
+      answers in both and observe the dial to the first covered one, add a forbidden answer in either
+      family and observe address/1008 with no dial, and the same for a name with uncovered answers only.
+      Refuse as address/1008, with no dial, a name that does not exist,
       one with an empty answer, a failing resolver and one slower than `relay.dns_timeout`. Refuse
       every address on the operator's metadata list, one of them globally unicast. Observe numeric dialer targets and successful public controls on
       SSH and another port, or on the covered ports where a narrower tunnel coverage is declared.

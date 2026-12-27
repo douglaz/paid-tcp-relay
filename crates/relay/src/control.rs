@@ -2,7 +2,6 @@
 
 use crate::{
     auth::{self, Refusal},
-    dns,
     ledger::{Invoice, Pass},
     lnd::Invoices,
     net::Io,
@@ -61,7 +60,8 @@ impl<B: Invoices> Relay<B> {
             if !state.durable {
                 return Err(());
             }
-            let pass = state.book.get(key).filter(|pass| pass.pending.is_some() || pass.began()).cloned();
+            let pass =
+                state.records.passes.get(key).filter(|pass| pass.pending.is_some() || pass.began()).cloned();
             if pass.is_none() {
                 if state.issuing.contains(key) {
                     return Ok(unavailable("payment-check-in-progress"));
@@ -70,12 +70,13 @@ impl<B: Invoices> Relay<B> {
                     drop(state);
                     return Ok(self.offer());
                 }
-                let waiting = state.book.values().filter_map(|pass| pass.pending.as_ref());
+                let waiting = state.records.passes.values().filter_map(|pass| pass.pending.as_ref());
                 let waiting = waiting.filter(|quote| !state.unknown.contains(&quote.hash)).count();
-                if state.issuing.len() + waiting >= self.limits.max_pending {
+                let waiting = waiting + state.issuing.len();
+                if waiting >= self.limits.max_pending || !self.vacancy(&state) {
                     return Ok(unavailable("sales-paused"));
                 }
-                if !self.usage.purchase(visitor) {
+                if !self.usage.purchase(visitor, waiting) {
                     return Ok(unavailable("purchase-limit"));
                 }
                 state.issuing.insert(key.to_owned());
@@ -87,19 +88,13 @@ impl<B: Invoices> Relay<B> {
             None => {
                 let _guard = Issuing(&self.state, key);
                 let sats = self.config.price_sat;
-                let Ok((hash, invoice)) = self.invoice_result(self.invoices.issue(sats).await) else {
+                let issued = async { self.asking().await?.issue(sats).await }.await;
+                self.keep_issued(&issued);
+                let Ok((hash, invoice)) = self.invoice_result(issued) else {
                     return Ok(unavailable("invoice-unconfirmed"));
                 };
                 if !self.deliverable() {
                     return Ok(self.offer());
-                }
-                let mut state = held(&self.state);
-                if !state.durable
-                    || self.wrong_node()
-                    || state.missing.contains(&hash)
-                    || state.book.get(key).is_some_and(|pass| pass.revoked)
-                {
-                    return Err(());
                 }
                 let quote = Invoice {
                     operator: self.config.operator.clone(),
@@ -108,17 +103,20 @@ impl<B: Invoices> Relay<B> {
                     sats,
                     length: self.config.length_secs,
                 };
-                self.commit(&mut state, key, Pass { pending: Some(quote), ..Pass::default() })?
+                self.update(key, |pass, state| {
+                    // Much can have happened while the node made the invoice.
+                    let free = pass.is_none_or(|pass| pass.pending.is_none() && !pass.began());
+                    let good = free && !self.wrong_node() && !state.records.missing.contains(&quote.hash);
+                    good.then_some(Pass { pending: Some(quote), ..Pass::default() }).ok_or(())
+                })
+                .await?
             }
         };
         if let Some(invoice) = &pass.pending {
-            if self.wrong_node() {
-                return Ok(self.offer());
+            match self.settle(key, invoice, None).await {
+                Ok(updated) if !self.wrong_node() => pass = updated,
+                _ => return Ok(unavailable("payment-unavailable")),
             }
-            let Ok(updated) = self.settle(key, invoice).await else {
-                return Ok(unavailable("payment-unavailable"));
-            };
-            pass = updated;
         }
         if let Some(quote) = &pass.pending {
             // A copy without the quote would make a relay that forgot this invoice.
@@ -126,7 +124,11 @@ impl<B: Invoices> Relay<B> {
             {
                 // Much can have happened while the copy was made.
                 let state = held(&self.state);
-                if !copied || !state.durable || self.wrong_node() || state.book.get(key) != Some(&pass) {
+                if !copied
+                    || !state.durable
+                    || self.wrong_node()
+                    || state.records.passes.get(key) != Some(&pass)
+                {
                     return Ok(unavailable("payment-unavailable"));
                 }
             }
@@ -156,11 +158,12 @@ impl<B: Invoices> Relay<B> {
         let refuse = |refusal: Refusal| Ok((403, json!({"status": "refused", "reason": refusal.reason()})));
         {
             let state = held(&self.state);
-            let pass = state.book.get(key).filter(|p| state.durable && p.active(self.now())).ok_or(())?;
+            let pass =
+                state.records.passes.get(key).filter(|p| state.durable && p.active(self.now())).ok_or(())?;
             if state.is_removed(key, host) {
                 return Err(());
             }
-            if state.blocked.contains(host) {
+            if state.records.blocked.contains(host) {
                 return refuse(Refusal::Address);
             }
             if pass.hosts.contains(host) {
@@ -171,8 +174,8 @@ impl<B: Invoices> Relay<B> {
             }
         }
         let checked = async {
-            let answers: Vec<_> = dns::resolve(self.machine.resolver, host, 1).await?;
-            self.eligible(&held(&self.state), &answers).map(|_| answers)
+            let answers = self.lookup(key, host, 1).await?;
+            self.eligible(&answers).map(|_| answers)
         };
         let answers = match checked.await {
             Ok(answers) => answers,
@@ -180,13 +183,14 @@ impl<B: Invoices> Relay<B> {
         };
         self.update(key, |pass, state| {
             // Either may have come while the name was looked up.
-            if state.is_removed(key, host) || state.blocked.contains(host) || state.blocks(&answers) {
+            if state.is_removed(key, host) || state.records.blocked.contains(host) || state.blocks(&answers) {
                 return Err(());
             }
             let mut pass = pass.filter(|pass| pass.active(self.now())).ok_or(())?;
             pass.hosts.insert(host.to_owned());
             (pass.hosts.len() <= timing().max_destinations).then_some(pass).ok_or(())
-        })?;
+        })
+        .await?;
         recorded
     }
 
@@ -198,7 +202,7 @@ impl<B: Invoices> Relay<B> {
             [_, "status"] => self.purchase(&key, false, visitor).await,
             [_, "buy", terms] if terms == offered => self.purchase(&key, true, visitor).await,
             [_, "revoke"] => {
-                self.revoke(&key)?;
+                self.revoke(&key).await?;
                 self.changes_copied().await.then(|| (200, json!({"status": "revoked"}))).ok_or(())
             }
             [_, "record", host] => self.record(&key, host).await,
@@ -223,7 +227,8 @@ impl<B: Invoices> Relay<B> {
         }
         let have = body.len();
         body.resize(length, 0);
-        stream.read_exact(&mut body[have..]).await.map_err(|_| ())?;
+        self.unless_stopped(stream.read_exact(&mut body[have..])).await.ok_or(())?.map_err(|_| ())?;
+        let _answering = self.usage.answer();
         self.action(&auth::event(&body).ok_or(())?, visitor).await
     }
 

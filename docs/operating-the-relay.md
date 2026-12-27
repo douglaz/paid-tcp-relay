@@ -22,12 +22,29 @@ One process serves one origin. A second one on the same state directory refuses 
 ## Build
 
 ```sh
-nix build .#paid-tcp-relay          # for this machine
-nix build .#paid-tcp-relay-static   # x86_64 Linux, with no shared libraries
+nix build .#paid-tcp-relay          # x86_64 Linux
+nix build .#paid-tcp-relay-static   # the same, with no shared libraries
+nix build .#image                   # that one as a container image
 ```
 
-Both leave the program at `result/bin/paid-tcp-relay`. `paid-tcp-relay licenses` prints the licence texts of
+The first two leave the program at `result/bin/paid-tcp-relay`. `paid-tcp-relay licenses` prints the licence texts of
 everything linked into it.
+
+### In a container
+
+`docker load < result` loads the image. It holds the static program, the licence texts under `/licenses`, and the
+certificate authorities of Mozilla's list (MPL-2.0), against which the program checks its own certificate at each
+start. There is no shell. It serves with `paid.toml` in `/etc/paid-tcp-relay` as user and group 65532, needs no
+capability, and runs on a read-only root:
+
+- Mount `paid.toml` and the files it names at `/etc/paid-tcp-relay`, read-only, and the secrets with mode 0600 for
+  that user.
+- Mount a volume each for `state_dir` and `backup_dir`, owned by that user and with mode 0700.
+- Let it share its network with the resolver, which it asks on its own loopback address. The health answers are on
+  that address too: `docker exec NAME /bin/paid-tcp-relay health --config paid.toml --probe ready`.
+- Listen on a port above 1023.
+- Give it longer than `stop_timeout` to stop, as in `docker stop --time 20`. The 10 seconds that Docker gives by itself
+  are too short.
 
 ## Set up
 
@@ -39,11 +56,27 @@ everything linked into it.
 4. Start the resolver with [`packaging/unbound.conf`](../packaging/unbound.conf) or a like configuration.
    It must validate DNSSEC, return private addresses unchanged, and log no question. Its head says how to make the
    root anchor, which the resolver then keeps up to date.
-5. Run `paid-tcp-relay check-config --config paid.toml`. It names what is missing or unusable.
+5. Run `paid-tcp-relay check-config --config paid.toml`. It names what is missing or unusable, and a damaged
+   entry of the ledger by its key, such as a quote without a length, an amount or a payment hash. It changes nothing.
 6. Run `paid-tcp-relay serve --config paid.toml`.
    [`packaging/paid-tcp-relay.service`](../packaging/paid-tcp-relay.service) does it under systemd.
 7. When `paid-tcp-relay health --config paid.toml --probe ready` succeeds and shows `"lnd":"verified"`, set
    `sales_enabled = true` and start it again.
+
+SIGTERM and SIGINT stop the program. It accepts nothing new, closes each tunnel with code 1001 (`WIR-12`), answers the
+requests to `/pass` and the operator's command it has in hand, finishes the ledger and its newest copy, and exits with 0.
+It puts no new question to the node meanwhile, so a request that needs one is answered `payment-unavailable`, and its
+client asks again after the start.
+
+All of that has one deadline, `stop_timeout`, so whatever runs the program must wait longer than that before it kills
+it. The default has room for a node, a `state_dir` and a `backup_dir` that each take as long as they may. The exit code
+is 2, and a message says which, when by then
+
+- `state_dir` did not take the last change,
+- `newest.json` does not hold the last change, or
+- a request was still being answered.
+
+A client that is idle, or does not take its answer, is no failure.
 
 Every change of `paid.toml` takes a restart. A restart ends the open tunnels, and for one whole pacing window
 afterwards no tunnel starts, because the program does not store what it dialed before (`DST-3`).
@@ -58,13 +91,15 @@ lncli bakemacaroon uri:/lnrpc.Lightning/AddInvoice uri:/lnrpc.Lightning/LookupIn
 ```
 
 `certificate_file` holds the exact certificate the node presents, and `expected_node_pubkey` the node's
-identity. The program checks both before it asks for an invoice. It stops when another node answers. When the
-node changes its certificate, replace the file and start the relay again.
+identity. The program checks both each time it asks about an invoice. When the node changes its certificate, replace
+the file and start the relay again.
 
 Keep `gc-canceled-invoices-on-startup` and `gc-canceled-invoices-on-the-fly` off at the node. A quote ends
 unpaid only when the node still reports its invoice as cancelled (`PAS-11`).
 
-While the node does not answer, tunnels go on and sales pause.
+While the node does not answer, or another node answers in its place, tunnels go on and sales pause. Nothing that
+another node says about an invoice counts. An open quote is answered `payment-unavailable` until the expected node is
+back, and the program goes on by itself then.
 
 ### The inventory
 
@@ -146,7 +181,55 @@ the program, and no setting changes them (`OPR-7`).
 
 `unauthenticated_connections` of the `total_connections` stay free for new visitors and for `/pass`. The rest is
 how many tunnels can be open at once, and one more is refused as `pace`. Every tunnel takes two sockets, so
-raise the limit of open files with `total_connections`.
+raise the limit of open files with `total_connections`. [`docs/load-figures.md`](load-figures.md) says what one machine
+carried, and how to measure yours.
+
+Two rules keep a tunnel for each active pass. Both count paid passes only: an unpaid quote holds no place.
+
+- **At `active_passes` the sales pause.** A new key is answered `sales-paused` then, and also while no tunnel is left
+  for one more pass.
+- **A pass that holds a tunnel gets another only from what is left over.** It is refused with `pace` while the free
+  tunnels are no more than the active passes that hold none and `first_tunnels` together.
+
+So `active_passes` cannot be above the number of tunnels, and `check-config` refuses such a value. Without a value of
+your own it follows a smaller number of tunnels by itself. The closer it is to that number, the more passes you can
+sell and the fewer tunnels one pass can count on beyond its first.
+
+A quote that was shown can always be paid, so quotes that are paid at the same time can take the number of passes above
+`active_passes`. `first_tunnels` is for them: further tunnels leave that many free, so as many passes can be paid at
+once and each finds a tunnel. When more are paid at once while all the other tunnels are taken, those beyond that number
+are refused with `pace` for now. They get the next tunnels that end, before any pass that holds one already, and their
+clients have to ask again for that. The room fills up again as tunnels end, before anyone gets a further one. No tunnel
+is ended to make room. Once there are more active passes than tunnels, not
+every pass can have one at the same time. The sales go on once enough passes have expired.
+
+Without a value of your own, `first_tunnels` is at most an eighth of the tunnels. It has to be below their number. The
+higher it is, the more passes can be paid at once, and the fewer further tunnels there are.
+
+### Open quotes
+
+At most `max_pending` invoices wait for payment at a time. A visitor, which is one IPv4 address or one IPv6 /64, gets
+`visitor_purchases` new ones in each `purchase_window`, and the network around it, an IPv4 /24 or an IPv6 /48,
+`network_purchases`. More are answered `purchase-limit`. An attempt counts also when the node then makes no invoice.
+The relay keeps these counts in memory, for the window only (`OPR-5`).
+
+The last `pending_reserve` places are for networks that asked for no invoice within `purchase_window`. While only those
+are left, each network gets one new invoice in a window, so buyers behind one shared network may have to wait for each
+other. The relay counts at most `visitor_entries` networks by themselves in a window. All others share one count, which
+goes up to `visitor_entries` too, and get none of the last places, because the relay cannot tell which of them asked
+before. Two things to keep when you change these figures:
+
+- `purchase_window` stays longer than `invoice_lifetime`. Otherwise one network can hold more than one of the last
+  places.
+- `max_pending` follows `node_questions`. The relay asks the node about every open quote in turn, at that rate, so with
+  the defaults a round about all of them takes 82 seconds. A holder who asks for `status` does not wait for the round.
+
+`session_bytes_per_second` is for one connection, both directions together, and `total_bytes_per_second` for all of
+them. A WebSocket frame smaller than `message_min_bytes`, such as a ping or an empty message, costs that much, and
+so does a smaller piece from a destination. The directions of a tunnel do not wait for each other, but a write that
+makes no progress for `write_stall` ends the tunnel. After a Close the relay waits up to `send_timeout` for the
+client's own, so that the client learns the reason. When the clock is set forward, the tunnels of a pass that has
+expired by it end within `clock_poll`.
 
 ## Watch it
 
@@ -156,43 +239,79 @@ exists on the public listener.
 
 | Member | Good value | Otherwise |
 |---|---|---|
-| `ledger` | `ok` | the state could not be written: free the disk and start the relay again |
+| `ledger` | `ok` | `unavailable`: the state could not be written: free the disk and start the relay again. `slow`: a change has been on its way to `state_dir` for longer than `ledger_timeout`: look at the volume |
 | `inventory` | `current` | replace the inventory |
 | `interfaces` | `ok` | the machine's addresses cannot be listed: allow `AF_NETLINK` |
+| `resolver` | `ok` | the resolver does not answer, or cannot resolve: no name can be reached, only numeric destinations |
 | `tls` | `ok` | the new pair is unusable, or the certificate has expired |
-| `lnd` | `verified` | the node does not answer, or is another one |
-| `sales` | `open`, or `off` as configured | `paused` until the parts above are good |
+| `lnd` | `verified` | the node does not answer, or is another one. `makes no invoices`: it answers, but made none when a buyer last asked. Each such failure pauses the sales for up to `settlement_poll`, and the next invoice that it makes clears this |
+| `sales` | `open`, or `off` as configured | `paused` until the parts above are good; `full` while there is no room for another pass: see [Configuration](#configuration) |
 | `copies` | `ok` | `backup_dir` could not be written: until it can, no buyer is shown a new invoice |
 | `missing_invoices` | `0` | see [Payments that need a decision](#payments-that-need-a-decision); it can stay above `0` for good |
 | `unanswered_quotes` | `0` | open quotes about which the node has said nothing conclusive since the start: see [Backup and restore](#backup-and-restore) |
 
-The node and the copies do not make the relay unready, so watch those members as well.
+The node, the resolver, the copies and a slow ledger do not make the relay unready, so watch those members as well.
+
+A slow volume under `state_dir` holds up no tunnel. Only what needs a change waits for it: a purchase, a record, a
+revocation and the operator's commands. Each waits for `ledger_timeout` and is then refused, while the change goes on
+and counts once it is stored. Until then nothing is sold.
 
 ## Operator commands
 
-Run these on the relay's machine, as its user, in a terminal. Each asks for what it needs, so that nothing ends
-up in a shell history. `Applied.` means that the running relay has the change and has stored it (`PAS-10`).
-
-`revoke`, `remove` and `block` take effect at once, and are `Applied.` only when `newest.json` holds them as well. If
-that copy cannot be written in time, the command says that the change is in force and asks you to repeat it. Do so
-until it is `Applied.`: a restore before then would undo the change. A holder's own `revoke` is refused in that case,
-although the pass has ended, and can be repeated too.
+Run these on the relay's machine, as its user. `Applied.` means that the running relay has the change and has stored
+it (`PAS-10`).
 
 ```sh
 paid-tcp-relay admin --config paid.toml --action ACTION
 ```
 
-| Action | Effect |
-|---|---|
-| `find` | lists the passes that hold a destination |
-| `revoke` | retires a pass and ends its tunnels; its key is answered `revoked` from then on (`PAS-9`) |
-| `remove` | takes one destination off one pass and ends its tunnels there (`PAS-9`); the pass cannot record it again |
-| `allow` | lets that pass record that destination again |
-| `block` | refuses a destination, name or address, to every pass and ends the tunnels to it |
-| `unknown` | lists quotes whose invoice the node does not know |
-| `settle-paid`, `settle-unpaid` | decides such a quote |
+At a terminal each asks for what it needs. A script gives the values in the order of the table on standard input, one
+on each line, or as options. Options end up in process lists, and at a terminal in the shell history.
 
-`find` reads the passes. It cannot tell whether or when anyone connected.
+```sh
+printf '%s\n' "$key" "$host" | paid-tcp-relay admin --config paid.toml --action remove
+```
+
+| Action | Values | Effect |
+|---|---|---|
+| `find` | `--destination` | lists the passes that hold a destination |
+| `revoke` | `--key` | retires a pass and ends its tunnels; its key is answered `revoked` from then on, for good (`PAS-9`) |
+| `give` | `--key`, `--hash`, `--until` | gives a key a pass until that time (`PAS-6`), for an invoice that was paid and whose record was lost |
+| `block` | `--destination` | refuses a destination, name or address, to every pass and ends the tunnels to it |
+| `unblock` | `--destination` | takes a block back |
+| `remove` | `--key`, `--destination` | takes one destination off one pass and ends its tunnels there (`PAS-9`); the pass cannot record it again |
+| `allow` | `--key`, `--destination` | lets that pass record that destination again |
+| `unknown` | | lists quotes whose invoice the node does not know |
+| `settle-paid` | `--hash`, `--paid-at` | decides such a quote: paid at that time |
+| `settle-unpaid` | `--hash` | decides such a quote: never paid |
+
+A `--key` is the public half of a relay key and a `--hash` a payment hash, both as 64 lowercase hex digits. Times are in
+Unix seconds. `find` reads the passes. It cannot tell whether or when anyone connected.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | done |
+| 2 | a value or an option is wrong or missing |
+| 3 | the relay has no pass of that key, or no quote for that payment hash |
+| 4 | the pass does not hold that destination, or it was not removed or blocked |
+| 5 | the key has an open quote |
+| 6 | no relay can be reached |
+| 7 | the change is not stored, or it is not known whether it is: repeat the command |
+| 8 | the change is in force, but `newest.json` does not hold it yet: repeat the command |
+| 9 | the relay's records or the node speak against it, as the message says |
+
+`give` refuses a payment hash that the ledger holds for another key, and a key that ever had a pass (`PAS-11`). It
+refuses as well when no tunnel is left for one more pass. It goes beyond `active_passes`, and sales then pause for
+longer. While the relay has a quote for the invoice, use `settle-paid` instead.
+
+`revoke`, `give`, `remove`, `block`, `settle-paid` and `settle-unpaid` take effect at once, and are `Applied.` only when
+`newest.json` holds them as well. If that copy cannot be written in time, the command says that the change is in force
+and asks you to repeat it. Do so until it is `Applied.`: a restore before then would undo the change. A holder's own
+`revoke` is refused in that case, although the pass has ended, and can be repeated too.
+
+A `settle-paid` that is repeated needs the same `--paid-at`. With another one, or after the other decision, it is refused
+with 9 and nothing changes. After a restart the relay compares the time by the present `length_secs`. If that was
+changed meanwhile, the refusal names the end of the pass, by which you can check it yourself.
 
 ## Payments that need a decision
 
@@ -224,17 +343,28 @@ The state directory holds these files:
 | File | Content |
 |---|---|
 | `passes.json` | the passes and the open quotes |
-| `blocked.json` | the blocked destinations |
+| `blocked.json` | the blocked destinations; `0.0.0.0`, which is refused anyway, once every block was taken back |
 | `removed.json` | the destinations taken off single passes |
 | `missing.json` | the payment hashes of invoices the node did not know |
 | `starts.json` | a random mark for each start of the program, at least the last 256, and how many changes were stored by then |
 
-The program writes two kinds of copies to `backup_dir`:
+Two things go away by themselves:
+
+- **The row of a key whose invoice ended unpaid.** It goes once the node reports the invoice as cancelled. A row stays
+  for good when its key ever had a pass, or when the node does not know the invoice. The last row of all stays too,
+  because the program takes an empty file for a lost one.
+- **The destinations of a pass that ended**, `ended_hosts` after its expiry, revoked or not. The newest block that the
+  Lightning node knows has to be that late as well, so a wrong clock alone removes none, and while the node does not
+  answer they stay. The pass stays on record as ended, and its key never gets another one (`PAS-11`). The copies hold
+  the destinations until they are replaced.
+
+The program writes three kinds of copies to `backup_dir`:
 
 | File | Content | Written |
 |---|---|---|
 | `newest.json` | all five files, as its members `passes`, `blocked`, `removed`, `missing` and `starts` | after every change |
-| `ledger-N.json`, `removed-N.json` | the passes and the blocks; the removals, if there are any | at the interval and in the number `limits.toml` gives |
+| `ledger-N.json`, `removed-N.json` | the passes and the blocks; the removals, if there are any | at each start and at `backup_interval`; the last `backup_keep` stay |
+| `daily-N.json` | the same as `newest.json` | first of each day; the last `backup_days` of them stay, however often the program starts |
 
 A buyer is shown an invoice only once `newest.json` holds its quote. So it knows every invoice that anyone can pay.
 Keep the copies on another volume, and as private as the state. The holder has no copy of a pass: what is lost here
@@ -259,15 +389,17 @@ To restore:
 
 **If `newest.json` is missing or is not valid JSON**, the second choice is the `ledger-N.json` with the highest number
 that is valid. In step 2, write its `passes` and `blocked` to files of those names, copy `removed-N.json` of the same
-number to `removed.json`, if there is one, and take `missing.json` from the old state directory if you can. Leave
-`starts.json` out. Move an unusable `newest.json` out of `backup_dir`. Such a copy lacks
-everything that happened after it was made:
+number to `removed.json`, if there is one, and take `missing.json` from the old state directory, or else `missing` from
+the `daily-N.json` with the highest number. Leave `starts.json` out. Move an unusable `newest.json` out of `backup_dir`.
+If the numbered copies are no good either, take a `daily-N.json` in place of `newest.json` in step 2, and move the
+unusable files out of `backup_dir`. There `N` is the day of the copy, counted from 1 January 1970; `ls -l` shows the
+dates. Such a copy lacks everything that happened after it was made:
 
 - **Quotes and passes.** The relay does not know an invoice made since, although it can be paid, and it would sell the
   same key another one. Before step 5, wait until the time of every invoice made before the stop has passed, and until
   no payment to such an invoice is under way: none of their hashes is in the `pending_htlcs` of `lncli listchannels`, and
   `lncli pendingchannels` shows no closing channel that may still carry one. Only then look at the node for paid
-  invoices that no pass or quote in the copy names, and settle those with their buyers.
+  invoices that no pass or quote in the copy names, and settle those with their buyers: `give` makes the pass.
 - **Records.** Holders have to record destinations again that they added since.
 - **Revocations, removals and blocks.** A pass revoked since is active again. Repeat the ones you know of.
 
@@ -295,7 +427,7 @@ Before going back:
    requires the last and refuses the others.
 2. Note the content of `removed.json`. The earlier version does not read it. The destinations stay off their
    passes, but a holder can record one again there. Block a destination that must stay refused.
-3. Leave `removed.json`, `starts.json` and the `removed-N.json` files where they are. When this program
+3. Leave `removed.json`, `starts.json` and the `removed-N.json` and `daily-N.json` files where they are. When this program
    runs again, it takes those destinations off the passes once more.
 4. Move `newest.json` out of `backup_dir`. The earlier version leaves it alone and does not keep it up to date, so it
    would not be the newest state for long. This program writes it anew when it starts.

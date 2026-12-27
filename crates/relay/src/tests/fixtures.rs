@@ -79,7 +79,7 @@ async fn connect(base: &str, frame: &Value, auth: &Value, holds: &[&str]) -> [Va
     let relay = relay.unwrap();
     let mut recorded = pass(holds);
     recorded.expires = CLOCK + 60;
-    relay.update(auth["pubkey"].as_str().unwrap(), |_, _| Ok(recorded)).unwrap();
+    relay.update(auth["pubkey"].as_str().unwrap(), |_, _| Ok(recorded)).await.unwrap();
     let (server, mut client) = sockets(config, 4096).await;
     let client = async {
         let challenge = next(&mut client).await.unwrap();
@@ -156,7 +156,7 @@ async fn opened(ok: Value, failed: Value) {
         let relay = lab.relay(Node::default());
         crate::relay::held(&relay.state).pace = crate::policy::Pace::new(false, 8);
         *lab.world.outside.lock().unwrap() = outside;
-        relay.update(&holder.public(), |_, _| Ok(pass(&["8.8.8.8"]))).unwrap();
+        relay.update(&holder.public(), |_, _| Ok(pass(&["8.8.8.8"]))).await.unwrap();
         let (server, mut client) = sockets(&lab.config, 4096).await;
         // The client leaves once it has its answer, which ends a tunnel that opened.
         let client = async move {
@@ -223,7 +223,7 @@ async fn control(fixtures: &mut Fixtures, challenge: &Value) {
     }
     answers.has("record", relay.action(&record, visitor).await);
     answers.has("revoke", relay.action(&revoke, visitor).await);
-    assert!(crate::relay::held(&relay.state).book.is_empty());
+    assert!(crate::relay::held(&relay.state).records.passes.is_empty());
 
     // The published example invoice is what this node issues.
     let quote = answers.body("pending").clone();
@@ -235,7 +235,7 @@ async fn control(fixtures: &mut Fixtures, challenge: &Value) {
         length: config.paid.length_secs,
     };
     let pending = crate::ledger::Pass { pending: Some(issued), ..Default::default() };
-    relay.update(&key, |_, _| Ok(pending.clone())).unwrap();
+    relay.update(&key, |_, _| Ok(pending.clone())).await.unwrap();
     answers.has("buy", relay.action(&buy, visitor).await);
     relay.invoices.answers(Err(InvoiceError::Missing));
     answers.has("buy", relay.action(&buy, visitor).await);
@@ -243,17 +243,17 @@ async fn control(fixtures: &mut Fixtures, challenge: &Value) {
     answers.has("buy", relay.action(&buy, visitor).await);
 
     // An active pass with one host, as the examples count it.
-    let set = |edit: &dyn Fn(&mut crate::ledger::Pass)| {
+    let set = async |edit: &dyn Fn(&mut crate::ledger::Pass)| {
         let mut held = pass(&["a.example"]);
         held.expires = 1_761_264_000;
         edit(&mut held);
-        relay.update(&key, |_, _| Ok(held)).unwrap();
+        relay.update(&key, |_, _| Ok(held)).await.unwrap();
     };
-    set(&|_| ());
+    set(&|_| ()).await;
     answers.has("buy", relay.action(&buy, visitor).await);
     answers.has("record", relay.action(&record, visitor).await);
     let holder = Signer::new(1);
-    relay.update(&holder.public(), |_, _| Ok(pass(&["a.example"]))).unwrap();
+    relay.update(&holder.public(), |_, _| Ok(pass(&["a.example"]))).await.unwrap();
     let ask = async |host: &str| {
         let tags = json!([["relay", BASE], ["challenge", "pass-control-v1"], ["pass", "record", host]]);
         relay.action(&holder.event(CLOCK, tags), visitor).await

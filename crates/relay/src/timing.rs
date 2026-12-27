@@ -47,16 +47,25 @@ pub fn timing() -> &'static Timing {
 pub struct Limits {
     #[serde(deserialize_with = "duration")]
     pub invoice_lifetime: Duration,
+    pub active_passes: usize,
     pub max_pending: usize,
+    pub pending_reserve: usize,
     #[serde(deserialize_with = "duration")]
     pub settlement_poll: Duration,
     #[serde(deserialize_with = "duration")]
     pub node_timeout: Duration,
+    pub node_questions: usize,
+    pub node_at_once: usize,
+    #[serde(deserialize_with = "duration")]
+    pub lapse_interval: Duration,
+    #[serde(deserialize_with = "duration")]
+    pub answer_reuse: Duration,
     pub total_connections: usize,
     pub unauthenticated_connections: usize,
     pub unauthenticated_per_visitor: usize,
     pub unauthenticated_reserve: usize,
     pub sessions_per_pass: usize,
+    pub first_tunnels: usize,
     #[serde(deserialize_with = "duration")]
     pub proxy_timeout: Duration,
     #[serde(deserialize_with = "duration")]
@@ -65,14 +74,18 @@ pub struct Limits {
     pub request_timeout: Duration,
     pub request_max_bytes: usize,
     pub visitor_connections: usize,
+    pub network_connections: usize,
     #[serde(deserialize_with = "duration")]
     pub visitor_window: Duration,
     pub visitor_purchases: usize,
+    pub network_purchases: usize,
     #[serde(deserialize_with = "duration")]
     pub purchase_window: Duration,
     pub visitor_entries: usize,
+    pub lookups_per_pass: usize,
     pub paced_destinations: usize,
     pub message_max_bytes: usize,
+    pub message_min_bytes: usize,
     pub session_bytes_per_second: usize,
     pub total_bytes_per_second: usize,
     #[serde(deserialize_with = "duration")]
@@ -80,19 +93,32 @@ pub struct Limits {
     #[serde(deserialize_with = "duration")]
     pub send_timeout: Duration,
     #[serde(deserialize_with = "duration")]
+    pub clock_poll: Duration,
+    #[serde(deserialize_with = "duration")]
     pub keepalive_idle: Duration,
     #[serde(deserialize_with = "duration")]
     pub keepalive_interval: Duration,
     pub keepalive_probes: u32,
     #[serde(deserialize_with = "duration")]
+    pub resolver_poll: Duration,
+    #[serde(deserialize_with = "duration")]
     pub maintenance_poll: Duration,
     #[serde(deserialize_with = "duration")]
     pub inventory_warning: Duration,
     #[serde(deserialize_with = "duration")]
+    pub tidy_interval: Duration,
+    #[serde(deserialize_with = "duration")]
+    pub ended_hosts: Duration,
+    #[serde(deserialize_with = "duration")]
+    pub ledger_timeout: Duration,
+    #[serde(deserialize_with = "duration")]
     pub copy_timeout: Duration,
+    #[serde(deserialize_with = "duration")]
+    pub stop_timeout: Duration,
     #[serde(deserialize_with = "duration")]
     pub backup_interval: Duration,
     pub backup_keep: usize,
+    pub backup_days: usize,
 }
 
 impl Limits {
@@ -105,6 +131,8 @@ impl Limits {
         let defaults = include_str!("../limits.toml");
         let mut table =
             toml::from_str::<Defaults>(defaults).expect("the compiled-in limits are sound").limits;
+        let [passes_chosen, reserve_chosen, first_chosen] =
+            ["active_passes", "pending_reserve", "first_tunnels"].map(|name| changes.contains_key(name));
         for (name, value) in changes {
             let Some(default) = table.get(&name) else {
                 return Err(format!("limits.{name} is not a limit of this program"));
@@ -125,7 +153,7 @@ impl Limits {
             }
             table.insert(name, value);
         }
-        let limits: Self = table.try_into().map_err(|_| "[limits] is invalid")?;
+        let mut limits: Self = table.try_into().map_err(|_| "[limits] is invalid")?;
         if limits.unauthenticated_reserve >= limits.unauthenticated_connections
             || limits.unauthenticated_connections >= limits.total_connections
         {
@@ -133,7 +161,39 @@ impl Limits {
                         and that below total_connections"
                 .into());
         }
+        // A default gives way to what the operator chose, and a choice does not.
+        if limits.pending_reserve >= limits.max_pending {
+            if reserve_chosen {
+                return Err("limits.pending_reserve must be below max_pending".into());
+            }
+            limits.pending_reserve = limits.max_pending / 4;
+        }
+        // Every pass has to find a tunnel free.
+        if limits.active_passes > limits.tunnels() {
+            if passes_chosen {
+                return Err(format!(
+                    "limits.active_passes must be at most {}, the number of tunnels",
+                    limits.tunnels()
+                ));
+            }
+            limits.active_passes = limits.tunnels();
+        }
+        // More than these are left for the further tunnels of a pass.
+        if !first_chosen {
+            limits.first_tunnels = limits.first_tunnels.min(limits.tunnels() / 8);
+        } else if limits.first_tunnels >= limits.tunnels() {
+            return Err(format!(
+                "limits.first_tunnels must be below {}, the number of tunnels",
+                limits.tunnels()
+            ));
+        }
         Ok(limits)
+    }
+
+    /// How many tunnels can be open at once. The rest of the connections is for those that have not reached OK,
+    /// so that `/pass` and new visitors get in while every tunnel is taken.
+    pub fn tunnels(&self) -> usize {
+        self.total_connections - self.unauthenticated_connections
     }
 }
 
@@ -175,7 +235,21 @@ mod tests {
         let with = |text: &str| Limits::with(toml::from_str(text).unwrap());
         let limits = with("sessions_per_pass = 3\nwrite_stall = \"2m\"").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((limits.sessions_per_pass, limits.write_stall.as_secs()), (3, 120));
-        assert_eq!((limits.total_connections, limits.inventory_warning.as_secs()), (128, 1_209_600));
+        assert_eq!((limits.total_connections, limits.inventory_warning.as_secs()), (160, 1_209_600));
+        assert_eq!(
+            (limits.active_passes, with("active_passes = 128").ok().unwrap().active_passes),
+            (85, 128)
+        );
+        let small = with("total_connections = 40").ok().unwrap();
+        assert_eq!((small.active_passes, small.first_tunnels, limits.first_tunnels), (8, 1, 16));
+        assert_eq!(with("total_connections = 40\nfirst_tunnels = 7").ok().unwrap().first_tunnels, 7);
+        // The longest wait of a request, for the node, the ledger and the copy, and then the end of the ledger.
+        let last = limits.ledger_timeout + limits.copy_timeout;
+        assert!(limits.stop_timeout > limits.node_timeout.max(timing().dns_timeout) + last + last);
+        assert_eq!(
+            (limits.pending_reserve, with("max_pending = 256").ok().unwrap().pending_reserve),
+            (512, 64)
+        );
         for (text, wanted) in [
             ("sessions = 3", "limits.sessions is not a limit"),
             ("window_cap = 900", "limits.window_cap is not a limit"),
@@ -191,6 +265,9 @@ mod tests {
             ("max_pending = -6012345", "limits.max_pending must be from 1"),
             ("unauthenticated_reserve = 32", "unauthenticated_reserve must be below"),
             ("total_connections = 32", "and that below total_connections"),
+            ("active_passes = 129", "limits.active_passes must be at most 128"),
+            ("total_connections = 40\nfirst_tunnels = 8", "limits.first_tunnels must be below 8"),
+            ("max_pending = 256\npending_reserve = 256", "limits.pending_reserve must be below"),
         ] {
             let error = with(text).err().unwrap();
             assert!(error.contains(wanted), "{text}: {error}");

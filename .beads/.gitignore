@@ -1,8 +1,7 @@
 # Database
 *.db
-*.db-journal
-*.db-shm
-*.db-wal
+*.db-*
+*.db.*
 
 # Lock files
 .write.lock

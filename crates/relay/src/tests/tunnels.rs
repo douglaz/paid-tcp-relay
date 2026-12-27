@@ -5,7 +5,8 @@ use crate::{
     admin::{Admin, send},
     auth::Refusal,
     limits::Usage,
-    lnd::tests::{at, peer},
+    lnd::tests::{Fault, at, peer},
+    operations::RotatingTls,
     relay::held,
     testing::{
         HOST, Held, Lab, NOW, Name, Node, Outside, Served, Signer, StoppedClock, URL, attempt, authorize,
@@ -96,6 +97,44 @@ async fn a_pass_is_bought_and_carries_a_tunnel_until_it_is_taken_back() {
     assert_eq!(ask(&["revoke"]).await, (200, json!({"status": "revoked"})));
     assert_eq!(next(&mut ws).await, Err((1008, "pass".into())));
     assert_eq!(served.tunnel(&holder, "shell.example", 22).await.1["reason"], "pass");
+}
+
+#[tokio::test]
+async fn another_node_stops_the_sales_and_nothing_that_was_sold() {
+    let mut lab = Lab::new();
+    let node = peer(&lab).await;
+    at(&mut lab, &node);
+    lab.config.limits.settlement_poll = Duration::from_millis(20);
+    *lab.world.outside.lock().unwrap() = crate::testing::echo().await;
+    let served = lab.serve().await;
+    let ask = async |n: u8, operation: &[&str]| served.post(&Signer::new(n).control(operation)).await.1;
+    let terms = selling(&served).await["terms"].to_string();
+    assert_eq!(ask(1, &["buy", &terms]).await["status"], "pending");
+    *node.paid.lock().unwrap() = NOW as i64;
+    assert_eq!(ask(1, &["status"]).await["status"], "active");
+    *node.paid.lock().unwrap() = 0;
+    assert_eq!(ask(1, &["record", HOST]).await["status"], "recorded");
+    assert_eq!(ask(2, &["buy", &terms]).await["status"], "pending");
+    let (mut ws, answer) = served.tunnel(&Signer::new(1), HOST, 22).await;
+    assert_eq!(answer, json!({"ok": true}));
+
+    *node.fault.lock().unwrap() = Fault::OtherIdentity;
+    while ask(3, &["status"]).await["reason"] != "sales-paused" {}
+    // Not before the relay has noticed, because a question to the right node may still be under way.
+    *node.paid.lock().unwrap() = NOW as i64;
+    // What that node says about the second key's invoice does not count, and it makes none.
+    for operation in [&["status"][..], &["buy", &terms]] {
+        assert_eq!(ask(2, operation).await["reason"], "payment-unavailable");
+    }
+    let issued = || node.calls.lock().unwrap().iter().filter(|call| call.ends_with("AddInvoice")).count();
+    assert_eq!((ask(3, &["buy", &terms]).await["reason"].take(), issued()), (json!("sales-paused"), 2));
+    assert_eq!(ask(1, &["status"]).await["status"], "active");
+    ws.send(Message::binary(b"on".to_vec())).await.unwrap();
+    assert_eq!(ws.next().await.unwrap().unwrap(), Message::binary(b"on".to_vec()));
+
+    *node.fault.lock().unwrap() = Fault::Honest;
+    selling(&served).await;
+    assert_eq!(ask(2, &["status"]).await["status"], "active");
 }
 
 #[tokio::test]
@@ -263,9 +302,10 @@ async fn the_checks_run_in_their_order_and_nothing_is_dialed_before_the_last() {
     let (holder, expired) = (Signer::new(1), Signer::new(2));
     let recorded = [HOST, "1.1.1.1", "10.0.0.1"].into_iter().chain(names.iter().map(|(name, _)| *name));
     let recorded: Vec<_> = recorded.collect();
-    relay.update(&holder.public(), |_, _| Ok(pass(&recorded))).unwrap();
+    relay.update(&holder.public(), |_, _| Ok(pass(&recorded))).await.unwrap();
     relay
         .update(&expired.public(), |_, _| Ok(crate::ledger::Pass { expires: NOW, ..pass(&[HOST]) }))
+        .await
         .unwrap();
     for host in ["1.1.1.1", "1.1.1.2", "9.9.9.8"] {
         relay.administer(Admin::Block(host.into())).await.unwrap();
@@ -283,7 +323,8 @@ async fn the_checks_run_in_their_order_and_nothing_is_dialed_before_the_last() {
     for full in [false, true] {
         if full {
             slots.extend(
-                (0..relay.limits.sessions_per_pass).map(|_| relay.usage.session(&holder.public()).unwrap()),
+                (0..relay.limits.sessions_per_pass)
+                    .map(|_| relay.usage.session(&holder.public(), []).unwrap()),
             );
         }
         let ask = async |signer, host, port| attempt(&relay, &lab.config, signer, host, port).await;
@@ -303,7 +344,7 @@ async fn the_checks_run_in_their_order_and_nothing_is_dialed_before_the_last() {
     drop(slots);
     // Recording asks the same of an address, and says so (`WIR-18`).
     let buyer = Signer::new(4);
-    relay.update(&buyer.public(), |_, _| Ok(pass(&[]))).unwrap();
+    relay.update(&buyer.public(), |_, _| Ok(pass(&[]))).await.unwrap();
     for host in ["9.9.9.8", "10.0.0.1", "private.example", "blocked.example"] {
         let answer = relay.action(&buyer.control(&["record", host]), crate::testing::VISITOR).await;
         assert_eq!(answer, Ok((403, json!({"status": "refused", "reason": "address"}))), "{host}");
@@ -314,7 +355,9 @@ async fn the_checks_run_in_their_order_and_nothing_is_dialed_before_the_last() {
     let (server, mut client) = sockets(&lab.config, 4096).await;
     let answer = async {
         authorize(&mut client, &holder, HOST, 443).await;
-        next(&mut client).await.unwrap()["reason"].take()
+        let reason = next(&mut client).await.unwrap()["reason"].take();
+        drop(client);
+        reason
     };
     assert_eq!(
         tokio::join!(answer, relay.tunnel(server, HOST, "22", places(&relay))).0,
@@ -332,7 +375,9 @@ async fn the_checks_run_in_their_order_and_nothing_is_dialed_before_the_last() {
                 text = text.replacen('{', r#"{"kind":22242,"#, 1);
             }
             client.send(Message::text(text)).await.unwrap();
-            next(&mut client).await.unwrap()["reason"].take()
+            let reason = next(&mut client).await.unwrap()["reason"].take();
+            drop(client);
+            reason
         };
         assert_eq!(tokio::join!(answer, relay.tunnel(server, HOST, "22", places(&relay))).0, wanted.reason());
     }
@@ -343,7 +388,7 @@ async fn each_wait_before_ok_has_its_deadline() {
     let lab = Lab::new();
     let relay = lab.relay(Node::default());
     let holder = Signer::new(1);
-    relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).unwrap();
+    relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).await.unwrap();
     *lab.world.outside.lock().unwrap() = Outside::Silent;
     for (silent, reason, code, limit) in
         [(true, "auth", 1008, timing().auth_timeout), (false, "dial", 1011, timing().dial_timeout)]
@@ -377,9 +422,11 @@ async fn the_lookup_takes_nothing_from_the_time_of_the_dial() {
     *lab.world.outside.lock().unwrap() = Outside::Silent;
     let relay = lab.relay(Node::default());
     let holder = Signer::new(1);
-    relay.update(&holder.public(), |_, _| Ok(pass(&["slow.example"]))).unwrap();
-    let (server, mut client) = sockets(&lab.config, 4096).await;
+    relay.update(&holder.public(), |_, _| Ok(pass(&["slow.example"]))).await.unwrap();
+    let (server, client) = sockets(&lab.config, 4096).await;
     let client = async {
+        // Gone when this ends, so that the relay waits for no Close.
+        let mut client = client;
         authorize(&mut client, &holder, "slow.example", 22).await;
         slow.asked(2).await;
         advance(timing().dns_timeout - brief).await;
@@ -426,7 +473,7 @@ async fn the_first_fragment_of_a_message_before_ok_ends_the_connection() {
             lab.world.dials.lock().unwrap().clear();
             let _ = std::fs::remove_file(lab.state("passes.json"));
             let relay = lab.relay(Node::default());
-            relay.update(&holder.public(), |_, _| Ok(pass(&[HOST, "slow.example"]))).unwrap();
+            relay.update(&holder.public(), |_, _| Ok(pass(&[HOST, "slow.example"]))).await.unwrap();
             let host = if moment == Moment::WhileTheNameIsLookedUp { "slow.example" } else { HOST };
             let (server, mut client) = sockets(&lab.config, 4096).await;
             let client = async {
@@ -444,7 +491,9 @@ async fn the_first_fragment_of_a_message_before_ok_ends_the_connection() {
                     Some(frame) => client.send(frame.clone()).await.unwrap(),
                     None => client.get_mut().write_all(&huge(header)).await.unwrap(),
                 }
-                next(&mut client).await
+                let seen = next(&mut client).await;
+                drop(client);
+                seen
             };
             let (seen, ()) = tokio::join!(client, relay.tunnel(server, host, "22", places(&relay)));
             assert_eq!(seen, Err((1002, String::new())), "{moment:?} {frame:?}");
@@ -460,7 +509,9 @@ async fn the_first_fragment_of_a_message_before_ok_ends_the_connection() {
         let client = async {
             next(&mut client).await.unwrap();
             client.get_mut().write_all(bytes).await.unwrap();
-            next(&mut client).await
+            let seen = next(&mut client).await;
+            drop(client);
+            seen
         };
         let (seen, ()) = tokio::join!(client, relay.tunnel(server, HOST, "22", places(&relay)));
         assert_eq!(seen, Err((code, String::new())));
@@ -472,7 +523,7 @@ async fn a_pass_that_ends_while_its_dial_is_open_gets_no_ok() {
     let lab = Lab::new();
     let relay = lab.relay(Node::default());
     let holder = Signer::new(1);
-    relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).unwrap();
+    relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).await.unwrap();
     *lab.world.outside.lock().unwrap() = Outside::Silent;
     let (server, mut client) = sockets(&lab.config, 4096).await;
     let client = async {
@@ -486,4 +537,120 @@ async fn a_pass_that_ends_while_its_dial_is_open_gets_no_ok() {
     let (seen, ()) = tokio::join!(client, relay.tunnel(server, HOST, "22", places(&relay)));
     assert_eq!(seen, (json!({"ok": false, "reason": "destination"}), (1008, "destination".into())));
     assert!(held(&relay.state).allowed(&holder.public(), HOST, NOW).is_err());
+}
+
+#[tokio::test]
+async fn what_the_machine_says_is_read_while_nobody_waits_for_the_state() {
+    let lab = Lab::new();
+    let mut relay = lab.relay(Node::default());
+    let holder = Signer::new(1);
+    relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).await.unwrap();
+    let (state, looks) = (relay.state.clone(), Arc::new(std::sync::Mutex::new(Vec::new())));
+    let seen = looks.clone();
+    relay.machine.interfaces = Box::new(move || {
+        seen.lock().unwrap().push(state.try_lock().is_ok());
+        Some(vec![])
+    });
+    assert_eq!(attempt(&relay, &lab.config, &holder, HOST, 22).await.0, "dial");
+    assert!(relay.action(&holder.control(&["record", "1.1.1.1"]), crate::testing::VISITOR).await.is_ok());
+    // Twice for the dial, before its lookup counts and when it starts, and once for the record.
+    assert_eq!(*looks.lock().unwrap(), [true; 3]);
+}
+
+#[tokio::test]
+async fn a_pass_has_only_so_many_names_looked_up_at_once() {
+    let (mut lab, slow) = (Lab::new(), Arc::new(Held::default()));
+    let names = ["a.example", "b.example", "c.example", "d.example"];
+    let answers = names.map(|name| (name, Name::Later(slow.clone(), HOST)));
+    lab.world.resolver = resolver(&answers).await;
+    let relay = lab.relay(Node::default());
+    let [one, other] = [1, 2].map(|n| Signer::new(n).public());
+    let most = relay.limits.lookups_per_pass;
+    let all = async {
+        tokio::join!(
+            relay.lookup(&one, names[0], 22),
+            relay.lookup(&one, names[1], 22),
+            relay.lookup(&one, names[2], 22),
+            relay.lookup(&one, names[3], 22),
+        )
+    };
+    let watch = async {
+        // Each takes two questions, and no more come.
+        slow.asked(2 * most).await;
+        assert!(tokio::time::timeout(Duration::from_millis(50), slow.asked(2 * most + 1)).await.is_err());
+        // Neither an address nor another pass waits for them.
+        assert!(relay.lookup(&one, HOST, 22).await.is_ok());
+        let more = async {
+            slow.asked(2 * most + 2).await;
+            slow.permits.add_permits(100);
+        };
+        assert!(tokio::join!(relay.lookup(&other, names[0], 22), more).0.is_ok());
+    };
+    let ((a, b, c, d), ()) = tokio::join!(all, watch);
+    assert!([a, b, c, d].iter().all(Result::is_ok));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_a_turn_counts_as_time_of_the_lookup() {
+    let mut lab = Lab::new();
+    lab.world.resolver = resolver(&[("slow.example", Name::Silent)]).await;
+    let relay = lab.relay(Node::default());
+    let (key, start) = (Signer::new(1).public(), Instant::now());
+    let lookups = (0..3 * relay.limits.lookups_per_pass).map(|_| relay.lookup(&key, "slow.example", 22));
+    for answer in futures_util::future::join_all(lookups).await {
+        assert_eq!(answer, Err(Refusal::ResolverTimeout));
+    }
+    assert!(start.elapsed() < timing().dns_timeout * 3 / 2, "{:?}", start.elapsed());
+
+    // The same when no turn comes at all.
+    let of = format!("names of {key}");
+    let turns = (0..relay.limits.lookups_per_pass).map(|_| relay.turn(&of, relay.limits.lookups_per_pass));
+    let _turns = futures_util::future::join_all(turns).await;
+    let lookup = relay.lookup(&key, "slow.example", 22);
+    let answer = tokio::time::timeout(timing().dns_timeout * 3 / 2, lookup).await;
+    assert_eq!(answer, Ok(Err(Refusal::ResolverTimeout)));
+}
+
+#[tokio::test]
+async fn a_state_volume_that_hangs_holds_up_no_tunnel() {
+    let lab = Lab::new();
+    *lab.world.outside.lock().unwrap() = crate::testing::echo().await;
+    let tls = RotatingTls::new(&lab.config.tls, &lab.config.url, Some(&lab.world.trust)).unwrap();
+    let mut relay = lab.relay(Node::default());
+    relay.reconcile_once().await.unwrap();
+    let holder = Signer::new(1);
+    let key = holder.public();
+    relay.update(&key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
+    relay.limits.ledger_timeout = Duration::from_millis(50);
+    let (server, mut client) = sockets(&lab.config, 4096).await;
+    let client = async {
+        authorize(&mut client, &holder, HOST, 22).await;
+        assert_eq!(next(&mut client).await, Ok(json!({"ok": true})));
+        // Opening this for writing waits until somebody reads.
+        let pipe = lab.state("passes.json.new");
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let mut revoke = std::pin::pin!(relay.revoke(&key));
+        assert!(revoke.as_mut().now_or_never().is_none());
+        client.send(Message::binary(b"on".to_vec())).await.unwrap();
+        let back = tokio::select! { biased; back = client.next() => back, _ = &mut revoke => None };
+        assert_eq!(back.unwrap().unwrap(), Message::binary(b"on".to_vec()));
+        // The revocation is not acknowledged, and nothing is sold meanwhile.
+        assert!(revoke.await.is_err());
+        let report = relay.health_details(&tls);
+        assert_eq!(
+            (report.0, &report.1["ledger"], &report.1["sales"]),
+            (200, &json!("slow"), &json!("paused"))
+        );
+        let buy = relay.purchase(&Signer::new(2).public(), true, crate::testing::VISITOR).await;
+        assert_eq!(buy.unwrap().1["reason"], "sales-paused");
+        assert_eq!(relay.invoices.issued.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // The write ends in a failure, because a pipe cannot be synced. The next one can be made.
+        let reader = pipe.clone();
+        tokio::task::spawn_blocking(|| std::fs::read(reader)).await.unwrap().unwrap();
+        std::fs::remove_file(&pipe).unwrap();
+        while relay.revoke(&key).await.is_err() {}
+        assert_eq!(next(&mut client).await, Err((1008, "pass".into())));
+        assert_eq!(relay.health_details(&tls).1["ledger"], "ok");
+    };
+    tokio::join!(relay.tunnel(server, HOST, "22", places(&relay)), client);
 }

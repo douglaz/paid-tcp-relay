@@ -30,6 +30,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
@@ -116,7 +117,7 @@ pub fn vacated(state_dir: &Path) {
             // For every copy of this one, too.
             return dir.unlock().unwrap();
         }
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -198,6 +199,8 @@ impl Lab {
         let mut config = Config::parse(&LIVE.replace("/run/relay", dir.0.to_str().unwrap())).unwrap();
         config.listen = (Ipv4Addr::LOCALHOST, 0).into();
         config.paid.readiness_listen = (Ipv4Addr::LOCALHOST, 0).into();
+        // A test changes the node's answer and asks again at once.
+        config.limits.answer_reuse = Duration::ZERO;
         let world = World {
             now: Arc::new(NOW.into()),
             interfaces: Arc::new(Mutex::new(Some(vec!["8.8.4.4".parse().unwrap()]))),
@@ -231,7 +234,8 @@ impl Lab {
     pub async fn serve(&self) -> Served<'_> {
         let listener = TcpListener::bind(self.config.listen).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let task = server::start(listener, &self.config, self.world.machine()).unwrap();
+        let forever = std::future::pending();
+        let task = server::start(listener, &self.config, self.world.machine(), forever).unwrap();
         Served { address, trust: &self.world.trust, task: Some(task) }
     }
 }
@@ -250,11 +254,27 @@ pub struct Node {
     /// Whether it makes no invoice now.
     pub failing: AtomicBool,
     pub answer: Mutex<Result<Option<u64>, InvoiceError>>,
+    /// How long it takes for an answer.
+    pub delay: Mutex<Duration>,
+    /// The time of the newest block it knows.
+    pub block: AtomicU64,
+    /// Whether it leaves the question who it is without an answer.
+    pub silent: AtomicBool,
+    /// When it was asked about an invoice.
+    pub asked: Mutex<Vec<tokio::time::Instant>>,
 }
 
 impl Default for Node {
     fn default() -> Self {
-        Self { issued: AtomicUsize::new(0), failing: false.into(), answer: Mutex::new(Ok(None)) }
+        Self {
+            issued: AtomicUsize::new(0),
+            failing: false.into(),
+            answer: Mutex::new(Ok(None)),
+            delay: Mutex::default(),
+            block: NOW.into(),
+            silent: false.into(),
+            asked: Mutex::default(),
+        }
     }
 }
 
@@ -266,14 +286,26 @@ impl Node {
     pub fn answers(&self, answer: Result<Option<u64>, InvoiceError>) {
         *self.answer.lock().unwrap() = answer;
     }
+
+    async fn takes_its_time(&self) {
+        let delay = *self.delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
 }
 
 impl Invoices for Node {
-    async fn verify(&self) -> Result<(), InvoiceError> {
-        Ok(())
+    async fn verify(&self) -> Result<u64, InvoiceError> {
+        self.takes_its_time().await;
+        match self.silent.load(Relaxed) {
+            true => Err(InvoiceError::Unavailable),
+            false => Ok(self.block.load(Relaxed)),
+        }
     }
 
     async fn issue(&self, _: u64) -> Result<(String, String), InvoiceError> {
+        self.takes_its_time().await;
         if self.failing.load(Relaxed) {
             return Err(InvoiceError::Invalid);
         }
@@ -283,9 +315,16 @@ impl Invoices for Node {
 
     async fn settlement(&self, _: &str, _: u64, _: &str) -> Result<Option<u64>, InvoiceError> {
         let answer = *self.answer.lock().unwrap();
+        self.asked.lock().unwrap().push(tokio::time::Instant::now());
+        self.takes_its_time().await;
         // On its way, for as long as a test polls nothing.
         tokio::task::yield_now().await;
         answer
+    }
+
+    async fn ended(&self, _: &str) -> Result<bool, InvoiceError> {
+        self.asked.lock().unwrap().push(tokio::time::Instant::now());
+        self.answer.lock().unwrap().map(|answer| answer == Some(0))
     }
 }
 
@@ -320,10 +359,12 @@ impl Held {
     }
 }
 
-/// A resolver that knows `names` and nothing else.
+/// A resolver that knows `names`, and the root unless they have it, and nothing else.
 pub async fn resolver(names: &[(&str, Name)]) -> SocketAddr {
-    let names: HashMap<_, _> =
-        names.iter().map(|(name, answer)| (format!("{name}."), answer.clone())).collect();
+    let names: HashMap<_, _> = [(".".to_owned(), Name::Has(vec![]))]
+        .into_iter()
+        .chain(names.iter().map(|(name, answer)| (format!("{name}."), answer.clone())))
+        .collect();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -386,17 +427,20 @@ pub async fn relay_socket(config: &Config, io: Box<dyn Io>) -> Ws {
     let mut ws =
         WebSocketStream::from_raw_socket(Watched::new(io), Role::Server, Some(ws_config(&config.limits)))
             .await;
-    ws.get_mut().watch();
+    ws.get_mut().watch(&config.limits);
     ws
 }
 
-/// The next text frame, or the code and reason of the Close.
+/// The next text frame, or the code and reason of the Close, which it answers.
 pub async fn next<S: Io>(ws: &mut WebSocketStream<S>) -> Result<Value, (u16, String)> {
     loop {
         match ws.next().await.expect("an ending without a Close").unwrap() {
             Message::Text(text) => return Ok(serde_json::from_str(&text).unwrap()),
-            Message::Close(Some(close)) => return Err((close.code.into(), close.reason.to_string())),
-            Message::Close(None) => return Err((1005, String::new())),
+            Message::Close(close) => {
+                let _ = ws.flush().await;
+                let close = close.map(|close| (close.code.into(), close.reason.to_string()));
+                return Err(close.unwrap_or((1005, String::new())));
+            }
             Message::Ping(_) | Message::Pong(_) => {}
             other => panic!("unexpected {other:?}"),
         }
@@ -473,7 +517,7 @@ pub async fn echo() -> Outside {
 pub struct Served<'a> {
     pub address: SocketAddr,
     pub trust: &'a Path,
-    pub task: Option<tokio::task::JoinHandle<String>>,
+    pub task: Option<tokio::task::JoinHandle<Result<(), String>>>,
 }
 
 impl Drop for Served<'_> {

@@ -5,8 +5,9 @@ use crate::{
     admin,
     config::{Tls, mounted_secret},
     control::respond,
-    ledger,
-    lnd::Invoices,
+    dns,
+    ledger::{self, Edit, Pass, Tidied},
+    lnd::{InvoiceError, Invoices},
     log,
     net::{self, provider},
     policy::Inventory,
@@ -30,7 +31,8 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UnixListener},
-    time::{Instant, MissedTickBehavior, interval, sleep, timeout},
+    sync::OwnedMutexGuard,
+    time::{Instant, MissedTickBehavior, interval, sleep, timeout, timeout_at},
 };
 use tokio_rustls::{
     TlsAcceptor,
@@ -193,9 +195,10 @@ pub struct Operations {
     tls_reload_failed: AtomicBool,
     backup_status: Mutex<Option<bool>>,
     newest_status: Mutex<Option<bool>>,
+    resolver_status: Mutex<Option<bool>>,
     copied: Arc<Mutex<Copied>>,
     /// Held by whoever writes `newest.json`.
-    newest_turn: Arc<tokio::sync::Mutex<()>>,
+    pub newest_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// What `newest.json` holds.
@@ -207,9 +210,21 @@ struct Copied {
     quotes: BTreeSet<String>,
 }
 
+/// What one round through the old records leaves for the next.
+#[derive(Default)]
+pub struct Round {
+    /// The payment hashes of which the node did not say that they ended unpaid. It is not asked again.
+    kept: BTreeSet<String>,
+}
+
 impl Operations {
     pub fn copied_since_start(&self) -> bool {
         held(&self.copied).number > 0
+    }
+
+    /// Keeps whether the last reload of the certificate failed, and tells whether that is news.
+    fn fails_now(&self, failed: bool) -> bool {
+        !self.tls_reload_failed.swap(failed, Relaxed) && failed
     }
 }
 
@@ -253,35 +268,37 @@ impl<B: Invoices> Relay<B> {
         InventoryStatus::read(&self.config.inventory_file, self.now(), self.limits.inventory_warning)
     }
 
-    fn health_details(&self, tls: &RotatingTls) -> (u16, Value) {
+    pub fn health_details(&self, tls: &RotatingTls) -> (u16, Value) {
         let inventory = self.inventory_status();
-        let (durable, missing, unanswered) = {
+        let (durable, no_invoices, missing, unanswered) = {
             let state = held(&self.state);
-            (state.durable, state.missing.union(&state.unknown).count(), state.unanswered())
+            let missing = state.records.missing.union(&state.unknown).count();
+            (state.durable, state.no_invoices, missing, state.unanswered())
         };
         let node = match *self.node.borrow() {
+            NodeState::WrongNode => "wrong node",
+            _ if no_invoices => "makes no invoices",
             NodeState::Checking => "checking",
             NodeState::Unavailable => "unavailable",
             NodeState::Ready => "verified",
-            NodeState::WrongNode => "wrong node",
         };
         let interfaces = (self.machine.interfaces)().is_some();
         let tls_valid = tls.valid(self.now());
         let ready = durable
             && tls_valid
             && interfaces
-            && matches!(inventory, InventoryStatus::Current | InventoryStatus::Expiring)
-            && !self.wrong_node();
+            && matches!(inventory, InventoryStatus::Current | InventoryStatus::Expiring);
         let copies = [&self.operations.backup_status, &self.operations.newest_status].map(|s| *held(s));
         let copies = match copies {
             _ if copies.contains(&Some(false)) => "failed",
             [Some(true), Some(true)] => "ok",
             _ => "pending",
         };
-        let sales = match (self.sales_open(), self.config.sales_enabled) {
-            (true, _) => "open",
-            (_, true) => "paused",
-            _ => "off",
+        let sales = match (self.config.sales_enabled, self.sales_open()) {
+            (false, _) => "off",
+            (_, true) => "open",
+            _ if !self.vacancy(&held(&self.state)) => "full",
+            _ => "paused",
         };
         let tls = match (tls_valid, self.operations.tls_reload_failed.load(Relaxed)) {
             (false, _) => "expired",
@@ -290,10 +307,19 @@ impl<B: Invoices> Relay<B> {
         };
         let details = json!({
             "ready": ready,
-            "ledger": if durable { "ok" } else { "unavailable" },
+            "ledger": match (durable, self.overdue()) {
+                (false, _) => "unavailable",
+                (_, true) => "slow",
+                _ => "ok",
+            },
             "copies": copies,
             "inventory": inventory.message(self.limits.inventory_warning),
             "interfaces": if interfaces { "ok" } else { "unavailable" },
+            "resolver": match *held(&self.operations.resolver_status) {
+                Some(true) => "ok",
+                Some(false) => "unavailable",
+                None => "pending",
+            },
             "lnd": node,
             "missing_invoices": missing,
             "unanswered_quotes": unanswered,
@@ -331,6 +357,17 @@ impl<B: Invoices> Relay<B> {
         }
     }
 
+    /// Asks the resolver now and then. A name that is needed is asked for all the same.
+    pub async fn watch_resolver(&self) {
+        let mut tick = interval(self.limits.resolver_poll);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let answers = dns::answers(self.machine.resolver).await;
+            *held(&self.operations.resolver_status) = Some(answers);
+        }
+    }
+
     pub async fn refresh(&self, tls: &RotatingTls) {
         let mut tick = interval(self.limits.maintenance_poll);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -344,62 +381,134 @@ impl<B: Invoices> Relay<B> {
                 log(format_args!("destination inventory {message}"));
             }
             last = status;
-            self.operations.tls_reload_failed.store(!tls.reload(), Relaxed);
+            if self.operations.fails_now(!tls.reload()) {
+                log(format_args!(
+                    "tls_cert and tls_key cannot be used as they are now: the last usable pair stays"
+                ));
+            }
         }
     }
 
     /// Whether `newest.json` holds a quote. If it does not, this writes it and waits a little.
     pub async fn quote_copied(&self, hash: &str) -> bool {
-        self.copied(|copied| copied.quotes.contains(hash)).await
+        self.copied(|copied| copied.quotes.contains(hash), Instant::now() + self.limits.copy_timeout).await
     }
 
     /// The same for every change up to now.
     pub async fn changes_copied(&self) -> bool {
-        let number = held(&self.state).number();
-        self.copied(|copied| copied.number >= number).await
+        self.last_change_copied(Instant::now() + self.limits.copy_timeout).await
     }
 
-    async fn copied(&self, enough: impl Fn(&Copied) -> bool) -> bool {
+    /// The same, with a wait until then.
+    pub async fn last_change_copied(&self, until: Instant) -> bool {
+        let number = held(&self.state).number();
+        self.copied(|copied| copied.number >= number, until).await
+    }
+
+    async fn copied(&self, enough: impl Fn(&Copied) -> bool, until: Instant) -> bool {
         let copied = || enough(&held(&self.operations.copied));
         copied() || {
-            let _ = timeout(self.limits.copy_timeout, self.write_newest(&enough)).await;
+            let _ = timeout_at(until, self.write_newest(&enough)).await;
             copied()
         }
     }
 
     /// Writes the state as it is now to `newest.json`, unless somebody did while this waited to and that is
-    /// `enough`. A write goes on when nobody waits for it any more. The next one waits for its end, so that
-    /// an older state never replaces a newer one.
+    /// `enough`.
     async fn write_newest(&self, enough: impl Fn(&Copied) -> bool) -> bool {
         let turn = self.operations.newest_turn.clone().lock_owned().await;
-        let copied = self.operations.copied.clone();
-        if enough(&held(&copied)) {
-            return true;
-        }
-        let newest = {
-            let mut state = held(&self.state);
-            if self.store_number(&mut state).is_err() {
-                return false;
-            }
-            ledger::Newest {
-                starts: state.starts.clone(),
-                passes: state.book.clone(),
-                blocked: state.blocked.clone(),
-                removed: state.removed.clone(),
-                missing: state.missing.clone(),
-            }
-        };
-        let dir = self.config.backup_dir.clone();
+        enough(&held(&self.operations.copied)) || self.put_newest(turn, |_| ()).await.is_ok()
+    }
+
+    /// Writes the state as it is now, but for `changes`, to `newest.json`. That goes on when nobody waits for it
+    /// any more. The next one waits for its end, so that an older state never replaces a newer one.
+    async fn put_newest(
+        &self,
+        turn: OwnedMutexGuard<()>,
+        changes: impl FnOnce(&mut ledger::Records) + Send + 'static,
+    ) -> Result<OwnedMutexGuard<()>, ()> {
+        let (starts, mut records) = self.numbered().await?;
+        let (dir, copied) = (self.config.backup_dir.clone(), self.operations.copied.clone());
         let written = tokio::task::spawn_blocking(move || {
-            let _turn = turn;
+            changes(&mut records);
+            let newest = ledger::Newest::new(starts, records);
             newest.write(&dir)?;
             let number = newest.starts.last().map_or(0, |start| start.number);
-            let quotes = newest.passes.into_values().filter_map(|pass| pass.pending);
-            let quotes = quotes.map(|quote| quote.hash).collect();
+            let quotes = newest.passes.values().filter_map(|pass| pass.pending.as_ref());
+            let quotes = quotes.map(|quote| quote.hash.clone()).collect();
             *held(&copied) = Copied { number, quotes };
-            Ok::<_, ()>(())
+            Ok(turn)
         });
-        written.await.is_ok_and(|result| result.is_ok())
+        written.await.map_err(|_| ())?
+    }
+
+    /// Looks through the old records now and then, and lets go what nobody needs any more.
+    pub async fn tidy(&self) {
+        let mut tick = interval(self.limits.tidy_interval);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut round = Round::default();
+        loop {
+            tick.tick().await;
+            // What fails is tried in the next round.
+            let _ = self.tidy_once(&mut round).await;
+        }
+    }
+
+    pub async fn tidy_once(&self, round: &mut Round) -> Result<(), ()> {
+        let records = held(&self.state).records.clone();
+        let mut old = Vec::new();
+        // The row of a key that never had a pass and whose invoice the node says has ended unpaid.
+        for (key, pass) in records.passes.iter() {
+            let Some(hash) = pass.bound_invoice.as_ref().filter(|_| pass.pending.is_none() && !pass.began())
+            else {
+                continue;
+            };
+            // Whoever paid an invoice that the node has lost is known by this row alone.
+            if records.missing.contains(hash) || round.kept.contains(hash) {
+                continue;
+            }
+            match async { self.asking().await?.ended(hash).await }.await {
+                Ok(true) => old.push(Tidied { key: key.clone(), was: pass.clone(), left: None }),
+                Ok(false) | Err(InvoiceError::Missing | InvoiceError::Invalid) => {
+                    round.kept.insert(hash.clone());
+                }
+                error => {
+                    let _ = self.invoice_result(error);
+                    break;
+                }
+            }
+        }
+        // One row stays, because a file without any looks like a lost one.
+        old.truncate(records.passes.len() - 1.min(records.passes.len()));
+        let forgotten = !old.is_empty();
+
+        // The destinations of a pass that ended a while ago. They do not come back, but a pass goes on when a clock
+        // that was wrong is set right. So the newest block has to be that late, too.
+        let kept_for = self.limits.ended_hosts.as_secs();
+        let over = |pass: &Pass, now: u64| {
+            !pass.hosts.is_empty() && pass.began() && pass.expires.saturating_add(kept_for) <= now
+        };
+        if records.passes.values().any(|pass| over(pass, self.now())) {
+            let block = self.newest_block().await.unwrap_or(0);
+            // The clock may have been set right while the node answered.
+            let now = self.now().min(block);
+            for (key, pass) in records.passes.iter().filter(|(_, pass)| over(pass, now)) {
+                let left = Some(Pass { hosts: BTreeSet::new(), ..pass.clone() });
+                old.push(Tidied { key: key.clone(), was: pass.clone(), left });
+            }
+        }
+        if old.is_empty() {
+            return Ok(());
+        }
+        let old = Arc::new(old);
+        // `newest.json` lets a row go first, so that the state never lacks one that the copy has. The write of the
+        // state keeps the turn to its end, however long that takes, so that no copy puts the row back before.
+        let mut turn = self.operations.newest_turn.clone().lock_owned().await;
+        if forgotten {
+            let old = old.clone();
+            turn = self.put_newest(turn, move |records| records.tidy(&old)).await?;
+        }
+        self.store(&self.writer().await?.after(turn), Edit::Tidy(old)).await
     }
 
     /// Keeps `newest.json` at the last change. What fails is tried again.
@@ -416,23 +525,31 @@ impl<B: Invoices> Relay<B> {
         }
     }
 
+    /// Adds a numbered copy, and the one of today if there is none yet.
+    pub async fn copy(&self) -> Result<(), ()> {
+        let numbered = timeout(self.limits.ledger_timeout, self.numbered()).await.map_err(|_| ()).flatten();
+        let records = {
+            let state = held(&self.state);
+            state.durable.then(|| state.records.clone())
+        };
+        let (dir, now) = (self.config.backup_dir.clone(), self.now());
+        let (keep, days) = (self.limits.backup_keep, self.limits.backup_days);
+        let copied = tokio::task::spawn_blocking(move || {
+            ledger::private_dir(&dir)?;
+            let ledger::Records { passes, blocked, removed, .. } = records.ok_or(())?;
+            ledger::copy(&dir, &ledger::Snapshot { passes, blocked }, &removed, keep)?;
+            let (starts, records) = numbered?;
+            ledger::Newest::new(starts, records).write_daily(&dir, now, days)
+        });
+        copied.await.map_err(|_| ())?
+    }
+
     pub async fn backup(&self) {
         let mut tick = interval(self.limits.backup_interval);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
-            let records = {
-                let state = held(&self.state);
-                let (passes, blocked) = (state.book.clone(), state.blocked.clone());
-                state.durable.then(|| (ledger::Snapshot { passes, blocked }, state.removed.clone()))
-            };
-            let (dir, keep) = (self.config.backup_dir.clone(), self.limits.backup_keep);
-            let copied = tokio::task::spawn_blocking(move || {
-                ledger::private_dir(&dir)?;
-                let (snapshot, removed) = records.ok_or(())?;
-                ledger::copy(&dir, &snapshot, &removed, keep)
-            });
-            let ok = copied.await.is_ok_and(|result| result.is_ok());
+            let ok = self.copy().await.is_ok();
             *held(&self.operations.backup_status) = Some(ok);
         }
     }
@@ -443,7 +560,6 @@ mod tests {
     use super::*;
     use crate::{
         admin::Admin,
-        lnd::InvoiceError,
         testing::{Dir, INVOICE_LIFETIME, Lab, NOW, Node, Signer, VISITOR, write_private},
     };
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
@@ -535,7 +651,7 @@ mod tests {
         std::fs::remove_dir(blocker).unwrap();
 
         let hash = "cd".repeat(32);
-        held(&relay.state).missing.insert(hash.clone());
+        Arc::make_mut(&mut held(&relay.state).records.missing).insert(hash.clone());
         held(&relay.state).unknown.extend([hash.clone(), "ab".repeat(32)]);
         relay.invoice_result::<()>(Err(InvoiceError::Unavailable)).unwrap_err();
         // The copies cannot be made while others can read the directory.
@@ -546,7 +662,7 @@ mod tests {
         let (code, report) = health();
         let wanted = json!({
             "ready": true, "ledger": "ok", "copies": "failed", "inventory": "expires within 14 days",
-            "interfaces": "ok", "lnd": "unavailable", "missing_invoices": 2,
+            "interfaces": "ok", "resolver": "pending", "lnd": "unavailable", "missing_invoices": 2,
             "unanswered_quotes": 0, "sales": "paused", "tls": "ok",
         });
         assert_eq!((code, &report), (200, &wanted));
@@ -557,6 +673,61 @@ mod tests {
         assert_eq!(health().0, 200);
         *lab.world.interfaces.lock().unwrap() = None;
         assert_eq!((health().0, &health().1["interfaces"]), (503, &json!("unavailable")));
+    }
+
+    #[tokio::test]
+    async fn readiness_shows_whether_the_resolver_answers_and_does_not_depend_on_it() {
+        use crate::testing::{Name, resolver};
+        for (answer, wanted) in [
+            (Name::Has(vec![]), "ok"),
+            (Name::Fails(hickory_proto::op::ResponseCode::ServFail), "unavailable"),
+            (Name::Bogus, "unavailable"),
+        ] {
+            let mut lab = Lab::new();
+            lab.world.resolver = resolver(&[("", answer)]).await;
+            let relay = lab.relay(Node::default());
+            let tls = RotatingTls::new(&lab.config.tls, &lab.config.url, Some(&lab.world.trust)).unwrap();
+            let asked = async {
+                while held(&relay.operations.resolver_status).is_none() {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::select! { _ = relay.watch_resolver() => {}, _ = asked => {} }
+            let (code, report) = relay.health_details(&tls);
+            assert_eq!((code, &report["resolver"]), (200, &json!(wanted)));
+        }
+    }
+
+    #[test]
+    fn a_failed_reload_is_news_once() {
+        let operations = Operations::default();
+        let news = [false, true, true, false, true].map(|failed| operations.fails_now(failed));
+        assert_eq!(news, [false, true, false, false, true]);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_makes_no_invoices_shows_and_pauses_the_sales() {
+        let lab = Lab::new();
+        let tls = RotatingTls::new(&lab.config.tls, &lab.config.url, Some(&lab.world.trust)).unwrap();
+        let relay = lab.relay(Node::default());
+        relay.reconcile_once().await.unwrap();
+        let shown = || {
+            let (code, report) = relay.health_details(&tls);
+            (code, ["lnd", "sales"].map(|name| report[name].as_str().unwrap().to_owned()))
+        };
+        let buy = async || relay.purchase(&Signer::new(1).public(), true, VISITOR).await.unwrap();
+        relay.invoices.failing.store(true, Relaxed);
+        for _ in 0..2 {
+            assert_eq!(buy().await.1["reason"], "invoice-unconfirmed");
+            assert_eq!(buy().await.1["reason"], "sales-paused");
+            assert_eq!(shown(), (200, ["makes no invoices", "paused"].map(str::to_owned)));
+            // The next round of questions lets somebody try again.
+            relay.reconcile_once().await.unwrap();
+            assert_eq!(shown().1, ["makes no invoices", "open"]);
+        }
+        relay.invoices.failing.store(false, Relaxed);
+        assert_eq!(buy().await.0, 402);
+        assert_eq!(shown().1, ["verified", "open"]);
     }
 
     #[tokio::test]

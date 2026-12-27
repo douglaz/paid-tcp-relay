@@ -5,15 +5,16 @@ use crate::{
     auth::public_key,
     bolt11::payable_until,
     config::Config,
-    ledger::{Invoice, Pass},
+    ledger::{Edit, Invoice, NO_BLOCK, Pass},
     lnd::{InvoiceError, Invoices},
     policy::canonical,
-    relay::{Relay, State, held},
+    relay::{Relay, State, Writer, held},
     timing::Limits,
 };
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
+    collections::HashMap,
     fs::{self, Permissions},
     io::{BufRead, IsTerminal, Read},
     os::unix::fs::{FileTypeExt, PermissionsExt},
@@ -36,8 +37,12 @@ pub enum Admin {
     Find(String),
     /// Retires a pass (`PAS-9`).
     Revoke(String),
+    /// Gives a key a pass until a Unix time (`PAS-6`), for an invoice that was paid and whose record was lost.
+    Give { pass: String, hash: String, until: u64 },
     /// Refuses a host or an address to every pass.
     Block(String),
+    /// Takes that back.
+    Unblock(String),
     /// Takes a host off one pass, and ends its tunnels there.
     Remove { pass: String, host: String },
     /// Lets that pass record the host again.
@@ -48,18 +53,49 @@ pub enum Admin {
     Settle { hash: String, paid_at: Option<u64> },
 }
 
-type Reply = Result<Vec<String>, String>;
+/// Why a command failed, as the exit code of `admin` tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Why {
+    /// What was asked for is not understood.
+    Input = 2,
+    UnknownKey = 3,
+    UnknownDestination = 4,
+    OpenQuote = 5,
+    /// No relay answers.
+    Unreachable = 6,
+    /// The change is not stored, or nobody knows whether it is.
+    Unstored = 7,
+    /// The change is in force, but `newest.json` does not hold it yet.
+    Uncopied = 8,
+    /// The relay's records speak against it.
+    Refused = 9,
+}
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failed {
+    pub why: Why,
+    pub message: String,
+}
+
+fn failed(why: Why, message: impl Into<String>) -> Failed {
+    Failed { why, message: message.into() }
+}
+
+type Reply = Result<Vec<String>, Failed>;
+
+const NO_DESTINATION: &str = "that is no destination as passes record one";
 const FAILED: &str = "the change could not be stored";
+const SLOW: &str = "the change is not stored yet, because the state volume is slow, and may still take effect: \
+                    repeat the command";
 const UNCOPIED: &str = "the change is in force, but newest.json does not hold it yet, so a restore could undo it: \
                         repeat the command";
 const KNOWN: &str = "the node has not said just now that it does not know that invoice, and only then can it be \
                      settled by hand";
 
-/// One exchange on the socket, with the wait for the copy or the question to the node that a command can take.
-/// Such a question can have to wait for another about the same quote.
+/// One exchange on the socket, with the waits for the ledger, its copy and the node that a command can take.
+/// A question to the node can have to wait for another about the same quote.
 fn patience(limits: &Limits) -> Duration {
-    limits.handshake_timeout + 2 * limits.node_timeout + limits.copy_timeout
+    limits.handshake_timeout + 2 * limits.node_timeout + limits.ledger_timeout + limits.copy_timeout
 }
 
 pub fn listener(dir: &Path) -> Result<UnixListener, String> {
@@ -88,152 +124,254 @@ async fn read<T: DeserializeOwned>(stream: &mut UnixStream, limit: u64) -> Resul
 impl<B: Invoices> Relay<B> {
     pub async fn administer(&self, command: Admin) -> Reply {
         match command {
-            Admin::Settle { hash, paid_at } => self.settle_by_hand(&hash, paid_at).await,
-            // What the operator refused must outlast the state directory (`PAS-10`).
-            refusal @ (Admin::Revoke(_) | Admin::Block(_) | Admin::Remove { .. }) => {
-                let reply = self.change(refusal)?;
-                self.changes_copied().await.then_some(reply).ok_or(UNCOPIED.into())
-            }
-            other => self.change(other),
-        }
-    }
-
-    /// Every command that needs nobody but the relay itself.
-    fn change(&self, command: Admin) -> Reply {
-        let done = |result: Result<(), ()>| result.map(|()| Vec::new()).map_err(|()| FAILED.into());
-        let mut state = held(&self.state);
-        if !state.durable {
-            return Err("the ledger is unavailable until a restart".into());
-        }
-        match command {
             Admin::Find(host) => {
-                let holders = state.book.iter().filter(|(_, pass)| pass.hosts.contains(&host));
+                let state = held(&self.state);
+                let holders = state.records.passes.iter().filter(|(_, pass)| pass.hosts.contains(&host));
                 let holders = holders.map(|(key, _)| key).filter(|key| !state.is_removed(key, &host));
                 let mut keys: Vec<_> = holders.cloned().collect();
                 keys.sort_unstable();
                 Ok(keys)
             }
-            Admin::Revoke(key) => {
-                drop(state);
-                self.revoke(&key).map(|()| Vec::new()).map_err(|()| "that key has no pass to revoke".into())
-            }
-            Admin::Block(host) if canonical(&host) => {
-                let mut next = state.blocked.clone();
-                if !next.insert(host) {
-                    return Ok(Vec::new());
-                }
-                done(self.store(&mut state, "blocked.json", &next).map(|()| state.blocked = next))
-            }
-            Admin::Remove { pass, host } => {
-                if !state.is_removed(&pass, &host) {
-                    if !state.book.get(&pass).is_some_and(|pass| pass.hosts.contains(&host)) {
-                        return Err("that pass does not hold that destination".into());
-                    }
-                    let mut next = state.removed.clone();
-                    next.entry(pass.clone()).or_default().insert(host.clone());
-                    if self.store(&mut state, "removed.json", &next).is_err() {
-                        return Err(FAILED.into());
-                    }
-                    state.removed = next;
-                    *state.removals.entry(pass.clone()).or_default().entry(host.clone()).or_default() += 1;
-                }
-                // The stored removal decides from here on. If the pass still lists the host, the next start
-                // takes it off.
-                self.strike(&mut state, &pass, &host).map(|()| Vec::new()).map_err(|()| {
-                    "the destination is refused from now on, but the pass could not be stored without it: \
-                     repeat the command"
-                        .into()
-                })
-            }
-            Admin::Allow { pass, host } => {
-                if !state.is_removed(&pass, &host) {
-                    return Err("that destination was not removed from that pass".into());
-                }
-                // Only a new record brings the host back.
-                if self.strike(&mut state, &pass, &host).is_err() {
-                    return Err(FAILED.into());
-                }
-                let mut next = state.removed.clone();
-                // The key stays, with no hosts, so that the file never looks like a lost one.
-                next.entry(pass).or_default().remove(&host);
-                done(self.store(&mut state, "removed.json", &next).map(|()| state.removed = next))
-            }
             Admin::Unknown => {
-                let quotes = state.book.iter().filter_map(|(key, pass)| Some((key, pass.pending.as_ref()?)));
+                let state = held(&self.state);
+                let passes = state.records.passes.iter();
+                let quotes = passes.filter_map(|(key, pass)| Some((key, pass.pending.as_ref()?)));
                 let unknown = quotes.filter(|(_, quote)| state.unknown.contains(&quote.hash));
                 Ok(unknown.map(|(key, quote)| format!("{} {key}", quote.hash)).collect())
             }
-            Admin::Settle { .. } => Err(KNOWN.into()),
-            Admin::Block(_) => Err("that is no destination as passes record one".into()),
+            // What the operator refused or decided, and what somebody paid for, must outlast the state directory
+            // (`PAS-10`).
+            lasting @ (Admin::Revoke(_)
+            | Admin::Block(_)
+            | Admin::Remove { .. }
+            | Admin::Give { .. }
+            | Admin::Settle { .. }) => {
+                let reply = match lasting {
+                    Admin::Settle { hash, paid_at } => self.settle_by_hand(&hash, paid_at).await?,
+                    other => self.change(other).await?,
+                };
+                self.changes_copied().await.then_some(reply).ok_or(failed(Why::Uncopied, UNCOPIED))
+            }
+            other => self.change(other).await,
+        }
+    }
+
+    /// What to say of a change that did not get onto the disk.
+    fn unstored(&self) -> Failed {
+        let state = held(&self.state);
+        let message = match (state.durable, state.writing) {
+            (false, _) => "the ledger is unavailable until a restart",
+            (_, Some(_)) => SLOW,
+            _ => FAILED,
+        };
+        failed(Why::Unstored, message)
+    }
+
+    /// The record of a key that has or had a pass.
+    fn sold(&self, key: &str) -> Result<Pass, Failed> {
+        let state = held(&self.state);
+        match state.records.passes.get(key) {
+            Some(pass) if pass.pending.is_some() => {
+                Err(failed(Why::OpenQuote, "that key has an open quote and no pass yet"))
+            }
+            Some(pass) if pass.began() => Ok(pass.clone()),
+            _ => Err(failed(Why::UnknownKey, "the relay has no pass of that key")),
+        }
+    }
+
+    /// The pass that `Admin::Give` makes, or nothing if it is there already.
+    fn gift(&self, key: &str, hash: &str, until: u64) -> Result<Option<Pass>, Failed> {
+        let state = held(&self.state);
+        let refused = |message: &str| Err(failed(Why::Refused, message));
+        let pass = state.records.passes.get(key).cloned().unwrap_or_default();
+        if pass.pending.is_some() || state.issuing.contains(key) {
+            return Err(failed(Why::OpenQuote, "that key has an open quote: settle that one"));
+        }
+        if pass.began() {
+            // The operator may have to repeat the command.
+            let same = !pass.revoked && pass.expires == until && pass.bound_invoice.as_deref() == Some(hash);
+            return if same {
+                Ok(None)
+            } else {
+                refused("that key has or had a pass, and gets no other one")
+            };
+        }
+        let mut others = state.records.passes.iter().filter(|(other, _)| *other != key);
+        if others.any(|(_, other)| other.invoice_hash() == Some(hash)) {
+            return refused("that invoice belongs to another key");
+        }
+        // Milliseconds, for one, end up far behind this.
+        if until <= self.now() || until > u32::MAX.into() {
+            return Err(failed(Why::Input, "the end of the pass must be in Unix seconds and in the future"));
+        }
+        if !self.usage.spare(state.active(self.now())) {
+            return refused("there is no tunnel left for one more pass");
+        }
+        Ok(Some(Pass { expires: until, bound_invoice: Some(hash.into()), ..Pass::default() }))
+    }
+
+    /// Every command that changes the ledger and needs nobody but the relay itself.
+    async fn change(&self, command: Admin) -> Reply {
+        let writer = self.writer().await.map_err(|()| self.unstored())?;
+        let done = |result: Result<(), ()>| result.map(|()| Vec::new()).map_err(|()| self.unstored());
+        match command {
+            Admin::Revoke(key) => {
+                let pass = self.sold(&key)?;
+                if pass.revoked {
+                    return Ok(Vec::new());
+                }
+                done(self.store(&writer, Edit::Pass(key, Pass { revoked: true, ..pass })).await)
+            }
+            Admin::Give { pass, hash, until } => match self.gift(&pass, &hash, until)? {
+                Some(gift) => done(self.store(&writer, Edit::Pass(pass, gift)).await),
+                None => Ok(Vec::new()),
+            },
+            Admin::Block(host) if canonical(&host) => {
+                if held(&self.state).records.blocked.contains(&host) {
+                    return Ok(Vec::new());
+                }
+                done(self.store(&writer, Edit::Block(host)).await)
+            }
+            Admin::Unblock(host) => {
+                if host == NO_BLOCK || !held(&self.state).records.blocked.contains(&host) {
+                    return Err(failed(Why::UnknownDestination, "that destination is not blocked"));
+                }
+                done(self.store(&writer, Edit::Unblock(host)).await)
+            }
+            Admin::Remove { pass, host } => {
+                if !held(&self.state).is_removed(&pass, &host) {
+                    if !self.sold(&pass)?.hosts.contains(&host) {
+                        let message = "that pass does not hold that destination";
+                        return Err(failed(Why::UnknownDestination, message));
+                    }
+                    let edit = Edit::Refuse { pass: pass.clone(), host: host.clone() };
+                    done(self.store(&writer, edit).await)?;
+                }
+                // The stored removal decides from here on. If the pass still lists the host, the next start
+                // takes it off.
+                self.strike(&writer, &pass, &host).await.map(|()| Vec::new()).map_err(|()| {
+                    let message = "the destination is refused from now on, but the pass could not be stored \
+                                   without it: repeat the command";
+                    failed(Why::Unstored, message)
+                })
+            }
+            Admin::Allow { pass, host } => {
+                if !held(&self.state).is_removed(&pass, &host) {
+                    self.sold(&pass)?;
+                    let message = "that destination was not removed from that pass";
+                    return Err(failed(Why::UnknownDestination, message));
+                }
+                // Only a new record brings the host back.
+                done(self.strike(&writer, &pass, &host).await)?;
+                done(self.store(&writer, Edit::Allow { pass, host }).await)
+            }
+            Admin::Block(_) => Err(failed(Why::Input, NO_DESTINATION)),
+            Admin::Find(_) | Admin::Unknown | Admin::Settle { .. } => {
+                Err(failed(Why::Input, "that changes nothing"))
+            }
         }
     }
 
     /// Takes a removed host off the pass's own record.
-    fn strike(&self, state: &mut State, key: &str, host: &str) -> Result<(), ()> {
-        let Some(mut pass) = state.book.get(key).cloned() else { return Ok(()) };
-        if pass.hosts.remove(host) { self.commit(state, key, pass).map(drop) } else { Ok(()) }
+    async fn strike(&self, writer: &Writer, key: &str, host: &str) -> Result<(), ()> {
+        let pass = held(&self.state).records.passes.get(key).cloned();
+        let Some(mut pass) = pass else { return Ok(()) };
+        if !pass.hosts.remove(host) {
+            return Ok(());
+        }
+        self.store(writer, Edit::Pass(key.into(), pass)).await
     }
 
     /// Asks the node about the quote now, and goes on only if it does not know the invoice. An earlier answer
     /// may be out of date. Nobody else decides the quote meanwhile, because this holds its turn.
     async fn settle_by_hand(&self, hash: &str, paid_at: Option<u64>) -> Reply {
-        let waiting = |state: &State| -> Result<(String, Pass, Invoice), String> {
-            let mut quotes =
-                state.book.iter().filter_map(|(key, pass)| Some((key, pass, pass.pending.as_ref()?)));
-            let (key, pass, quote) = quotes
-                .find(|(_, _, quote)| quote.hash == hash)
-                .ok_or("no quote is waiting for that payment hash")?;
-            // Any answer that the node does know it takes it off this list.
-            if !state.unknown.contains(hash) {
-                return Err(KNOWN.into());
-            }
-            Ok((key.clone(), pass.clone(), quote.clone()))
+        let waiting = |state: &State| -> Option<(String, Invoice)> {
+            let passes = state.records.passes.iter();
+            let mut quotes = passes.filter_map(|(key, pass)| Some((key, pass.pending.as_ref()?)));
+            quotes.find(|(_, quote)| quote.hash == hash).map(|(key, quote)| (key.clone(), quote.clone()))
         };
-        let _turn = self.turn(hash).await;
-        let (key, pass, quote) = waiting(&held(&self.state))?;
+        let _turn = self.turn(hash, 1).await;
+        let found = waiting(&held(&self.state));
+        let Some((key, quote)) = found else { return self.settled(hash, paid_at) };
+        // Any answer that the node does know it takes it off this list.
+        if !held(&self.state).unknown.contains(hash) {
+            return Err(failed(Why::Refused, KNOWN));
+        }
         if paid_at.is_some_and(|at| at == 0 || at > self.now()) {
-            return Err("the time of payment must be in Unix seconds and not in the future".into());
+            return Err(failed(
+                Why::Input,
+                "the time of payment must be in Unix seconds and not in the future",
+            ));
         }
         if paid_at.is_none() {
-            let until =
-                payable_until(&quote.invoice).ok_or("the relay cannot read that invoice's own time")?;
+            let until = payable_until(&quote.invoice)
+                .ok_or(failed(Why::Refused, "the relay cannot read that invoice's own time"))?;
             if self.now() <= until {
-                return Err(format!("that invoice can still be paid until {until}, in Unix seconds"));
+                let message = format!("that invoice can still be paid until {until}, in Unix seconds");
+                return Err(failed(Why::Refused, message));
             }
         }
-        let answer = self.invoices.settlement(hash, quote.sats, &quote.invoice).await;
+        let question = async { self.asking().await?.settlement(hash, quote.sats, &quote.invoice).await };
+        let answer = question.await;
         if answer != Err(InvoiceError::Missing) {
             let _ = self.invoice_result(answer);
-            return Err(KNOWN.into());
+            return Err(failed(Why::Refused, KNOWN));
         }
-        let mut state = held(&self.state);
-        if !state.durable || self.wrong_node() {
-            return Err("the relay changed while the node was asked, and nothing was settled".into());
+        let writer = self.writer().await.map_err(|()| self.unstored())?;
+        if self.wrong_node() {
+            let message = "another node than the expected one answered meanwhile, and nothing was settled";
+            return Err(failed(Why::Refused, message));
         }
-        let settle = || -> Result<(), ()> {
-            if paid_at.is_none() {
-                let mut next = state.missing.clone();
-                next.insert(hash.into());
-                self.store(&mut state, "missing.json", &next)?;
-                state.missing = next;
-            }
-            self.conclude(&mut state, &key, pass, paid_at.unwrap_or(0))?;
-            state.unknown.remove(hash);
-            Ok(())
-        };
-        settle().map(|()| Vec::new()).map_err(|()| FAILED.into())
+        // An earlier command can have decided it meanwhile, once a slow volume had taken that.
+        if held(&self.state).quoted(&key, hash) {
+            let settle = async {
+                match paid_at {
+                    None => self.store(&writer, Edit::Missing(hash.into())).await?,
+                    Some(_) => drop(held(&self.state).lengths.insert(hash.into(), quote.length)),
+                }
+                self.conclude(&writer, &key, hash, paid_at.unwrap_or(0)).await
+            };
+            settle.await.map_err(|()| self.unstored())?;
+        }
+        self.settled(hash, paid_at)
     }
 
+    /// Whether a quote that is no longer open was decided as this command says. The operator may have to repeat it.
+    fn settled(&self, hash: &str, paid_at: Option<u64>) -> Reply {
+        let state = held(&self.state);
+        let missing = state.records.missing.contains(hash);
+        let mut passes = state.records.passes.values();
+        let paid = passes.find(|pass| pass.began() && pass.bound_invoice.as_deref() == Some(hash));
+        // One from before this start had the length that is sold, as far as anybody can tell now.
+        let length = state.lengths.get(hash).copied().unwrap_or(self.config.length_secs);
+        match (paid_at, paid) {
+            (Some(at), Some(pass)) if at.checked_add(length) == Some(pass.expires) => Ok(Vec::new()),
+            (None, None) if missing => Ok(Vec::new()),
+            (_, Some(pass)) => {
+                let message =
+                    format!("that invoice was settled as paid, and its pass ends at {}", pass.expires);
+                Err(failed(Why::Refused, message))
+            }
+            (Some(_), None) if missing => Err(failed(Why::Refused, "that invoice was settled as never paid")),
+            _ => Err(failed(Why::UnknownKey, "no quote is waiting for that payment hash")),
+        }
+    }
+
+    /// Carries out one command after the other until the relay ends, and then the one in hand.
     pub async fn admin(&self, listener: UnixListener) {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
+        while let Some(accepted) = self.unless_stopped(listener.accept()).await {
+            let Ok((mut stream, _)) = accepted else {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
             let _ = timeout(patience(&self.limits), async {
-                let reply = match read(&mut stream, REQUEST_MAX).await {
-                    Ok(request) => self.administer(request).await,
-                    Err(error) => Err(error),
+                let request = self.unless_stopped(read(&mut stream, REQUEST_MAX)).await;
+                // Until its answer is written.
+                let _answering = self.usage.answer();
+                let reply = match request {
+                    Some(Ok(request)) => self.administer(request).await,
+                    Some(Err(error)) => Err(failed(Why::Input, error)),
+                    None => Err(failed(Why::Unreachable, "the relay is ending")),
                 };
                 if let Ok(reply) = serde_json::to_vec(&reply) {
                     let _ = stream.write_all(&reply).await;
@@ -244,54 +382,101 @@ impl<B: Invoices> Relay<B> {
     }
 }
 
-fn ask(question: &str) -> Result<String, String> {
-    eprintln!("{question}:");
-    let mut line = String::new();
-    std::io::stdin().lock().take(320).read_line(&mut line).map_err(|_| "cannot read the terminal")?;
-    Ok(line.trim().into())
+/// The options of `admin` that say what an action is about.
+pub const VALUES: [&str; 5] = ["--key", "--destination", "--hash", "--until", "--paid-at"];
+
+/// Where the values of an action come from: an option, or else the next line of the input. Somebody at a terminal
+/// is asked for it.
+struct Values<R> {
+    given: HashMap<String, String>,
+    input: R,
+    asks: bool,
 }
 
-/// Asks for what `action` is about. The answers come from the terminal, because a command line ends up in
-/// process lists and shell histories.
-fn command(action: &str, ask: impl Fn(&str) -> Result<String, String>) -> Result<Admin, String> {
-    let host = || {
-        let host = ask("The exact destination, a DNS name or an address")?;
-        canonical(&host).then_some(host).ok_or("that is no destination as passes record one".to_owned())
-    };
-    let pass = || {
-        let key = ask("The public key of the pass, 64 lowercase hex digits")?;
-        public_key(&key).map(|_| key).ok_or("that is no public key".to_owned())
-    };
-    let hash = || {
-        let hash = ask("The payment hash, 64 lowercase hex digits")?;
-        let valid = HEXLOWER.decode(hash.as_bytes()).is_ok_and(|bytes| bytes.len() == 32);
-        valid.then_some(hash).ok_or("that is no payment hash".to_owned())
-    };
-    Ok(match action {
-        "find" => Admin::Find(host()?),
-        "revoke" => Admin::Revoke(pass()?),
-        "block" => Admin::Block(host()?),
-        "remove" => Admin::Remove { pass: pass()?, host: host()? },
-        "allow" => Admin::Allow { pass: pass()?, host: host()? },
-        "unknown" => Admin::Unknown,
-        "settle-paid" => {
-            let hash = hash()?;
-            let at = ask("When it was paid, in Unix seconds")?;
-            Admin::Settle { hash, paid_at: Some(at.parse().map_err(|_| "that is no Unix time")?) }
+impl<R: BufRead> Values<R> {
+    fn value(&mut self, option: &str, question: &str) -> Result<String, String> {
+        if let Some(value) = self.given.remove(option) {
+            return Ok(value);
         }
-        "settle-unpaid" => Admin::Settle { hash: hash()?, paid_at: None },
-        _ => return Err(format!("--action must be one of {}", ACTIONS.join(", "))),
-    })
+        if self.asks {
+            eprintln!("{question}:");
+        }
+        let mut line = String::new();
+        let read = self.input.by_ref().take(320).read_line(&mut line);
+        match read.map_err(|_| "cannot read the input")? {
+            0 => Err(format!("{option} is missing: give it as an option or as a line of the input")),
+            _ => Ok(line.trim().into()),
+        }
+    }
+
+    fn host(&mut self) -> Result<String, String> {
+        let host = self.value("--destination", "The exact destination, a DNS name or an address")?;
+        canonical(&host).then_some(host).ok_or(NO_DESTINATION.into())
+    }
+
+    fn pass(&mut self) -> Result<String, String> {
+        let key = self.value("--key", "The public key of the pass, 64 lowercase hex digits")?;
+        public_key(&key).map(|_| key).ok_or("that is no public key".into())
+    }
+
+    fn hash(&mut self) -> Result<String, String> {
+        let hash = self.value("--hash", "The payment hash, 64 lowercase hex digits")?;
+        let valid = HEXLOWER.decode(hash.as_bytes()).is_ok_and(|bytes| bytes.len() == 32);
+        valid.then_some(hash).ok_or("that is no payment hash".into())
+    }
+
+    fn time(&mut self, option: &str, question: &str) -> Result<u64, String> {
+        self.value(option, question)?.parse().map_err(|_| "that is no Unix time".into())
+    }
+
+    /// What `action` is about, in the order in which the guide lists its values.
+    fn command(mut self, action: &str) -> Result<Admin, String> {
+        let command = match action {
+            "find" => Admin::Find(self.host()?),
+            "revoke" => Admin::Revoke(self.pass()?),
+            "give" => Admin::Give {
+                pass: self.pass()?,
+                hash: self.hash()?,
+                until: self.time("--until", "When the pass ends, in Unix seconds")?,
+            },
+            "block" => Admin::Block(self.host()?),
+            "unblock" => Admin::Unblock(self.host()?),
+            "remove" => Admin::Remove { pass: self.pass()?, host: self.host()? },
+            "allow" => Admin::Allow { pass: self.pass()?, host: self.host()? },
+            "unknown" => Admin::Unknown,
+            "settle-paid" => Admin::Settle {
+                hash: self.hash()?,
+                paid_at: Some(self.time("--paid-at", "When it was paid, in Unix seconds")?),
+            },
+            "settle-unpaid" => Admin::Settle { hash: self.hash()?, paid_at: None },
+            _ => return Err(format!("--action must be one of {}", ACTIONS.join(", "))),
+        };
+        match self.given.keys().next() {
+            Some(option) => Err(format!("{action} takes no {option}")),
+            None => Ok(command),
+        }
+    }
 }
 
-pub const ACTIONS: [&str; 8] =
-    ["find", "revoke", "block", "remove", "allow", "unknown", "settle-paid", "settle-unpaid"];
+pub const ACTIONS: [&str; 10] = [
+    "find",
+    "revoke",
+    "give",
+    "block",
+    "unblock",
+    "remove",
+    "allow",
+    "unknown",
+    "settle-paid",
+    "settle-unpaid",
+];
 
-pub async fn run(config: &Config, action: &str) -> Result<(), String> {
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return Err("admin requires an interactive terminal".into());
-    }
-    let command = command(action, ask)?;
+/// Has the running relay carry out `action`. A command line ends up in process lists and shell histories, so what
+/// the `given` options do not say is read from the input.
+pub async fn run(config: &Config, action: &str, given: HashMap<String, String>) -> Result<(), Failed> {
+    let input = std::io::stdin();
+    let values = Values { given, asks: input.is_terminal(), input: input.lock() };
+    let command = values.command(action).map_err(|error| failed(Why::Input, error))?;
     let lists = matches!(command, Admin::Find(_) | Admin::Unknown);
     let answer = send(&config.paid.state_dir, &command, patience(&config.limits)).await?;
     if lists {
@@ -303,17 +488,20 @@ pub async fn run(config: &Config, action: &str) -> Result<(), String> {
 }
 
 pub async fn send(dir: &Path, command: &Admin, within: Duration) -> Reply {
-    let data = serde_json::to_vec(command).map_err(|e| e.to_string())?;
+    let data = serde_json::to_vec(command).map_err(|e| failed(Why::Input, e.to_string()))?;
+    let connect = UnixStream::connect(dir.join(SOCKET)).await;
+    let mut socket = connect.map_err(|e| {
+        failed(Why::Unreachable, format!("no relay can be reached at its administration socket ({e})"))
+    })?;
     let exchange = async {
-        let mut socket = UnixStream::connect(dir.join(SOCKET)).await?;
-        socket.write_all(&data).await?;
-        socket.shutdown().await?;
-        Ok::<_, std::io::Error>(read::<Reply>(&mut socket, REPLY_MAX).await)
+        socket.write_all(&data).await.map_err(|e| e.to_string())?;
+        socket.shutdown().await.map_err(|e| e.to_string())?;
+        read::<Reply>(&mut socket, REPLY_MAX).await
     };
-    timeout(within, exchange)
-        .await
-        .map_err(|_| "the relay did not answer in time")?
-        .map_err(|e| format!("the relay's administration socket is unavailable ({e})"))??
+    let reply = timeout(within, exchange).await.map_err(|_| "it takes too long".to_owned()).flatten();
+    reply.map_err(|e| {
+        failed(Why::Unstored, format!("the relay gave no answer ({e}), so the change may still take effect"))
+    })?
 }
 #[cfg(test)]
 mod tests {
@@ -332,7 +520,7 @@ mod tests {
         let relay = lab.relay(Node::default());
         let (holder, other) = (Signer::new(1), Signer::new(2));
         for signer in [&holder, &other] {
-            relay.update(&signer.public(), |_, _| Ok(pass(&[HOST, "1.1.1.1"]))).unwrap();
+            relay.update(&signer.public(), |_, _| Ok(pass(&[HOST, "1.1.1.1"]))).await.unwrap();
         }
         let named = |pass: &Signer| (pass.public(), HOST.to_owned());
         let (key, host) = named(&holder);
@@ -370,12 +558,14 @@ mod tests {
         let relay = lab.relay(Node::default());
         let holder = Signer::new(1);
         let (key, host) = (holder.public(), HOST.to_owned());
-        relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
+        relay.update(&key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
         // The next replacement of passes.json cannot be made.
         let blocker = lab.state("passes.json.new");
         fs::create_dir(&blocker).unwrap();
         let remove = Admin::Remove { pass: key.clone(), host: host.clone() };
-        assert!(relay.administer(remove.clone()).await.unwrap_err().contains("is refused from now on"));
+        assert!(
+            relay.administer(remove.clone()).await.unwrap_err().message.contains("is refused from now on")
+        );
         let allowed = || held(&relay.state).allowed(&key, HOST, NOW);
         assert_eq!(allowed(), Err(crate::auth::Refusal::Destination));
         assert_eq!(relay.administer(Admin::Find(host.clone())).await, Ok(vec![]));
@@ -410,7 +600,7 @@ mod tests {
         };
         // While the node knows the invoice, its answer decides.
         assert!(relay.administer(settle(0, Some(NOW - 5))).await.is_err());
-        let stands = |n: usize| held(&relay.state).book[&keys[n]].pending.is_some();
+        let stands = |n: usize| held(&relay.state).records.passes[&keys[n]].pending.is_some();
         relay.invoices.answers(Err(InvoiceError::Missing));
         relay.reconcile_once().await.unwrap();
         for buy in [true, false] {
@@ -439,13 +629,12 @@ mod tests {
         for now in [NOW, until] {
             lab.world.now.store(now, Relaxed);
             let error = relay.administer(settle(1, None)).await.unwrap_err();
-            assert!(error.contains(&until.to_string()) && stands(1), "{error}");
+            assert!(error.message.contains(&until.to_string()) && stands(1), "{error:?}");
         }
         lab.world.now.store(until + 1, Relaxed);
         relay.administer(settle(1, None)).await.unwrap();
-        assert!(relay.administer(settle(1, None)).await.is_err());
         // Who still wanted to ask the node about it need not any more.
-        assert!(relay.settle(&keys[1], &quote(1)).await.unwrap().pending.is_none());
+        assert!(relay.settle(&keys[1], &quote(1), None).await.unwrap().pending.is_none());
         assert_eq!(relay.administer(Admin::Unknown).await, Ok(vec![]));
         let paid = relay.purchase(&keys[0], false, VISITOR).await.unwrap().1;
         assert_eq!(
@@ -458,7 +647,7 @@ mod tests {
         relay.invoices.answers(Ok(None));
         assert_eq!(relay.purchase(&keys[1], true, VISITOR).await.unwrap().0, 402);
         let again = Pass { pending: Some(quote(0)), ..Pass::default() };
-        let again = relay.update(&Signer::new(3).public(), |_, _| Ok(again));
+        let again = relay.update(&Signer::new(3).public(), |_, _| Ok(again)).await;
         assert!(again.is_err());
     }
 
@@ -490,7 +679,7 @@ mod tests {
         let (swept, by_hand) = tokio::join!(sweep, by_hand);
         assert!(swept.is_ok() && by_hand.is_err());
         let state = held(&relay.state);
-        assert!(state.missing.is_empty() && state.book[&key].active(relay.now()));
+        assert!(state.records.missing.is_empty() && state.records.passes[&key].active(relay.now()));
     }
 
     #[tokio::test]
@@ -498,14 +687,13 @@ mod tests {
         let lab = Lab::new();
         let relay = lab.relay(Node::default());
         let key = Signer::new(1).public();
-        relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
+        relay.update(&key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
         let listener = listener(&lab.config.paid.state_dir).unwrap();
         let commands = async {
+            // One value on each line of the input, in the order of the guide.
             let answers = |action: &'static str| {
-                let key = key.clone();
-                command(action, move |question| {
-                    Ok(if question.contains("key") { key.clone() } else { HOST.into() })
-                })
+                let input = format!("{}\n", if action == "revoke" { &key } else { HOST });
+                Values { given: HashMap::new(), input: input.as_bytes(), asks: false }.command(action)
             };
             let send = async |command: Admin| {
                 send(&lab.config.paid.state_dir, &command, Duration::from_secs(5)).await
@@ -521,5 +709,114 @@ mod tests {
         };
         tokio::select! { _ = commands => {}, _ = relay.admin(listener) => {} }
         assert_eq!(relay.purchase(&key, false, VISITOR).await.unwrap().1["status"], "revoked");
+    }
+    #[test]
+    fn values_come_from_options_or_from_the_input_and_nothing_is_left_over() {
+        let (key, hash) = (Signer::new(1).public(), "ab".repeat(32));
+        let command = |action: &str, given: &[(&str, &str)], input: &str| {
+            let given = given.iter().map(|(option, value)| (option.to_string(), value.to_string())).collect();
+            let values = Values { given, input: input.as_bytes(), asks: false };
+            values.command(action).map(|command| serde_json::to_value(command).unwrap())
+        };
+        let wanted = serde_json::json!({"Give": {"pass": key, "hash": hash, "until": 7}});
+        let given = [("--until", "7"), ("--key", key.as_str()), ("--hash", hash.as_str())];
+        assert_eq!(command("give", &given, ""), Ok(wanted.clone()));
+        assert_eq!(command("give", &[], &format!("{key}\n{hash}\n7\n")), Ok(wanted.clone()));
+        assert_eq!(command("give", &given[..1], &format!("{key}\n{hash}")), Ok(wanted));
+        for (action, given, input, error) in [
+            ("give", &given[1..], "", "--until is missing"),
+            ("give", &given[1..], "soon\n", "no Unix time"),
+            ("revoke", &given[1..], "", "revoke takes no --hash"),
+            ("unblock", &[][..], "A.example\n", "no destination"),
+            ("delete", &[][..], "", "settle-unpaid"),
+        ] {
+            let said = command(action, given, input).unwrap_err();
+            assert!(said.contains(error), "{action}: {said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pass_given_by_hand_ends_when_it_was_said_and_its_invoice_buys_no_other() {
+        let mut lab = Lab::new();
+        lab.config.limits.total_connections = lab.config.limits.unauthenticated_connections + 2;
+        let relay = lab.relay(Node::default());
+        relay.reconcile_once().await.unwrap();
+        let signers = [1, 2, 3, 4, 5].map(Signer::new);
+        let keys = signers.each_ref().map(Signer::public);
+        let hashes = ["ab", "cd", "ef"].map(|pair| pair.repeat(32));
+        let give = |n: usize, hash: usize, until: u64| {
+            relay.administer(Admin::Give { pass: keys[n].clone(), hash: hashes[hash].clone(), until })
+        };
+        let why = |reply: Reply| reply.unwrap_err().why;
+        for until in [NOW, (NOW + 86400) * 1000] {
+            assert_eq!(why(give(0, 0, until).await), Why::Input);
+        }
+        // It is there, as often as it is asked for, and it is a pass like any other.
+        for _ in 0..2 {
+            give(0, 0, NOW + 86400).await.unwrap();
+        }
+        assert!(relay.action(&signers[0].control(&["record", HOST]), VISITOR).await.is_ok());
+        let status = async |n: usize| relay.purchase(&keys[n], true, VISITOR).await.unwrap().1;
+        assert_eq!(status(0).await["expires"], NOW + 86400);
+        // The invoice is spent, for this key and for others, and so is the key.
+        assert_eq!(why(give(1, 0, NOW + 86400).await), Why::Refused);
+        assert_eq!(why(give(0, 1, NOW + 2 * 86400).await), Why::Refused);
+        lab.world.now.store(NOW + 86400, Relaxed);
+        assert_eq!(status(0).await["status"], "expired");
+        assert_eq!(why(give(0, 2, NOW + 2 * 86400).await), Why::Refused);
+        lab.world.now.store(NOW, Relaxed);
+        relay.administer(Admin::Revoke(keys[0].clone())).await.unwrap();
+        assert_eq!(why(give(0, 0, NOW + 86400).await), Why::Refused);
+        // An open quote is settled and not given away.
+        assert_eq!(status(1).await["status"], "pending");
+        assert_eq!(why(give(1, 1, NOW + 86400).await), Why::OpenQuote);
+        assert_eq!(why(relay.administer(Admin::Revoke(keys[1].clone())).await), Why::OpenQuote);
+        // An open quote holds no place, so two more passes fill the two tunnels.
+        give(2, 1, NOW + 86400).await.unwrap();
+        give(3, 2, NOW + 86400).await.unwrap();
+        let hash = "12".repeat(32);
+        let more = Admin::Give { pass: keys[4].clone(), hash, until: NOW + 86400 };
+        assert_eq!(why(relay.administer(more).await), Why::Refused);
+        let last: crate::ledger::Newest =
+            load(&lab.config.paid.backup_dir.join("newest.json")).unwrap().unwrap();
+        assert!(last.passes[&keys[3]].active(NOW));
+    }
+
+    #[tokio::test]
+    async fn a_block_taken_back_is_no_lost_record() {
+        let lab = Lab::new();
+        let relay = lab.relay(Node::default());
+        let key = Signer::new(1).public();
+        relay.update(&key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
+        let ask = async |command: Admin| relay.administer(command).await.map_err(|failed| failed.why);
+        let unblock = || Admin::Unblock(HOST.into());
+        assert_eq!(ask(unblock()).await, Err(Why::UnknownDestination));
+        ask(Admin::Block(HOST.into())).await.unwrap();
+        relay.copy().await.unwrap();
+        assert!(held(&relay.state).allowed(&key, HOST, NOW).is_err());
+        ask(unblock()).await.unwrap();
+        assert!(held(&relay.state).allowed(&key, HOST, NOW).is_ok());
+        for host in [HOST, NO_BLOCK] {
+            assert_eq!(ask(Admin::Unblock(host.into())).await, Err(Why::UnknownDestination));
+        }
+        // Each other failure has a reason of its own, too.
+        let unknown = Signer::new(2).public();
+        for (command, why) in [
+            (Admin::Revoke(unknown.clone()), Why::UnknownKey),
+            (Admin::Remove { pass: unknown.clone(), host: HOST.into() }, Why::UnknownKey),
+            (Admin::Allow { pass: unknown, host: HOST.into() }, Why::UnknownKey),
+            (Admin::Remove { pass: key.clone(), host: "1.0.0.2".into() }, Why::UnknownDestination),
+            (Admin::Allow { pass: key.clone(), host: HOST.into() }, Why::UnknownDestination),
+            (Admin::Settle { hash: "ab".repeat(32), paid_at: None }, Why::UnknownKey),
+        ] {
+            assert_eq!(ask(command).await, Err(why));
+        }
+        drop(relay);
+        // The copies still hold the block, and an earlier version reads any empty list as a lost one.
+        let blocked: BTreeSet<String> = load(&lab.state("blocked.json")).unwrap().unwrap();
+        assert!(!blocked.is_empty() && !blocked.contains(HOST));
+        assert_eq!(crate::ledger::lost(&lab.config.paid), Ok(false));
+        let nobody = send(&lab.config.paid.state_dir, &unblock(), Duration::from_secs(5)).await;
+        assert_eq!(nobody.unwrap_err().why, Why::Unreachable);
     }
 }

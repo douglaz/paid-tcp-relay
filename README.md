@@ -47,7 +47,7 @@ result/bin/paid-tcp-relay check-config --config paid.toml
 result/bin/paid-tcp-relay serve --config paid.toml
 ```
 
-`nix build .#paid-tcp-relay-static` makes a static x86_64 Linux binary.
+`nix build .#paid-tcp-relay-static` makes a static x86_64 Linux binary, and `nix build .#image` a container image of it.
 **[`docs/operating-the-relay.md`](./docs/operating-the-relay.md)** covers setup, configuration, operator
 commands, backup and going back to the version before it. [`packaging/`](./packaging/) has a
 configuration to start from.
