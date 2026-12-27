@@ -354,7 +354,9 @@ async fn the_checks_run_in_their_order_and_nothing_is_dialed_before_the_last() {
     let (server, mut client) = sockets(&lab.config, 4096).await;
     let answer = async {
         authorize(&mut client, &holder, HOST, 443).await;
-        next(&mut client).await.unwrap()["reason"].take()
+        let reason = next(&mut client).await.unwrap()["reason"].take();
+        drop(client);
+        reason
     };
     assert_eq!(
         tokio::join!(answer, relay.tunnel(server, HOST, "22", places(&relay))).0,
@@ -372,7 +374,9 @@ async fn the_checks_run_in_their_order_and_nothing_is_dialed_before_the_last() {
                 text = text.replacen('{', r#"{"kind":22242,"#, 1);
             }
             client.send(Message::text(text)).await.unwrap();
-            next(&mut client).await.unwrap()["reason"].take()
+            let reason = next(&mut client).await.unwrap()["reason"].take();
+            drop(client);
+            reason
         };
         assert_eq!(tokio::join!(answer, relay.tunnel(server, HOST, "22", places(&relay))).0, wanted.reason());
     }
@@ -418,8 +422,10 @@ async fn the_lookup_takes_nothing_from_the_time_of_the_dial() {
     let relay = lab.relay(Node::default());
     let holder = Signer::new(1);
     relay.update(&holder.public(), |_, _| Ok(pass(&["slow.example"]))).await.unwrap();
-    let (server, mut client) = sockets(&lab.config, 4096).await;
+    let (server, client) = sockets(&lab.config, 4096).await;
     let client = async {
+        // Gone when this ends, so that the relay waits for no Close.
+        let mut client = client;
         authorize(&mut client, &holder, "slow.example", 22).await;
         slow.asked(2).await;
         advance(timing().dns_timeout - brief).await;
@@ -484,7 +490,9 @@ async fn the_first_fragment_of_a_message_before_ok_ends_the_connection() {
                     Some(frame) => client.send(frame.clone()).await.unwrap(),
                     None => client.get_mut().write_all(&huge(header)).await.unwrap(),
                 }
-                next(&mut client).await
+                let seen = next(&mut client).await;
+                drop(client);
+                seen
             };
             let (seen, ()) = tokio::join!(client, relay.tunnel(server, host, "22", places(&relay)));
             assert_eq!(seen, Err((1002, String::new())), "{moment:?} {frame:?}");
@@ -500,7 +508,9 @@ async fn the_first_fragment_of_a_message_before_ok_ends_the_connection() {
         let client = async {
             next(&mut client).await.unwrap();
             client.get_mut().write_all(bytes).await.unwrap();
-            next(&mut client).await
+            let seen = next(&mut client).await;
+            drop(client);
+            seen
         };
         let (seen, ()) = tokio::join!(client, relay.tunnel(server, HOST, "22", places(&relay)));
         assert_eq!(seen, Err((code, String::new())));

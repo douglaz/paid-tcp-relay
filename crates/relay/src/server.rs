@@ -114,7 +114,7 @@ impl<B: Invoices> Relay<B> {
         let parts: Vec<&str> = path.split('/').collect();
         match parts[..] {
             ["", "v2", "tcp", host, port] => self.tunnel(ws, host, port, (permit, guest)).await,
-            _ => net::close(&mut ws, 1008, "", self.limits.send_timeout).await,
+            _ => net::close(&mut ws, (1008, ""), false, &self.usage.flow(), self.limits.send_timeout).await,
         }
     }
 
@@ -155,7 +155,7 @@ impl<B: Invoices> Relay<B> {
         let mut ws = tokio_tungstenite::accept_hdr_async_with_config(Watched::new(whole), callback, config)
             .await
             .ok()?;
-        ws.get_mut().watch();
+        ws.get_mut().watch(&self.limits);
         Some((ws, path.into_inner().unwrap_or_default()))
     }
 }

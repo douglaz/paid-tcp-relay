@@ -168,6 +168,13 @@ your own it follows a smaller number of tunnels by itself. The closer it is to t
 sell and the fewer tunnels one pass can count on beyond its first. An invoice that nobody pays holds its place for
 `invoice_lifetime`.
 
+`session_bytes_per_second` is for one connection, both directions together, and `total_bytes_per_second` for all of
+them. A WebSocket frame smaller than `message_min_bytes`, such as a ping or an empty message, costs that much, and
+so does a smaller piece from a destination. The directions of a tunnel do not wait for each other, but a write that
+makes no progress for `write_stall` ends the tunnel. After a Close the relay waits up to `send_timeout` for the
+client's own, so that the client learns the reason. When the clock is set forward, the tunnels of a pass that has
+expired by it end within `clock_poll`.
+
 ## Watch it
 
 `paid-tcp-relay health --config paid.toml --probe live` succeeds while the process answers, and `--probe ready`

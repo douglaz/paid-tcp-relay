@@ -391,17 +391,20 @@ pub async fn relay_socket(config: &Config, io: Box<dyn Io>) -> Ws {
     let mut ws =
         WebSocketStream::from_raw_socket(Watched::new(io), Role::Server, Some(ws_config(&config.limits)))
             .await;
-    ws.get_mut().watch();
+    ws.get_mut().watch(&config.limits);
     ws
 }
 
-/// The next text frame, or the code and reason of the Close.
+/// The next text frame, or the code and reason of the Close, which it answers.
 pub async fn next<S: Io>(ws: &mut WebSocketStream<S>) -> Result<Value, (u16, String)> {
     loop {
         match ws.next().await.expect("an ending without a Close").unwrap() {
             Message::Text(text) => return Ok(serde_json::from_str(&text).unwrap()),
-            Message::Close(Some(close)) => return Err((close.code.into(), close.reason.to_string())),
-            Message::Close(None) => return Err((1005, String::new())),
+            Message::Close(close) => {
+                let _ = ws.flush().await;
+                let close = close.map(|close| (close.code.into(), close.reason.to_string()));
+                return Err(close.unwrap_or((1005, String::new())));
+            }
             Message::Ping(_) | Message::Pong(_) => {}
             other => panic!("unexpected {other:?}"),
         }

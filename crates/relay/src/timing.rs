@@ -74,12 +74,15 @@ pub struct Limits {
     pub visitor_entries: usize,
     pub paced_destinations: usize,
     pub message_max_bytes: usize,
+    pub message_min_bytes: usize,
     pub session_bytes_per_second: usize,
     pub total_bytes_per_second: usize,
     #[serde(deserialize_with = "duration")]
     pub write_stall: Duration,
     #[serde(deserialize_with = "duration")]
     pub send_timeout: Duration,
+    #[serde(deserialize_with = "duration")]
+    pub clock_poll: Duration,
     #[serde(deserialize_with = "duration")]
     pub keepalive_idle: Duration,
     #[serde(deserialize_with = "duration")]

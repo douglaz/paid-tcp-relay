@@ -126,11 +126,13 @@ impl Usage {
             return Err(Refusal::Pace);
         }
         *sessions.entry(key.into()).or_default() += 1;
-        Ok(Session {
-            usage: self,
-            key: key.into(),
-            bandwidth: Bucket::new(self.limits.session_bytes_per_second),
-        })
+        Ok(Session { key: key.into(), flow: self.flow() })
+    }
+
+    /// The bandwidth of one connection.
+    pub fn flow(&self) -> Flow<'_> {
+        let bandwidth = tokio::sync::Mutex::new(Bucket::new(self.limits.session_bytes_per_second));
+        Flow { usage: self, bandwidth }
     }
 }
 
@@ -215,22 +217,27 @@ impl<K: Copy + Eq + Hash> Windows<K> {
 }
 
 pub struct Session<'a> {
-    usage: &'a Usage,
     key: String,
-    bandwidth: Bucket,
+    pub flow: Flow<'a>,
 }
-impl Session<'_> {
-    pub async fn transfer(&mut self, bytes: usize) {
+
+pub struct Flow<'a> {
+    usage: &'a Usage,
+    bandwidth: tokio::sync::Mutex<Bucket>,
+}
+impl Flow<'_> {
+    /// Waits until so many bytes may pass, in either direction.
+    pub async fn transfer(&self, bytes: usize) {
         // Wait for local capacity first, then join the FIFO for the shared bucket.
         // Only the head waits for shared capacity, including for a large frame.
-        self.bandwidth.take(bytes).await;
+        self.bandwidth.lock().await.take(bytes).await;
         self.usage.bandwidth.lock().await.take(bytes).await;
     }
 }
 
 impl Drop for Session<'_> {
     fn drop(&mut self) {
-        let mut sessions = held(&self.usage.sessions);
+        let mut sessions = held(&self.flow.usage.sessions);
         release(&mut sessions, &self.key);
     }
 }
@@ -377,15 +384,15 @@ mod tests {
     async fn a_small_waiter_cannot_overtake_a_large_frame() {
         let usage = usage();
         usage.bandwidth.lock().await.available = 0.0;
-        let mut first = usage.session("large", []).unwrap();
-        let mut second = usage.session("small", []).unwrap();
-        let large = first.transfer(65536);
+        let first = usage.session("large", []).unwrap();
+        let second = usage.session("small", []).unwrap();
+        let large = first.flow.transfer(65536);
         tokio::pin!(large);
         tokio::select! { biased;
             _ = &mut large => panic!("empty aggregate bucket"),
             _ = std::future::ready(()) => {}
         }
-        let small = second.transfer(1024);
+        let small = second.flow.transfer(1024);
         tokio::pin!(small);
         tokio::select! { biased;
             _ = &mut small => panic!("small waiter passed the large frame"),
@@ -397,21 +404,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn both_bandwidth_buckets_charge_data() {
         let usage = usage();
-        let mut session = usage.session("first", []).unwrap();
+        let session = usage.session("first", []).unwrap();
         let start = Instant::now();
         let frame = 16384;
         for _ in 0..defaults().session_bytes_per_second * 2 / frame {
-            session.transfer(frame).await;
+            session.flow.transfer(frame).await;
         }
         assert!(Instant::now() - start >= Duration::from_secs(1));
         drop(session);
         let tunnels = defaults().tunnels();
         let keys = (0..tunnels).map(|i| i.to_string()).collect::<Vec<_>>();
-        let mut sessions: Vec<_> = keys.iter().map(|key| usage.session(key, []).unwrap()).collect();
+        let sessions: Vec<_> = keys.iter().map(|key| usage.session(key, []).unwrap()).collect();
         let start = Instant::now();
         for i in 0..defaults().total_bytes_per_second * 2 / frame {
             let index = i % sessions.len();
-            sessions[index].transfer(frame).await;
+            sessions[index].flow.transfer(frame).await;
         }
         assert!(Instant::now() - start >= Duration::from_secs(1));
     }

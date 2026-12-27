@@ -2,6 +2,7 @@
 
 use crate::{
     auth,
+    limits::Flow,
     timing::{Limits, timing},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -13,7 +14,7 @@ use std::{
     task::{Context, Poll, ready},
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_rustls::rustls::{
     self, RootCertStore, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
@@ -54,21 +55,44 @@ pub struct Watched<S> {
     payload: u64,
     pub messages: usize,
     pub binary: bool,
+    /// Whether a Close has begun.
+    closing: bool,
+    /// What a smaller frame costs of the bandwidth.
+    pub least: usize,
+    /// What all frames cost whose header is here.
+    pub cost: usize,
     /// How many bytes the stream has taken from the library to send.
     pub taken: u64,
 }
 
 impl<S> Watched<S> {
     pub fn new(inner: S) -> Self {
-        Self { inner, watching: false, header: Vec::new(), payload: 0, messages: 0, binary: false, taken: 0 }
+        Self {
+            inner,
+            watching: false,
+            header: Vec::new(),
+            payload: 0,
+            messages: 0,
+            binary: false,
+            closing: false,
+            least: 0,
+            cost: 0,
+            taken: 0,
+        }
     }
 
-    pub fn watch(&mut self) {
+    pub fn watch(&mut self, limits: &Limits) {
         self.watching = true;
+        self.least = limits.message_min_bytes;
+    }
+
+    /// Whether the client's Close is here to its last byte. Nothing counts after it.
+    fn closed(&self) -> bool {
+        self.closing && self.header.is_empty() && self.payload == 0
     }
 
     fn follow(&mut self, mut bytes: &[u8]) {
-        while !bytes.is_empty() {
+        while !bytes.is_empty() && !self.closed() {
             if self.payload > 0 {
                 let skipped = self.payload.min(bytes.len() as u64);
                 self.payload -= skipped;
@@ -82,6 +106,7 @@ impl<S> Watched<S> {
                 self.messages += 1;
                 self.binary |= first & 15 == 2;
             }
+            self.closing |= self.header.is_empty() && first & 15 == 8;
             self.header.push(*first);
             let Some(second) = self.header.get(1) else { continue };
             let extended = match second & 127 {
@@ -96,6 +121,7 @@ impl<S> Watched<S> {
                     _ => self.header[2..2 + extended].iter().fold(0, |n, byte| n << 8 | u64::from(*byte)),
                 };
                 self.header.clear();
+                self.cost = self.cost.saturating_add((self.payload as usize).max(self.least));
             }
         }
     }
@@ -198,24 +224,37 @@ pub async fn send_json(ws: &mut Ws, value: Value, within: Duration) -> bool {
     matches!(tokio::time::timeout(within, ws.send(Message::text(value.to_string()))).await, Ok(Ok(())))
 }
 
-pub async fn close(ws: &mut Ws, code: u16, reason: &'static str, within: Duration) {
+/// Sends a Close and waits for the client's own, so that the code and the reason arrive: a stream that is dropped
+/// with something unread can take back what was sent last. `instead` puts the Close in the place of a message that
+/// the library holds and of which the stream has taken nothing. That goes past the library, so that the message
+/// never goes out.
+pub async fn close(
+    ws: &mut Ws,
+    (code, reason): (u16, &'static str),
+    instead: bool,
+    flow: &Flow<'_>,
+    within: Duration,
+) {
     let frame = CloseFrame { code: code.into(), reason: reason.into() };
-    let _ = tokio::time::timeout(within, ws.send(Message::Close(Some(frame)))).await;
-}
-
-/// Sends a Close in place of a message that the library holds and of which the stream has taken nothing. It goes
-/// past the library, which must not be used again, so that the message never goes out.
-pub async fn close_instead(ws: &mut Ws, code: u16, reason: &'static str, within: Duration) {
-    let mut frame = Vec::new();
-    if Frame::close(Some(CloseFrame { code: code.into(), reason: reason.into() })).format(&mut frame).is_ok()
-    {
-        let stream = ws.get_mut();
-        let _ = tokio::time::timeout(within, async {
-            stream.write_all(&frame).await?;
-            stream.flush().await
-        })
-        .await;
-    }
+    let _ = tokio::time::timeout(within, async {
+        if instead {
+            let mut bytes = Vec::new();
+            Frame::close(Some(frame)).format(&mut bytes)?;
+            ws.get_mut().write_all(&bytes).await?;
+            ws.get_mut().flush().await?;
+        } else {
+            ws.send(Message::Close(Some(frame))).await?;
+        }
+        let mut rest = [0; 4096];
+        while !ws.get_ref().closed() {
+            match ws.get_mut().read(&mut rest).await? {
+                0 => break,
+                read => flow.transfer(read.max(ws.get_ref().least)).await,
+            }
+        }
+        Ok::<_, Error>(())
+    })
+    .await;
 }
 
 // The provider without a post-quantum key exchange, for its light build. What a tunnel carries has an
