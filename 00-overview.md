@@ -35,8 +35,11 @@ a consumer may run one on the same host and under the same operator — and is a
 that, in full (`CONTEXT.md`).
 
 **OVR-5** Nothing in this set says what is built. An implementation's status, roadmap and
-defects are recorded in that implementation's repository against the identifiers here. A
-requirement no implementation satisfies is still a requirement.
+defects are recorded with that implementation, against the identifiers here. A
+requirement no implementation satisfies is still a requirement. The repository that holds this set
+may also hold an implementation. That one has no standing the others lack: its code, its limits and its
+operating instructions are not part of this set, and where it differs from a requirement, the
+requirement stands.
 
 **OVR-6** Every surface a second implementation must match — the WebSocket URL grammar, the
 three handshake frames, the refusal reasons and close codes, the control exchange, and what a pass

@@ -1,6 +1,6 @@
 # paid-tcp-relay
 
-The specification of one product: an authenticated WebSocket-to-TCP relay whose access is
+The specification of one product, and a program that implements it: an authenticated WebSocket-to-TCP relay whose access is
 bought, not granted. A browser cannot open a TCP socket, so anything that reaches a machine
 over SSH from a browser needs a bridge; this is that bridge, made defensible by paid,
 key-bound, destination-recorded, paced, revocable passes rather than by an account.
@@ -11,8 +11,8 @@ cite it today: [Farseed](https://github.com/douglaz/farseed-spec) (formerly tau-
 reaches the machines it provisions through it, and
 [lnrent](https://github.com/douglaz/lnrent-spec), whose Buyers reach rented units through it.
 
-**Specification only.** No implementation lives here. An implementation records its own status
-and defects in its own repository, against the identifiers here.
+The repository also holds one implementation, the program in [`crates/relay/`](./crates/relay/). The
+numbered documents are the specification, and they decide where the two differ (`OVR-5`).
 
 ## Start here
 
@@ -36,6 +36,21 @@ answers, and
 [`bundle/timing.toml`](./bundle/timing.toml) holds every decided cadence and cap by name.
 [`formal/`](./formal/) holds a Lean 4 model of the signed events, the connection state machine, the
 destination policy and pacing; the prose here is authoritative.
+
+## Run a relay
+
+`paid-tcp-relay` is a single program that sells passes over Lightning and carries the tunnels:
+
+```sh
+nix build .#paid-tcp-relay
+result/bin/paid-tcp-relay check-config --config paid.toml
+result/bin/paid-tcp-relay serve --config paid.toml
+```
+
+`nix build .#paid-tcp-relay-static` makes a static x86_64 Linux binary.
+**[`docs/operating-the-relay.md`](./docs/operating-the-relay.md)** covers setup, configuration, operator
+commands, backup and going back to the version before it. [`packaging/`](./packaging/) has a
+configuration to start from.
 
 ## Decisions
 
@@ -76,9 +91,12 @@ says) and timing (every cited figure defined, positive and equal in `formal/`). 
 program is [`crates/spec-gates/`](./crates/spec-gates/); its tests check the gates themselves, and
 the fixtures against the rules they exercise.
 
+`nix develop --command cargo test --locked --workspace` tests the gates and the relay. The relay's tests load
+every fixture and need no network and no privilege.
+
 `.github/workflows/gates.yml` runs the gates and the tests, and then breaks a scratch copy on purpose,
 once per gate, to prove each gate can fail. Its `formal` job builds the Lean companion, replays the
-proofs in the kernel and proves that a `sorry` fails the build.
+proofs in the kernel and proves that a `sorry` fails the build. Its `relay` job builds both packages.
 
 ## Requirement conventions
 

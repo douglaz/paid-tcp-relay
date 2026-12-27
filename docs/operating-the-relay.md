@@ -1,0 +1,252 @@
+# Operating the relay
+
+`paid-tcp-relay` is the relay of this specification as one program ([`crates/relay/`](../crates/relay/)).
+It serves the tunnels of `/v2/` and the purchases of `/pass` and nothing else. The numbered documents
+decide what it does on the wire. This page is about running it.
+
+- [What it needs](#what-it-needs) · [Build](#build) · [Set up](#set-up) · [Configuration](#configuration)
+- [Watch it](#watch-it) · [Operator commands](#operator-commands) · [Payments that need a decision](#payments-that-need-a-decision)
+- [Backup and restore](#backup-and-restore) · [Going back to the earlier version](#going-back-to-the-earlier-version)
+
+## What it needs
+
+- **A DNS name and a certificate that browsers trust** for it (`OPR-8`). The program terminates TLS itself.
+- **An LND node** that makes the invoices, reached over gRPC with a pinned certificate.
+- **A validating resolver** on `127.0.0.1:1053`, TCP. The program asks no other one (`DST-5`).
+- **Two private directories**, one for the state and one for its copies, best on separate volumes.
+- **An inventory** of the addresses that are the relay's own or belong to its environment (`DST-4`).
+
+One process serves one origin. A second one on the same state directory refuses to start.
+
+## Build
+
+```sh
+nix build .#paid-tcp-relay          # for this machine
+nix build .#paid-tcp-relay-static   # x86_64 Linux, with no shared libraries
+```
+
+Both leave the program at `result/bin/paid-tcp-relay`. `paid-tcp-relay licenses` prints the licence texts of
+everything linked into it.
+
+## Set up
+
+1. Create a user for the relay. Give it a state directory and a copy directory, both with mode 0700.
+2. Write `paid.toml` from [`packaging/paid.toml.example`](../packaging/paid.toml.example), with
+   `sales_enabled = false`.
+3. Provide the files it names: certificate and key, inventory, node certificate and macaroon. A secret has
+   mode 0600, or belongs to root and the relay's group with mode 0440.
+4. Start the resolver with [`packaging/unbound.conf`](../packaging/unbound.conf) or a like configuration.
+   It must validate DNSSEC, return private addresses unchanged, and log no question.
+5. Run `paid-tcp-relay check-config --config paid.toml`. It names what is missing or unusable.
+6. Run `paid-tcp-relay serve --config paid.toml`.
+   [`packaging/paid-tcp-relay.service`](../packaging/paid-tcp-relay.service) does it under systemd.
+7. When `paid-tcp-relay health --config paid.toml --probe ready` succeeds and shows `"lnd":"verified"`, set
+   `sales_enabled = true` and start it again.
+
+Every change of `paid.toml` takes a restart. A restart ends the open tunnels, and for one whole pacing window
+afterwards no tunnel starts, because the program does not store what it dialed before (`DST-3`).
+
+### The Lightning node
+
+Make a macaroon that allows these methods and no others:
+
+```sh
+lncli bakemacaroon uri:/lnrpc.Lightning/AddInvoice uri:/lnrpc.Lightning/LookupInvoice \
+  uri:/lnrpc.Lightning/GetInfo
+```
+
+`certificate_file` holds the exact certificate the node presents, and `expected_node_pubkey` the node's
+identity. The program checks both before it asks for an invoice. It stops when another node answers. When the
+node changes its certificate, replace the file and start the relay again.
+
+Keep `gc-canceled-invoices-on-startup` and `gc-canceled-invoices-on-the-fly` off at the node. A quote ends
+unpaid only when the node still reports its invoice as cancelled (`PAS-11`).
+
+While the node does not answer, tunnels go on and sales pause.
+
+### The inventory
+
+`inventory_file` is JSON. `valid_until` is in Unix seconds, `own` lists single addresses and `environment`
+lists ranges:
+
+```json
+{
+  "valid_until": 1790000000,
+  "own": ["198.51.100.7", "2001:db8::7"],
+  "environment": ["10.0.0.0/8", "fd00::/8"]
+}
+```
+
+List every address of the workload, the node, the service and the public front in `own`, and the pod and
+service pools, the control plane and shared services in `environment`. Neither may be empty. The program adds
+the addresses on its machine's own interfaces, which it lists again before each dial. Without a valid, current inventory
+it records and dials nothing. Replace the file by renaming a new one over it, before a change of addresses and
+before `valid_until`. The program reads it again without a restart.
+
+Metadata endpoints of the platform go into `metadata_endpoints`. The usual ones are built in.
+
+### The certificate
+
+`tls_cert` is the full chain and `tls_key` its key. The program checks the pair against the system's trust
+bundle, or the one `SSL_CERT_FILE` names. It reads a renewed pair without a restart, and keeps the last usable
+one until the new one is complete. In Kubernetes, mount both files from one projected volume.
+
+### In front of the relay
+
+With no front, leave `proxy_front_networks` empty. Behind a layer 4 front, list the front's networks there. The
+program then requires a PROXY v2 header from those addresses and accepts one from nobody else. The front must
+allow quiet connections and use TCP keepalive on its own side.
+
+Limit the traffic of the workload as well.
+[`egress-network-policy.yaml.example`](../packaging/egress-network-policy.yaml.example) and
+[`ingress-network-policy.yaml.example`](../packaging/ingress-network-policy.yaml.example) are starting points.
+
+No front, resolver, host or collector may keep a record of connections (`OPR-5`). Look at error logs too. The
+program itself writes no line about a connection.
+
+## Configuration
+
+`paid.toml` begins with the public origin and the listener:
+
+| Setting | Meaning |
+|---|---|
+| `url` | the public origin, `wss://` and a final slash, with no path |
+| `listen` | the address and port to serve on |
+| `tls_cert`, `tls_key` | the certificate chain and its key |
+
+`[paid]` holds what is sold and what it depends on:
+
+| Setting | Meaning |
+|---|---|
+| `operator` | the name holders see and sign in the terms (`OPR-3`) |
+| `price_sat`, `length_secs` | the price and the length of a pass; without `length_secs`, the specification's default |
+| `sales_enabled` | whether new passes are sold; passes already sold and open invoices go on either way |
+| `allowed_ports` | the ports a pass reaches, published in the offer (`DST-2`); port 53 is never one |
+| `metadata_endpoints` | more metadata addresses to refuse (`DST-4`) |
+| `proxy_front_networks` | the fronts that send PROXY v2 |
+| `state_dir`, `backup_dir` | the state and its copies |
+| `inventory_file` | the inventory |
+| `readiness_listen` | a loopback address for the health answers |
+| `lnd_host`, `lnd_port`, `lnd_tls_server_name` | the node's gRPC endpoint and the name in its certificate |
+| `lnd_service_range` | the range around `lnd_host`; no pass reaches any address in it |
+| `expected_node_pubkey`, `certificate_file`, `macaroon_file` | the node's identity, certificate and macaroon |
+
+`[limits]` changes limits that the specification does not name.
+[`crates/relay/limits.toml`](../crates/relay/limits.toml) lists them all with their defaults:
+
+```toml
+[limits]
+total_connections = 256
+```
+
+The figures the specification names come from [`bundle/timing.toml`](../bundle/timing.toml). They are part of
+the program, and no setting changes them (`OPR-7`).
+
+Every tunnel takes two sockets, so raise the limit of open files with `total_connections`.
+
+## Watch it
+
+`paid-tcp-relay health --config paid.toml --probe live` succeeds while the process answers, and `--probe ready`
+while it can serve tunnels. `readiness_listen` answers the same as `GET /healthz` and `GET /readyz`. Neither
+exists on the public listener.
+
+| Member | Good value | Otherwise |
+|---|---|---|
+| `ledger` | `ok` | the state could not be written: free the disk and start the relay again |
+| `inventory` | `current` | replace the inventory |
+| `interfaces` | `ok` | the machine's addresses cannot be listed: allow `AF_NETLINK` |
+| `tls` | `ok` | the new pair is unusable, or the certificate has expired |
+| `lnd` | `verified` | the node does not answer, or is another one |
+| `sales` | `open`, or `off` as configured | `paused` until the parts above are good |
+| `copies` | `ok` | `backup_dir` could not be written |
+| `missing_invoices` | `0` | see [Payments that need a decision](#payments-that-need-a-decision) |
+
+The node and the copies do not make the relay unready, so watch those members as well.
+
+## Operator commands
+
+Run these on the relay's machine, as its user, in a terminal. Each asks for what it needs, so that nothing ends
+up in a shell history. `Applied.` means that the running relay has the change and has stored it (`PAS-10`).
+
+```sh
+paid-tcp-relay admin --config paid.toml --action ACTION
+```
+
+| Action | Effect |
+|---|---|
+| `find` | lists the passes that hold a destination |
+| `revoke` | retires a pass and ends its tunnels; its key is answered `revoked` from then on (`PAS-9`) |
+| `remove` | takes one destination off one pass and ends its tunnels there (`PAS-9`); the pass cannot record it again |
+| `allow` | lets that pass record that destination again |
+| `block` | refuses a destination, name or address, to every pass and ends the tunnels to it |
+| `unknown` | lists quotes whose invoice the node does not know |
+| `settle-paid`, `settle-unpaid` | decides such a quote |
+
+`find` reads the passes. It cannot tell whether or when anyone connected.
+
+## Payments that need a decision
+
+The node can have no record of an invoice, for example after it was restored. The quote then stays, its buyer is
+answered `payment-unavailable`, and `missing_invoices` counts it (`PAS-11`). Decide each one:
+
+1. `--action unknown` lists the payment hash and the public key of each.
+2. Find out from the node's older data or the buyer's proof of payment whether it was paid, and when.
+3. `--action settle-paid` asks for the time of payment and starts the pass at that time. `--action settle-unpaid`
+   ends the quote, and the buyer can buy again.
+
+The relay takes a decision only while the node says that it does not know the invoice. Quotes that ended unpaid
+in this way are kept in `missing.json`, and `missing_invoices` goes on counting them.
+
+## Backup and restore
+
+The state directory holds these files:
+
+| File | Content |
+|---|---|
+| `passes.json` | the passes and the open quotes |
+| `blocked.json` | the blocked destinations |
+| `removed.json` | the destinations taken off single passes |
+| `missing.json` | the payment hashes of invoices the node did not know |
+
+The program writes copies to `backup_dir` at the interval and in the number `limits.toml` gives.
+`ledger-N.json` holds the passes and the blocks, and `removed-N.json` the removals, if there are any.
+`missing.json` is not copied. Keep the copies on another volume, and as private as the state. The holder has no
+copy of a pass: what is lost here is lost to its buyer.
+
+To restore:
+
+1. Stop the relay and keep the old state directory.
+2. Take the `ledger-N.json` with the highest number that is valid JSON.
+3. In a new directory with mode 0700, write its `passes` object to `passes.json` and its `blocked` array to
+   `blocked.json`. Copy `removed-N.json` with the same number, if there is one, to `removed.json`, and the old
+   `missing.json` if you have it. Give each mode 0600.
+4. Set `sales_enabled = false`, point `state_dir` to the new directory and start the relay.
+5. Compare with what happened after the copy was made. Repeat known revocations, removals and blocks. A quote made
+   after the copy is not known any more: a payment for it has to be settled with its buyer.
+6. Open sales again.
+
+The program refuses to start when the state lacks records that a copy holds. An empty volume therefore never
+replaces good copies. To begin again without the old records, move all the copies away first.
+
+## Going back to the earlier version
+
+This program takes over the state directory and the configuration of the paid relay that ran before it
+(`farseed-relay`), and that version still opens the files this one writes. To change in either direction, stop one,
+wait until it has ended, and start the other on the same `paid.toml`, `state_dir` and `backup_dir`. Keep a copy
+of the state directory from before the change.
+
+The commands `paid-admin` and `paid-health` still work here for one release, beside `admin` and `health`. The
+earlier program read no environment variable for the paid relay but `SSL_CERT_FILE`, which keeps its name.
+Settings of its allowlist mode are refused by name. Its public listener also answered `GET /healthz`. This one
+answers only on `readiness_listen`, so point probes there first.
+
+Before going back:
+
+1. Take `[limits]` and `metadata_endpoints` out of `paid.toml`, and give `length_secs` a value. The earlier version
+   requires the last and refuses the others.
+2. Note the content of `removed.json`. The earlier version does not read it. The destinations stay off their
+   passes, but a holder can record one again there. Block a destination that must stay refused.
+3. Leave `removed.json` and the `removed-N.json` files where they are. When this program runs again, it takes those
+   destinations off the passes once more.
+
+A quote decided by hand stays decided in both versions.
