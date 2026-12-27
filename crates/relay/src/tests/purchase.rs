@@ -373,6 +373,29 @@ async fn a_directory_set_aside_for_a_restore_does_not_start_again() {
 }
 
 #[tokio::test]
+async fn any_number_of_starts_without_a_copy_leaves_the_state_good() {
+    let lab = Lab::new();
+    let change = |relay: &Relay<Node>| {
+        relay.update(&Signer::new(1).public(), |_, _| Ok(pass(&[HOST]))).unwrap();
+        ledger::starts(&lab.config.paid.state_dir).unwrap().len()
+    };
+    assert!(lab.relay(Node::default()).changes_copied().await);
+    for _ in 0..2 * ledger::STARTS_KEPT {
+        vacated(&lab.config.paid.state_dir);
+        change(&lab.relay(Node::default()));
+    }
+    assert!(starts(&lab));
+    // With a copy that names the present start, the old ones go.
+    let relay = lab.relay(Node::default());
+    assert_eq!(change(&relay), 2 * ledger::STARTS_KEPT + 2);
+    assert!(relay.changes_copied().await);
+    assert_eq!(change(&relay), ledger::STARTS_KEPT);
+    assert!(relay.changes_copied().await);
+    drop(relay);
+    assert!(starts(&lab));
+}
+
+#[tokio::test]
 async fn a_stop_between_two_writes_never_blocks_the_start() {
     // Each of the writes in turn is the first that does not happen any more.
     for stopped in ["removed.json", "missing.json", "passes.json", STARTS, NEWEST] {

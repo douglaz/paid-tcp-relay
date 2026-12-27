@@ -76,9 +76,9 @@ pub const NEWEST: &str = "newest.json";
 /// older than the copy.
 pub const STARTS: &str = "starts.json";
 
-/// How many starts are kept. A state directory that started more often than this since the last `newest.json`
-/// has to be compared by hand.
-const STARTS_KEPT: usize = 256;
+/// How many starts are kept once `newest.json` names the present one. Until then all of them are, because the
+/// one it names is among them.
+pub const STARTS_KEPT: usize = 256;
 
 /// One start of the program. Two directories that come from one state differ from their next start on, however
 /// many changes each has seen.
@@ -101,7 +101,6 @@ pub fn start(starts: &mut Vec<Start>) -> Result<(), ()> {
     getrandom::fill(&mut id).map_err(|_| ())?;
     let number = starts.last().map_or(0, |last| last.number) + 1;
     starts.push(Start { id: HEXLOWER.encode(&id), number });
-    starts.drain(..starts.len().saturating_sub(STARTS_KEPT));
     Ok(())
 }
 

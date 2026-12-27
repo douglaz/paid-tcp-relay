@@ -207,6 +207,12 @@ struct Copied {
     quotes: BTreeSet<String>,
 }
 
+impl Operations {
+    pub fn copied_since_start(&self) -> bool {
+        held(&self.copied).number > 0
+    }
+}
+
 const READINESS_HEAD_LIMIT: usize = 1024;
 
 /// Asks a running relay how it is, for a service manager.

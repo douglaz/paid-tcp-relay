@@ -226,7 +226,7 @@ The state directory holds these files:
 | `blocked.json` | the blocked destinations |
 | `removed.json` | the destinations taken off single passes |
 | `missing.json` | the payment hashes of invoices the node did not know |
-| `starts.json` | a random mark for each of the last 256 starts of the program, and how many changes were stored by then |
+| `starts.json` | a random mark for each start of the program, at least the last 256, and how many changes were stored by then |
 
 The program writes two kinds of copies to `backup_dir`:
 
@@ -270,7 +270,8 @@ everything that happened after it was made:
 
 The program refuses to start when the state directory is older than `newest.json`, when it is one that was set aside for
 a restore and `newest.json` comes from the restored one, or when it lacks records that a copy holds. So such a directory
-or an empty volume never replaces good copies. To begin again without the old records, move all the copies away first.
+or an empty volume never replaces good copies. Do not start a directory that was set aside before the restored relay
+has written its first `newest.json` (`"copies":"ok"`): until then the two look the same. To begin again without the old records, move all the copies away first.
 
 ## Going back to the earlier version
 

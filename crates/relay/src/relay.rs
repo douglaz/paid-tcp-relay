@@ -218,6 +218,10 @@ impl<B: Invoices> Relay<B> {
         if let Some(start) = state.starts.last_mut() {
             start.number += 1;
         }
+        if self.operations.copied_since_start() {
+            let excess = state.starts.len().saturating_sub(ledger::STARTS_KEPT);
+            state.starts.drain(..excess);
+        }
         // The change stands without its number. Only a copy has to wait for that.
         let _ = self.store_number(state);
         state.changes.send_replace(());
