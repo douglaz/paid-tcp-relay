@@ -119,8 +119,9 @@ async fn another_node_stops_the_sales_and_nothing_that_was_sold() {
     assert_eq!(answer, json!({"ok": true}));
 
     *node.fault.lock().unwrap() = Fault::OtherIdentity;
-    *node.paid.lock().unwrap() = NOW as i64;
     while ask(3, &["status"]).await["reason"] != "sales-paused" {}
+    // Not before the relay has noticed, because a question to the right node may still be under way.
+    *node.paid.lock().unwrap() = NOW as i64;
     // What that node says about the second key's invoice does not count, and it makes none.
     for operation in [&["status"][..], &["buy", &terms]] {
         assert_eq!(ask(2, operation).await["reason"], "payment-unavailable");
