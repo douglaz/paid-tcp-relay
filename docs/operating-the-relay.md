@@ -22,12 +22,27 @@ One process serves one origin. A second one on the same state directory refuses 
 ## Build
 
 ```sh
-nix build .#paid-tcp-relay          # for this machine
-nix build .#paid-tcp-relay-static   # x86_64 Linux, with no shared libraries
+nix build .#paid-tcp-relay          # x86_64 Linux
+nix build .#paid-tcp-relay-static   # the same, with no shared libraries
+nix build .#image                   # that one as a container image
 ```
 
-Both leave the program at `result/bin/paid-tcp-relay`. `paid-tcp-relay licenses` prints the licence texts of
+The first two leave the program at `result/bin/paid-tcp-relay`. `paid-tcp-relay licenses` prints the licence texts of
 everything linked into it.
+
+### In a container
+
+`docker load < result` loads the image. It holds the static program, the licence texts under `/licenses`, and the
+certificate authorities of Mozilla's list (MPL-2.0), against which the program checks its own certificate at each
+start. There is no shell. It serves with `paid.toml` in `/etc/paid-tcp-relay` as user and group 65532, needs no
+capability, and runs on a read-only root:
+
+- Mount `paid.toml` and the files it names at `/etc/paid-tcp-relay`, read-only, and the secrets with mode 0600 for
+  that user.
+- Mount a volume each for `state_dir` and `backup_dir`, owned by that user and with mode 0700.
+- Let it share its network with the resolver, which it asks on its own loopback address. The health answers are on
+  that address too: `docker exec NAME /bin/paid-tcp-relay health --config paid.toml --probe ready`.
+- Listen on a port above 1023, and give it longer than `stop_timeout` to stop.
 
 ## Set up
 
