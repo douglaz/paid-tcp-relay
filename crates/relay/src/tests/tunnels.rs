@@ -155,13 +155,24 @@ async fn a_request_names_this_relay_in_any_spelling_and_no_other() {
     for (url, own, others) in [
         (
             "wss://relay.example/",
-            &["relay.example", "Relay.EXAMPLE", "relay.example:443", "relay.example:"][..],
+            &[
+                "relay.example",
+                "Relay.EXAMPLE",
+                "relay.example:443",
+                "relay.example:",
+                "%72elay%2eEXAMPLE",
+                "relay%2Eexample:443",
+            ][..],
             &[
                 "other.example",
                 "relay.example.",
                 "relay.example:8443",
                 "relay.example:x",
                 "u@relay.example",
+                "relay.example%3A443",
+                "relay.example:%3443",
+                "relay%252eexample",
+                "relay.example%",
                 "",
             ][..],
         ),
@@ -187,22 +198,36 @@ async fn a_request_names_this_relay_in_any_spelling_and_no_other() {
                 assert_eq!(&head[9..12], if ours { "200" } else { "403" }, "{line}");
                 assert_eq!(body == r#"{"status":"refused"}"#, !ours, "{line} {body}");
             }
-            let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
-                           Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
-            let mut stream = served.tls().await;
-            let request = format!("GET /v2/tcp/8.8.8.8/22 HTTP/1.1\r\n{line}{upgrade}\r\n");
-            stream.write_all(request.as_bytes()).await.unwrap();
-            let (mut reply, frame) = (Vec::new(), |reply: &[u8]| {
-                reply
-                    .windows(4)
-                    .position(|end| end == b"\r\n\r\n")
-                    .and_then(|end| reply.get(end + 4).copied())
-            });
-            while frame(&reply).is_none() {
-                assert_ne!(stream.read_buf(&mut reply).await.unwrap(), 0);
-            }
             // The first frame is the challenge, a text, or a Close.
-            assert_eq!(frame(&reply), Some(if ours { 0x81 } else { 0x88 }), "{line}");
+            assert_eq!(first_frame(&served, &line).await, Some(if ours { 0x81 } else { 0x88 }), "{line}");
+        }
+        // A head that not everybody reads alike is refused, although it names this relay.
+        for line in
+            ["Host : {}", "Host: {}\r\nX : y", "Host: {}\r\nX: \u{e9}", "Host: {}\r\n X: y", "Host: {}\r\nX"]
+        {
+            let line = line.replace("{}", own[0]) + "\r\n";
+            let (head, body) = served.request(&format!("GET /pass HTTP/1.1\r\n{line}\r\n")).await;
+            assert_eq!((&head[9..12], body.as_str()), ("403", r#"{"status":"refused"}"#), "{line}");
+            assert_ne!(first_frame(&served, &line).await, Some(0x81), "{line}");
+        }
+    }
+}
+
+/// The first byte after the answer to an upgrade with these headers, if there is an upgrade.
+async fn first_frame(served: &Served<'_>, headers: &str) -> Option<u8> {
+    let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    let mut stream = served.tls().await;
+    let request = format!("GET /v2/tcp/8.8.8.8/22 HTTP/1.1\r\n{headers}{upgrade}\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = Vec::new();
+    loop {
+        let end = reply.windows(4).position(|end| end == b"\r\n\r\n");
+        if let Some(byte) = end.and_then(|end| reply.get(end + 4)) {
+            return Some(*byte);
+        }
+        if stream.read_buf(&mut reply).await.unwrap_or(0) == 0 {
+            return None;
         }
     }
 }

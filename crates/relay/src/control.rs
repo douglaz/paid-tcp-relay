@@ -10,6 +10,7 @@ use crate::{
     settings,
     timing::timing,
 };
+use data_encoding::HEXLOWER_PERMISSIVE;
 use serde_json::{Value, json};
 use std::{net::IpAddr, sync::Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -208,9 +209,9 @@ impl<B: Invoices> Relay<B> {
     /// Answers a `POST /pass` whose request head, and perhaps more, has been read.
     async fn post(&self, stream: &mut impl Io, head: &[u8], visitor: IpAddr) -> Answer {
         let end = head.windows(4).position(|w| w == b"\r\n\r\n").ok_or(())? + 4;
-        let headers = std::str::from_utf8(&head[..end]).map_err(|_| ())?;
-        let length = only_field(headers, "content-length").ok_or(())?;
-        if fields(headers, "transfer-encoding").next().is_some()
+        let fields = fields(head).ok_or(())?;
+        let length = only_field(&fields, "content-length").ok_or(())?;
+        if fields.iter().any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
             || !length.bytes().all(|digit| digit.is_ascii_digit())
         {
             return Err(());
@@ -227,7 +228,8 @@ impl<B: Invoices> Relay<B> {
     }
 
     /// Whether a request names this relay as its host. Authorities compare as WHATWG serializes them
-    /// (`WIR-4`): in lowercase and without the scheme's own port.
+    /// (`WIR-4`): the host percent-decoded and in lowercase, and without the scheme's own port. A head that
+    /// `fields` cannot read names nobody.
     pub fn addressed(&self, head: &[u8]) -> bool {
         fn parts(authority: &str) -> Option<(&str, u16)> {
             match authority.split_once(':') {
@@ -238,10 +240,11 @@ impl<B: Invoices> Relay<B> {
                 Some(_) => None,
             }
         }
-        let head = String::from_utf8_lossy(head);
         let ours = self.url.strip_prefix("wss://").and_then(|rest| rest.strip_suffix('/')).and_then(parts);
-        let named = only_field(&head, "host").and_then(parts);
-        ours.zip(named).is_some_and(|(ours, named)| ours.0.eq_ignore_ascii_case(named.0) && ours.1 == named.1)
+        let named = fields(head).and_then(|fields| only_field(&fields, "host")).and_then(parts);
+        ours.zip(named).is_some_and(|(ours, named)| {
+            percent_decoded(named.0).eq_ignore_ascii_case(ours.0.as_bytes()) && ours.1 == named.1
+        })
     }
 
     /// Serves `/pass` for a request whose first line named it. One for another authority is not for this
@@ -259,19 +262,45 @@ impl<B: Invoices> Relay<B> {
     }
 }
 
-/// The values of a header, in a request's head or its beginning.
-fn fields<'a>(head: &'a str, wanted: &'static str) -> impl Iterator<Item = &'a str> {
-    let head = head.split("\r\n\r\n").next().unwrap_or_default();
-    let fields = head.lines().filter_map(|line| line.split_once(':'));
-    fields
-        .filter(move |(name, _)| name.trim_end().eq_ignore_ascii_case(wanted))
-        .map(|(_, value)| value.trim())
+/// The header fields of a request's head, or none at all if a line of it is no field: in ASCII, with a name and
+/// at once a colon. Readers that differ over such a line would see different requests.
+fn fields(head: &[u8]) -> Option<Vec<(&str, &str)>> {
+    let end = head.windows(4).position(|end| end == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&head[..end]).ok()?;
+    let plain = |byte: u8| byte == b'\t' || (byte.is_ascii() && !byte.is_ascii_control());
+    let mut fields = Vec::new();
+    for (number, line) in head.split("\r\n").enumerate() {
+        if !line.bytes().all(plain) {
+            return None;
+        }
+        if number > 0 {
+            let (name, value) = line.split_once(':')?;
+            if name.is_empty() || name.contains([' ', '\t']) {
+                return None;
+            }
+            fields.push((name, value.trim()));
+        }
+    }
+    Some(fields)
 }
 
 /// The value of a header that must stand there once.
-fn only_field<'a>(head: &'a str, wanted: &'static str) -> Option<&'a str> {
-    let mut found = fields(head, wanted);
-    found.next().filter(|_| found.next().is_none())
+fn only_field<'a>(fields: &[(&'a str, &'a str)], wanted: &str) -> Option<&'a str> {
+    let mut found = fields.iter().filter(|(name, _)| name.eq_ignore_ascii_case(wanted));
+    found.next().filter(|_| found.next().is_none()).map(|(_, value)| *value)
+}
+
+/// A host with each `%` and its two digits read as the byte they stand for, once.
+fn percent_decoded(host: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut rest = host.as_bytes();
+    while let [first, after @ ..] = rest {
+        let coded = after.first_chunk::<2>().filter(|_| *first == b'%');
+        let byte = coded.and_then(|digits| HEXLOWER_PERMISSIVE.decode(digits).ok()?.first().copied());
+        bytes.push(byte.unwrap_or(*first));
+        rest = if byte.is_some() { &after[2..] } else { after };
+    }
+    bytes
 }
 
 /// One JSON answer, and the end of the connection.
