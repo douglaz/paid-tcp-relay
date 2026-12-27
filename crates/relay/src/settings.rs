@@ -134,3 +134,22 @@ pub fn terms(length_secs: u64, operator: &str, price_sat: u64) -> Value {
         "price_sat": price_sat,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::Lab;
+    use serde_json::json;
+
+    #[test]
+    fn the_offer_publishes_the_limits_in_force() {
+        let mut config = Lab::new().config;
+        config.paid.allowed_ports = [22, 52, 53, 54, 80, 81, 443].into();
+        config.limits.sessions_per_pass = 3;
+        config.limits.session_bytes_per_second = 1000;
+        let limits = config.paid.offer(&config.limits)["limits"].take();
+        // Port 53 is never carried, whatever the configuration lists.
+        assert_eq!(limits["ports"], json!([[22, 22], [52, 52], [54, 54], [80, 81], [443, 443]]));
+        assert_eq!(limits["families"], json!(["ipv4"]));
+        assert_eq!((&limits["sessions_per_pass"], &limits["bytes_per_second"]), (&json!(3), &json!(1000)));
+    }
+}
