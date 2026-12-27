@@ -105,9 +105,6 @@ async fn sales_stop_without_touching_what_was_bought() {
     assert_eq!(reason(relay.purchase(&keys[1], true, VISITOR).await), "sales-off");
     relay.reconcile_once().await.unwrap();
     assert_eq!(relay.purchase(&keys[0], false, VISITOR).await.unwrap().1["status"], "active");
-    // Another node than the expected one ends it all.
-    relay.invoice_result::<()>(Err(InvoiceError::WrongNode)).unwrap_err();
-    assert!(relay.reconcile_once().await.is_err() && relay.wrong_node());
 }
 
 #[tokio::test]

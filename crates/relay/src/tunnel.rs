@@ -191,9 +191,6 @@ impl<B: Invoices> Relay<B> {
     /// Whether a connection may still stand, and until when. A block ends it as a removal does, because
     /// `WIR-12` has no other word for it.
     fn standing(&self, state: &State, claim: &Claim) -> Result<u64, Refusal> {
-        if self.wrong_node() {
-            return Err(Refusal::Pass);
-        }
         let until = match state.allowed(&claim.key, &claim.host, self.now()) {
             Err(Refusal::Address) => return Err(Refusal::Destination),
             other => other?,

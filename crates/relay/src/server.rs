@@ -58,7 +58,6 @@ pub fn start(
     Ok(tokio::spawn(async move {
         let maintenance = async {
             tokio::select! {
-                _ = relay.wait_for_wrong_node() => {}
                 _ = relay.reconcile() => {}
                 _ = relay.admin(admin) => {}
                 _ = relay.readiness(ready, &tls) => {}
@@ -69,9 +68,7 @@ pub fn start(
             }
         };
         tokio::select! {
-            _ = maintenance => {
-                return Err("the node at lnd_host is not the one expected_node_pubkey names".into());
-            }
+            _ = maintenance => return Err("the upkeep of the relay ended".into()),
             never = accept(&relay, &listener, &tls) => match never {},
             _ = stop => {}
         }

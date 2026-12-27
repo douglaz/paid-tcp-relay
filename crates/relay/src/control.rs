@@ -111,13 +111,10 @@ impl<B: Invoices> Relay<B> {
             }
         };
         if let Some(invoice) = &pass.pending {
-            if self.wrong_node() {
-                return Ok(self.offer());
+            match self.settle(key, invoice).await {
+                Ok(updated) if !self.wrong_node() => pass = updated,
+                _ => return Ok(unavailable("payment-unavailable")),
             }
-            let Ok(updated) = self.settle(key, invoice).await else {
-                return Ok(unavailable("payment-unavailable"));
-            };
-            pass = updated;
         }
         if let Some(quote) = &pass.pending {
             // A copy without the quote would make a relay that forgot this invoice.

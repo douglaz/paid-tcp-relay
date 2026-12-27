@@ -5,7 +5,7 @@ use crate::{
     admin::{Admin, send},
     auth::Refusal,
     limits::Usage,
-    lnd::tests::{at, peer},
+    lnd::tests::{Fault, at, peer},
     operations::RotatingTls,
     relay::held,
     testing::{
@@ -97,6 +97,43 @@ async fn a_pass_is_bought_and_carries_a_tunnel_until_it_is_taken_back() {
     assert_eq!(ask(&["revoke"]).await, (200, json!({"status": "revoked"})));
     assert_eq!(next(&mut ws).await, Err((1008, "pass".into())));
     assert_eq!(served.tunnel(&holder, "shell.example", 22).await.1["reason"], "pass");
+}
+
+#[tokio::test]
+async fn another_node_stops_the_sales_and_nothing_that_was_sold() {
+    let mut lab = Lab::new();
+    let node = peer(&lab).await;
+    at(&mut lab, &node);
+    lab.config.limits.settlement_poll = Duration::from_millis(20);
+    *lab.world.outside.lock().unwrap() = crate::testing::echo().await;
+    let served = lab.serve().await;
+    let ask = async |n: u8, operation: &[&str]| served.post(&Signer::new(n).control(operation)).await.1;
+    let terms = selling(&served).await["terms"].to_string();
+    assert_eq!(ask(1, &["buy", &terms]).await["status"], "pending");
+    *node.paid.lock().unwrap() = NOW as i64;
+    assert_eq!(ask(1, &["status"]).await["status"], "active");
+    *node.paid.lock().unwrap() = 0;
+    assert_eq!(ask(1, &["record", HOST]).await["status"], "recorded");
+    assert_eq!(ask(2, &["buy", &terms]).await["status"], "pending");
+    let (mut ws, answer) = served.tunnel(&Signer::new(1), HOST, 22).await;
+    assert_eq!(answer, json!({"ok": true}));
+
+    *node.fault.lock().unwrap() = Fault::OtherIdentity;
+    *node.paid.lock().unwrap() = NOW as i64;
+    while ask(3, &["status"]).await["reason"] != "sales-paused" {}
+    // What that node says about the second key's invoice does not count, and it makes none.
+    for operation in [&["status"][..], &["buy", &terms]] {
+        assert_eq!(ask(2, operation).await["reason"], "payment-unavailable");
+    }
+    let issued = || node.calls.lock().unwrap().iter().filter(|call| call.ends_with("AddInvoice")).count();
+    assert_eq!((ask(3, &["buy", &terms]).await["reason"].take(), issued()), (json!("sales-paused"), 2));
+    assert_eq!(ask(1, &["status"]).await["status"], "active");
+    ws.send(Message::binary(b"on".to_vec())).await.unwrap();
+    assert_eq!(ws.next().await.unwrap().unwrap(), Message::binary(b"on".to_vec()));
+
+    *node.fault.lock().unwrap() = Fault::Honest;
+    selling(&served).await;
+    assert_eq!(ask(2, &["status"]).await["status"], "active");
 }
 
 #[tokio::test]

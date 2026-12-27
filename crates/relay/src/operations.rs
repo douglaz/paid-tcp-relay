@@ -270,8 +270,7 @@ impl<B: Invoices> Relay<B> {
         let ready = durable
             && tls_valid
             && interfaces
-            && matches!(inventory, InventoryStatus::Current | InventoryStatus::Expiring)
-            && !self.wrong_node();
+            && matches!(inventory, InventoryStatus::Current | InventoryStatus::Expiring);
         let copies = [&self.operations.backup_status, &self.operations.newest_status].map(|s| *held(s));
         let copies = match copies {
             _ if copies.contains(&Some(false)) => "failed",

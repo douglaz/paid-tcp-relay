@@ -63,13 +63,15 @@ lncli bakemacaroon uri:/lnrpc.Lightning/AddInvoice uri:/lnrpc.Lightning/LookupIn
 ```
 
 `certificate_file` holds the exact certificate the node presents, and `expected_node_pubkey` the node's
-identity. The program checks both before it asks for an invoice. It stops when another node answers. When the
-node changes its certificate, replace the file and start the relay again.
+identity. The program checks both each time it asks about an invoice. When the node changes its certificate, replace
+the file and start the relay again.
 
 Keep `gc-canceled-invoices-on-startup` and `gc-canceled-invoices-on-the-fly` off at the node. A quote ends
 unpaid only when the node still reports its invoice as cancelled (`PAS-11`).
 
-While the node does not answer, tunnels go on and sales pause.
+While the node does not answer, or another node answers in its place, tunnels go on and sales pause. Nothing that
+another node says about an invoice counts. An open quote is answered `payment-unavailable` until the expected node is
+back, and the program goes on by itself then.
 
 ### The inventory
 

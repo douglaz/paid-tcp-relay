@@ -432,6 +432,7 @@ pub mod tests {
         NoIdentity,
         BadIdentity,
         UppercaseIdentity,
+        OtherIdentity,
         TwoStatuses,
         TwoTypes,
         OtherText,
@@ -453,6 +454,7 @@ pub mod tests {
         pub calls: Arc<Mutex<Vec<String>>>,
     }
 
+    const OTHER: &str = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
     const IDENTITY: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 
     fn answer(method: &str, data: &[u8], fault: Fault, paid: i64, number: u8) -> Bytes {
@@ -464,6 +466,7 @@ pub mod tests {
                     NoIdentity => String::new(),
                     BadIdentity => "02".to_owned() + &"ff".repeat(32),
                     UppercaseIdentity => IDENTITY.to_uppercase(),
+                    OtherIdentity => OTHER.into(),
                     _ => IDENTITY.into(),
                 };
                 frame(Node { identity_pubkey })
@@ -610,11 +613,9 @@ pub mod tests {
         methods();
 
         // Another identity than the expected one gets no further than GetInfo.
-        lab.config.paid.expected_node_pubkey =
-            "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5".into();
-        let other = open(&lab);
-        assert_eq!(other.issue(5000).await, Err(WrongNode));
-        assert_eq!(other.settlement(&hash, 5000, &text).await, Err(WrongNode));
+        fault(OtherIdentity);
+        assert_eq!(client.issue(5000).await, Err(WrongNode));
+        assert_eq!(client.settlement(&hash, 5000, &text).await, Err(WrongNode));
         assert_eq!(methods(), ["GetInfo", "GetInfo"]);
         // Another certificate, or another name on it, gets nothing at all.
         lab.config.paid.lnd_tls_server_name = "other.example".into();

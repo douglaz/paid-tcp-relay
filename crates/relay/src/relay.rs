@@ -5,6 +5,7 @@ use crate::{
     ledger::{self, Book, Edit, Invoice, Pass, Records, Removed},
     limits::Usage,
     lnd::{InvoiceError, Invoices, Lnd},
+    log,
     machine::Machine,
     operations::Operations,
     policy::{Inventory, Pace, canonical},
@@ -388,30 +389,38 @@ impl<B: Invoices> Relay<B> {
                 InvoiceError::Unavailable => NodeState::Unavailable,
                 InvoiceError::Invalid | InvoiceError::Missing => return,
             };
-            let state = held(&self.state);
+            let _state = held(&self.state);
             if !self.wrong_node() {
                 self.node.send_replace(node);
                 if node == NodeState::WrongNode {
-                    state.changes.send_replace(());
+                    log(format_args!(
+                        "the node at lnd_host is not the one expected_node_pubkey names: sales pause"
+                    ));
                 }
             }
         })
     }
 
+    /// Whether another node than the expected one answered last. Nothing it says about an invoice counts.
     pub fn wrong_node(&self) -> bool {
         *self.node.borrow() == NodeState::WrongNode
     }
 
-    pub async fn wait_for_wrong_node(&self) {
-        let _ = self.node.subscribe().wait_for(|node| *node == NodeState::WrongNode).await;
-    }
-
     pub async fn reconcile_once(&self) -> Result<(), ()> {
-        let observed = self.node.subscribe();
-        if self.wrong_node() {
-            return Err(());
-        }
+        let mut observed = self.node.subscribe();
         self.invoice_result(self.invoices.verify().await)?;
+        {
+            // A failure that came meanwhile wins over this answer.
+            let _state = held(&self.state);
+            if observed.has_changed().map_err(|_| ())? {
+                return Err(());
+            }
+            if self.wrong_node() {
+                self.node.send_replace(NodeState::Checking);
+                observed.mark_unchanged();
+                log(format_args!("the expected node answers again"));
+            }
+        }
         let pending: Vec<_> = held(&self.state)
             .records
             .passes
@@ -438,9 +447,7 @@ impl<B: Invoices> Relay<B> {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
-            if self.reconcile_once().await.is_err() && self.wrong_node() {
-                return;
-            }
+            let _ = self.reconcile_once().await;
         }
     }
 
