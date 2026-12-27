@@ -14,9 +14,8 @@ resolver and a real node.
 
 ## Measured on 2026-12-27
 
-A desktop with an AMD Ryzen 9 9950X (16 cores, 2024), ext4 on an encrypted NVMe disk, Linux 7.4. The measurement had 8 of
-the 32 threads, and other work kept the machine busy at a load of about 25, so an idle one does better. Processor time
-depends less on that than time by the clock.
+A desktop with a 16-core processor of 2024, ext4 on an NVMe disk. The measurement had 8 of the 32 threads, and other
+work kept the machine busy, so an idle one does better. Processor time depends less on that than time by the clock.
 
 | | 128 tunnels, the default | 1,000 tunnels |
 |---|---|---|
