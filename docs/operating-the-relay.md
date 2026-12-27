@@ -155,6 +155,19 @@ the program, and no setting changes them (`OPR-7`).
 how many tunnels can be open at once, and one more is refused as `pace`. Every tunnel takes two sockets, so
 raise the limit of open files with `total_connections`.
 
+Whoever has an active pass can always open one tunnel. Two rules see to that:
+
+- **At most `active_passes` are sold.** A pass counts while it is active, and an open quote counts from the moment
+  its invoice is made until it ends, because it can be paid at any time. At the limit, and while no tunnel is left for
+  one more pass, a new key is answered `sales-paused`. A quote that was shown can always be paid.
+- **A pass that holds a tunnel gets another only from what is left over.** It is refused with `pace` while the free
+  tunnels are no more than the active passes and open quotes that hold none.
+
+So `active_passes` cannot be above the number of tunnels, and `check-config` refuses such a value. Without a value of
+your own it follows a smaller number of tunnels by itself. The closer it is to that number, the more passes you can
+sell and the fewer tunnels one pass can count on beyond its first. An invoice that nobody pays holds its place for
+`invoice_lifetime`.
+
 ## Watch it
 
 `paid-tcp-relay health --config paid.toml --probe live` succeeds while the process answers, and `--probe ready`
@@ -168,7 +181,7 @@ exists on the public listener.
 | `interfaces` | `ok` | the machine's addresses cannot be listed: allow `AF_NETLINK` |
 | `tls` | `ok` | the new pair is unusable, or the certificate has expired |
 | `lnd` | `verified` | the node does not answer, or is another one |
-| `sales` | `open`, or `off` as configured | `paused` until the parts above are good |
+| `sales` | `open`, or `off` as configured | `paused` until the parts above are good; `full` while there is no room for another pass: see [Configuration](#configuration) |
 | `copies` | `ok` | `backup_dir` could not be written: until it can, no buyer is shown a new invoice |
 | `missing_invoices` | `0` | see [Payments that need a decision](#payments-that-need-a-decision); it can stay above `0` for good |
 | `unanswered_quotes` | `0` | open quotes about which the node has said nothing conclusive since the start: see [Backup and restore](#backup-and-restore) |

@@ -47,6 +47,7 @@ pub fn timing() -> &'static Timing {
 pub struct Limits {
     #[serde(deserialize_with = "duration")]
     pub invoice_lifetime: Duration,
+    pub active_passes: usize,
     pub max_pending: usize,
     #[serde(deserialize_with = "duration")]
     pub settlement_poll: Duration,
@@ -109,6 +110,7 @@ impl Limits {
         let defaults = include_str!("../limits.toml");
         let mut table =
             toml::from_str::<Defaults>(defaults).expect("the compiled-in limits are sound").limits;
+        let chosen = changes.contains_key("active_passes");
         for (name, value) in changes {
             let Some(default) = table.get(&name) else {
                 return Err(format!("limits.{name} is not a limit of this program"));
@@ -129,7 +131,7 @@ impl Limits {
             }
             table.insert(name, value);
         }
-        let limits: Self = table.try_into().map_err(|_| "[limits] is invalid")?;
+        let mut limits: Self = table.try_into().map_err(|_| "[limits] is invalid")?;
         if limits.unauthenticated_reserve >= limits.unauthenticated_connections
             || limits.unauthenticated_connections >= limits.total_connections
         {
@@ -137,7 +139,23 @@ impl Limits {
                         and that below total_connections"
                 .into());
         }
+        // Every pass has to find a tunnel free. The default gives way to fewer tunnels, a choice does not.
+        if limits.active_passes > limits.tunnels() {
+            if chosen {
+                return Err(format!(
+                    "limits.active_passes must be at most {}, the number of tunnels",
+                    limits.tunnels()
+                ));
+            }
+            limits.active_passes = limits.tunnels();
+        }
         Ok(limits)
+    }
+
+    /// How many tunnels can be open at once. The rest of the connections is for those that have not reached OK,
+    /// so that `/pass` and new visitors get in while every tunnel is taken.
+    pub fn tunnels(&self) -> usize {
+        self.total_connections - self.unauthenticated_connections
     }
 }
 
@@ -180,6 +198,8 @@ mod tests {
         let limits = with("sessions_per_pass = 3\nwrite_stall = \"2m\"").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((limits.sessions_per_pass, limits.write_stall.as_secs()), (3, 120));
         assert_eq!((limits.total_connections, limits.inventory_warning.as_secs()), (128, 1_209_600));
+        assert_eq!((limits.active_passes, with("active_passes = 96").ok().unwrap().active_passes), (64, 96));
+        assert_eq!(with("total_connections = 40").ok().unwrap().active_passes, 8);
         for (text, wanted) in [
             ("sessions = 3", "limits.sessions is not a limit"),
             ("window_cap = 900", "limits.window_cap is not a limit"),
@@ -195,6 +215,7 @@ mod tests {
             ("max_pending = -6012345", "limits.max_pending must be from 1"),
             ("unauthenticated_reserve = 32", "unauthenticated_reserve must be below"),
             ("total_connections = 32", "and that below total_connections"),
+            ("active_passes = 97", "limits.active_passes must be at most 96"),
         ] {
             let error = with(text).err().unwrap();
             assert!(error.contains(wanted), "{text}: {error}");

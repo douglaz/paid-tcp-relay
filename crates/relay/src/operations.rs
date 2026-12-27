@@ -277,10 +277,11 @@ impl<B: Invoices> Relay<B> {
             [Some(true), Some(true)] => "ok",
             _ => "pending",
         };
-        let sales = match (self.sales_open(), self.config.sales_enabled) {
-            (true, _) => "open",
-            (_, true) => "paused",
-            _ => "off",
+        let sales = match (self.config.sales_enabled, self.sales_open()) {
+            (false, _) => "off",
+            (_, true) => "open",
+            _ if !self.vacancy(&held(&self.state)) => "full",
+            _ => "paused",
         };
         let tls = match (tls_valid, self.operations.tls_reload_failed.load(Relaxed)) {
             (false, _) => "expired",

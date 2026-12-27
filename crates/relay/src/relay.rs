@@ -113,6 +113,13 @@ impl State {
         quotes.filter(|quote| !self.answered.contains(&quote.hash)).count()
     }
 
+    /// The keys that have a pass, or that can have one at any moment because they have a quote or get one now.
+    pub fn entitled(&self, now: u64) -> impl Iterator<Item = &str> {
+        let passes = self.records.passes.iter();
+        let passes = passes.filter(move |(_, pass)| pass.active(now) || pass.pending.is_some());
+        passes.map(|(key, _)| key.as_str()).chain(self.issuing.iter().map(String::as_str))
+    }
+
     /// Whether the operator blocked one of these addresses.
     pub fn blocks(&self, answers: &[SocketAddr]) -> bool {
         answers.iter().any(|answer| self.records.blocked.contains(&answer.ip().to_string()))
@@ -456,7 +463,14 @@ impl<B: Invoices> Relay<B> {
             && held(&self.state).durable
             && !self.overdue()
             && *self.node.borrow() == NodeState::Ready
+            && self.vacancy(&held(&self.state))
             && self.deliverable()
+    }
+
+    /// Whether one more pass can be sold and always find a tunnel free.
+    pub fn vacancy(&self, state: &State) -> bool {
+        let entitled = || state.entitled(self.now());
+        entitled().count() < self.limits.active_passes && self.usage.spare(entitled())
     }
 
     /// Whether what the relay knows of its addresses lets a new pass record and dial at all.

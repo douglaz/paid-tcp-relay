@@ -129,6 +129,54 @@ async fn too_many_purchases_are_refused() {
 }
 
 #[tokio::test]
+async fn every_pass_that_is_sold_finds_a_tunnel_free() {
+    let mut lab = Lab::new();
+    let limits = &mut lab.config.limits;
+    // Six tunnels, for at most three passes.
+    (limits.total_connections, limits.unauthenticated_connections) = (10, 4);
+    limits.unauthenticated_reserve = 1;
+    (limits.active_passes, limits.sessions_per_pass) = (3, 4);
+    let mut relay = lab.relay(Node::default());
+    relay.reconcile_once().await.unwrap();
+    let signers = [1, 2, 3, 4].map(Signer::new);
+    let keys = signers.each_ref().map(Signer::public);
+    for key in &keys[..2] {
+        relay.update(key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
+    }
+    // The open quote counts like a pass, and so it can be paid and used whatever the others take.
+    assert_eq!(relay.purchase(&keys[2], true, VISITOR).await.unwrap().0, 402);
+    assert_eq!(relay.purchase(&keys[3], true, VISITOR).await.unwrap().1["reason"], "sales-paused");
+    assert_eq!(relay.published().1["reason"], "sales-paused");
+    let take = |n: usize| {
+        let state = held(&relay.state);
+        relay.usage.session(&keys[n], state.entitled(NOW)).ok()
+    };
+    let mut taken: Vec<_> = (0..4).map(|_| take(0).unwrap()).collect();
+    assert!(take(0).is_none());
+    taken.push(take(1).unwrap());
+    assert!(take(1).is_none());
+    assert_eq!(crate::testing::attempt(&relay, &lab.config, &signers[1], HOST, 22).await.0, "pace");
+    relay.invoices.answers(Ok(Some(NOW)));
+    assert_eq!(relay.purchase(&keys[2], false, VISITOR).await.unwrap().1["status"], "active");
+    taken.push(take(2).unwrap());
+    // The house is full. Who leaves can come back, and nobody else takes that place.
+    taken.remove(4);
+    assert!(take(0).is_none() && take(2).is_none());
+    taken.push(take(1).unwrap());
+    // More passes could be sold, but there is no tunnel left for one.
+    relay.revoke(&keys[2]).await.unwrap();
+    drop(taken.pop());
+    assert!(!relay.sales_open());
+    taken.clear();
+    assert!(relay.sales_open());
+    relay.limits.active_passes = 2;
+    assert!(!relay.sales_open());
+    // A pass that has expired counts no more.
+    lab.world.now.store(NOW + 86400, Relaxed);
+    assert!(relay.sales_open());
+}
+
+#[tokio::test]
 async fn a_commit_that_may_not_last_shows_no_invoice_and_stops_everything() {
     let lab = Lab::new();
     let mut relay = lab.relay(Node::default());

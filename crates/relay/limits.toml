@@ -7,6 +7,7 @@
 [limits]
 # Sales
 invoice_lifetime = "15m"            # how long a new invoice can be paid
+active_passes = 64                  # passes that are active or can still become so; at this many, sales pause
 max_pending = 256                   # invoices waiting for payment; at this many, no new one is made
 settlement_poll = "10s"             # how often each of them is looked up at the node
 node_timeout = "4s"                 # one exchange with the Lightning node
@@ -16,7 +17,8 @@ total_connections = 128             # tunnels get what the next limit leaves of 
 unauthenticated_connections = 32    # connections that have not reached OK, and those to /pass
 unauthenticated_per_visitor = 12
 unauthenticated_reserve = 8         # the last of those places, only for visitors that hold none
-sessions_per_pass = 8               # connections one pass holds at once, published in the offer
+sessions_per_pass = 8               # connections one pass holds at once, published in the offer; fewer when
+                                    # the free tunnels are needed for passes that hold none
 proxy_timeout = "2s"                # accept to the first TLS byte, a PROXY header included
 handshake_timeout = "5s"            # the TLS handshake; also one exchange on a local socket
 request_timeout = "10s"             # the HTTP request, up to its answer or the upgrade

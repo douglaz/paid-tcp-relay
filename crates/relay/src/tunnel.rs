@@ -295,7 +295,7 @@ impl<B: Invoices> Relay<B> {
                 return Poll::Ready(Err(ending.into()));
             }
             self.standing(&state, &claim)?;
-            let session = self.usage.session(&claim.key)?;
+            let session = self.usage.session(&claim.key, state.entitled(self.now()))?;
             let now = Instant::now();
             state.pace.start(&claim.key, host, to.ip(), now)?;
             let mut dial = (self.machine.connect)(to);
@@ -401,7 +401,7 @@ mod tests {
     /// Carries one tunnel to its end and says what the end was.
     async fn carry(lab: &Lab, mut server: Ws, tcp: impl Io) -> String {
         let usage = Usage::new(&lab.config.limits);
-        let mut session = usage.session("key").unwrap();
+        let mut session = usage.session("key", []).unwrap();
         let mut unsent = None;
         let ending =
             bridge(&mut server, tcp, &mut session, &mut unsent, lab.config.limits.message_max_bytes).await;
@@ -519,7 +519,7 @@ mod tests {
             let (socket, mut client) = duplex(1);
             let (tcp, mut destination) = duplex(1024);
             let ws = relay_socket(&lab.config, Box::new(socket)).await;
-            let session = relay.usage.session(&key).unwrap();
+            let session = relay.usage.session(&key, []).unwrap();
             let opened = Opened { tcp, session, claim: claim(&key, Some(HOST.parse().unwrap())) };
             let peer = async {
                 destination.write_all(b"queued payload").await.unwrap();
@@ -550,7 +550,7 @@ mod tests {
             socket.write_all(b"x").await.unwrap();
             let (tcp, mut destination) = duplex(14);
             let ws = relay_socket(&lab.config, Box::new(socket)).await;
-            let session = relay.usage.session(&key).unwrap();
+            let session = relay.usage.session(&key, []).unwrap();
             let opened = Opened { tcp, session, claim: claim(&key, Some(HOST.parse().unwrap())) };
             let peer = async {
                 destination.write_all(b"queued payload").await.unwrap();

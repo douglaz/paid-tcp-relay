@@ -322,7 +322,8 @@ async fn the_checks_run_in_their_order_and_nothing_is_dialed_before_the_last() {
     for full in [false, true] {
         if full {
             slots.extend(
-                (0..relay.limits.sessions_per_pass).map(|_| relay.usage.session(&holder.public()).unwrap()),
+                (0..relay.limits.sessions_per_pass)
+                    .map(|_| relay.usage.session(&holder.public(), []).unwrap()),
             );
         }
         let ask = async |signer, host, port| attempt(&relay, &lab.config, signer, host, port).await;

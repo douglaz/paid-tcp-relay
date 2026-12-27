@@ -96,14 +96,33 @@ impl Usage {
         }
     }
 
-    /// One of the connections a pass may hold at once. All passes together leave the places of connections
-    /// that have not reached OK free, so that `/pass` and new visitors get in while every tunnel is taken.
-    pub fn session(&self, key: &str) -> Result<Session<'_>, Refusal> {
+    /// Whether a tunnel stays free when each of the `entitled` keys that holds none takes one.
+    pub fn spare<'a>(&self, entitled: impl IntoIterator<Item = &'a str>) -> bool {
+        self.spared(&held(&self.sessions), entitled)
+    }
+
+    fn spared<'a>(
+        &self,
+        sessions: &HashMap<String, usize>,
+        entitled: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        let waiting = entitled.into_iter().filter(|key| !sessions.contains_key(*key)).count();
+        self.limits.tunnels() > sessions.values().sum::<usize>() + waiting
+    }
+
+    /// One of the connections a pass may hold at once. The first one only needs a free tunnel. Another one leaves
+    /// one for each of the `entitled` that holds none.
+    pub fn session<'a>(
+        &self,
+        key: &str,
+        entitled: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Session<'_>, Refusal> {
         let mut sessions = held(&self.sessions);
-        let tunnels = self.limits.total_connections - self.limits.unauthenticated_connections;
-        if sessions.values().sum::<usize>() >= tunnels
-            || sessions.get(key).is_some_and(|count| *count >= self.limits.sessions_per_pass)
-        {
+        let free = match sessions.get(key) {
+            None => self.spared(&sessions, []),
+            Some(count) => *count < self.limits.sessions_per_pass && self.spared(&sessions, entitled),
+        };
+        if !free {
             return Err(Refusal::Pace);
         }
         *sessions.entry(key.into()).or_default() += 1;
@@ -266,15 +285,15 @@ mod tests {
         assert!(usage.handshakes.available_permits() < 128);
         let mut slots = Vec::new();
         for _ in 0..defaults().sessions_per_pass {
-            slots.push(usage.session("first").unwrap());
+            slots.push(usage.session("first", []).unwrap());
         }
-        assert!(usage.session("first").is_err());
-        assert!(usage.session("second").is_ok());
+        assert!(usage.session("first", []).is_err());
+        assert!(usage.session("second", []).is_ok());
         slots.pop();
-        assert!(usage.session("first").is_ok());
-        let tunnels = defaults().total_connections - defaults().unauthenticated_connections;
-        slots.extend((slots.len()..tunnels).map(|n| usage.session(&n.to_string()).unwrap()));
-        assert!(usage.session("another").is_err());
+        assert!(usage.session("first", []).is_ok());
+        let tunnels = defaults().tunnels();
+        slots.extend((slots.len()..tunnels).map(|n| usage.session(&n.to_string(), []).unwrap()));
+        assert!(usage.session("another", []).is_err());
         let address = [192, 0, 2, 1].into();
         for _ in 0..defaults().visitor_connections {
             assert!(usage.visitor(address));
@@ -358,8 +377,8 @@ mod tests {
     async fn a_small_waiter_cannot_overtake_a_large_frame() {
         let usage = usage();
         usage.bandwidth.lock().await.available = 0.0;
-        let mut first = usage.session("large").unwrap();
-        let mut second = usage.session("small").unwrap();
+        let mut first = usage.session("large", []).unwrap();
+        let mut second = usage.session("small", []).unwrap();
         let large = first.transfer(65536);
         tokio::pin!(large);
         tokio::select! { biased;
@@ -378,7 +397,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn both_bandwidth_buckets_charge_data() {
         let usage = usage();
-        let mut session = usage.session("first").unwrap();
+        let mut session = usage.session("first", []).unwrap();
         let start = Instant::now();
         let frame = 16384;
         for _ in 0..defaults().session_bytes_per_second * 2 / frame {
@@ -386,9 +405,9 @@ mod tests {
         }
         assert!(Instant::now() - start >= Duration::from_secs(1));
         drop(session);
-        let tunnels = defaults().total_connections - defaults().unauthenticated_connections;
+        let tunnels = defaults().tunnels();
         let keys = (0..tunnels).map(|i| i.to_string()).collect::<Vec<_>>();
-        let mut sessions: Vec<_> = keys.iter().map(|key| usage.session(key).unwrap()).collect();
+        let mut sessions: Vec<_> = keys.iter().map(|key| usage.session(key, []).unwrap()).collect();
         let start = Instant::now();
         for i in 0..defaults().total_bytes_per_second * 2 / frame {
             let index = i % sessions.len();
