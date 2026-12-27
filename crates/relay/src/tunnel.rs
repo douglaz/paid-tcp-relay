@@ -63,6 +63,9 @@ impl From<Ending> for Stop {
     }
 }
 
+/// The Close of a relay that ends (`WIR-12`).
+const STOPPED: Ending = Ending::Close(1001, "");
+
 /// What a connection was let in for.
 struct Claim {
     key: String,
@@ -176,6 +179,14 @@ fn policy_close(reason: Refusal) -> Ending {
     Ending::Close(1008, reason.reason())
 }
 
+/// How a tunnel ends for the same cause as a connection before OK.
+fn after_ok(stop: Stop) -> Ending {
+    match stop {
+        Stop::Refuse(reason) => policy_close(reason),
+        Stop::End(ending) => ending,
+    }
+}
+
 impl<B: Invoices> Relay<B> {
     /// Whether a connection may still stand, and until when. A block ends it as a removal does, because
     /// `WIR-12` has no other word for it.
@@ -195,8 +206,15 @@ impl<B: Invoices> Relay<B> {
         Ok(until)
     }
 
-    /// Ready once a pending or live connection may no longer stand (`PAS-9`).
-    async fn terminated(&self, claim: &Claim) -> Refusal {
+    /// Ready once a pending or live connection may no longer stand (`PAS-9`), or the relay ends.
+    async fn terminated(&self, claim: &Claim) -> Stop {
+        match self.unless_stopped(self.refused(claim)).await {
+            Some(reason) => reason.into(),
+            None => STOPPED.into(),
+        }
+    }
+
+    async fn refused(&self, claim: &Claim) -> Refusal {
         let mut changes = held(&self.state).changes.subscribe();
         loop {
             let until = match self.standing(&held(&self.state), claim) {
@@ -241,8 +259,8 @@ impl<B: Invoices> Relay<B> {
         if !net::send_json(ws, opening, self.limits.send_timeout).await {
             return Err(Ending::Disconnect.into());
         }
-        let event =
-            timeout(timing().auth_timeout, net::auth_message(ws)).await.map_err(|_| Refusal::Auth)??;
+        let auth = self.unless_stopped(timeout(timing().auth_timeout, net::auth_message(ws))).await;
+        let event = auth.ok_or(STOPPED)?.map_err(|_| Refusal::Auth)??;
         // The early-data rule runs from here (`WIR-8`), before any check.
         if let Poll::Ready(ending) = poll_fn(|cx| Poll::Ready(poll_early(ws, cx))).await {
             return Err(ending.into());
@@ -266,7 +284,7 @@ impl<B: Invoices> Relay<B> {
         };
         let answers = tokio::select! { biased;
             ending = early(ws) => return Err(ending.into()),
-            reason = self.terminated(&claim) => return Err(reason.into()),
+            stop = self.terminated(&claim) => return Err(stop),
             checked = check => checked?,
         };
         // One step under the lock (`DST-3`, `WIR-7`). The interfaces and the inventory are read first, because
@@ -297,7 +315,7 @@ impl<B: Invoices> Relay<B> {
         };
         let tcp = tokio::select! { biased;
             ending = early(ws) => return Err(ending.into()),
-            reason = self.terminated(&claim) => return Err(reason.into()),
+            stop = self.terminated(&claim) => return Err(stop),
             _ = sleep_until(deadline) => return Err(Refusal::Dial.into()),
             dialed = dialed => {
                 dialed.and_then(|tcp| transport(tcp, &self.limits)).map_err(|_| Refusal::Dial)?
@@ -311,7 +329,7 @@ impl<B: Invoices> Relay<B> {
             poll_ok(ws, &mut begun, cx).map_err(Stop::from)
         });
         let sent = tokio::select! { biased;
-            reason = self.terminated(&claim) => Err(reason.into()),
+            stop = self.terminated(&claim) => Err(stop),
             _ = sleep_until(deadline) => Err(Refusal::Dial.into()),
             sent = send => sent,
         };
@@ -344,7 +362,7 @@ impl<B: Invoices> Relay<B> {
                 }
             });
             tokio::select! { biased;
-                reason = self.terminated(&claim) => policy_close(reason),
+                stop = self.terminated(&claim) => after_ok(stop),
                 ending = forward => ending,
             }
         };
@@ -562,7 +580,7 @@ mod tests {
         let key = Signer::new(1).public();
         relay.update(&key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
         let before = claim(&key, Some(HOST.parse().unwrap()));
-        let mut ended = std::pin::pin!(relay.terminated(&before));
+        let mut ended = std::pin::pin!(relay.refused(&before));
         assert!(futures_util::FutureExt::now_or_never(ended.as_mut()).is_none());
         // All of this before the connection looks again.
         let (pass, host) = (key.clone(), HOST.to_owned());
@@ -582,7 +600,7 @@ mod tests {
         let key = Signer::new(1).public();
         relay.update(&key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
         let claim = claim(&key, None);
-        let ended = relay.terminated(&claim);
+        let ended = relay.refused(&claim);
         tokio::pin!(ended);
         assert!(timeout(Duration::from_secs(3600), ended.as_mut()).await.is_err());
         lab.world.now.fetch_add(86400, std::sync::atomic::Ordering::Relaxed);

@@ -45,6 +45,11 @@ everything linked into it.
 7. When `paid-tcp-relay health --config paid.toml --probe ready` succeeds and shows `"lnd":"verified"`, set
    `sales_enabled = true` and start it again.
 
+SIGTERM and SIGINT stop the program. It accepts nothing new, closes each tunnel with code 1001 (`WIR-12`), answers the
+requests to `/pass` it has, finishes the ledger and its newest copy, and exits with 0. That takes at most
+`stop_timeout`, so whatever runs it must wait longer than that before it kills it. The exit code is 2 when `state_dir`
+did not take the last change in time.
+
 Every change of `paid.toml` takes a restart. A restart ends the open tunnels, and for one whole pacing window
 afterwards no tunnel starts, because the program does not store what it dialed before (`DST-3`).
 

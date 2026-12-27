@@ -166,6 +166,9 @@ from a failed admission check and does not claim that an already initiated dial 
 Policy termination and protocol violations discard bytes; the normal-EOF drain does not apply to
 them.
 
+A relay that is being stopped SHOULD close each connection with 1001 and an empty reason, before OK without
+a refusal JSON, because no check has failed and the pass stands. It MAY discard bytes that wait.
+
 These are sent Close outcomes, not delivery guarantees. A browser observes a code and reason
 only if it receives that Close; an empty received Close is observed as 1005, and a lost transport
 without one as 1006. The closing handshake determines `wasClean`; the chosen code alone does not.

@@ -228,7 +228,7 @@ impl<B: Invoices> Relay<B> {
         }
         let have = body.len();
         body.resize(length, 0);
-        stream.read_exact(&mut body[have..]).await.map_err(|_| ())?;
+        self.unless_stopped(stream.read_exact(&mut body[have..])).await.ok_or(())?.map_err(|_| ())?;
         self.action(&auth::event(&body).ok_or(())?, visitor).await
     }
 

@@ -18,6 +18,8 @@ ExecStartPre=/usr/local/bin/paid-tcp-relay check-config --config paid.toml
 ExecStart=/usr/local/bin/paid-tcp-relay serve --config paid.toml
 Restart=always
 RestartSec=2
+# Longer than stop_timeout, which the program keeps by itself.
+TimeoutStopSec=20
 LimitNOFILE=4096
 MemoryMax=512M
 

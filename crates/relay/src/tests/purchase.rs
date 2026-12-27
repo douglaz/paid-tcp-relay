@@ -237,7 +237,7 @@ fn a_change_goes_on_when_nobody_waits_for_it_and_the_next_one_comes_after() {
     runtime.block_on(async {
         let mut lab = Lab::new();
         lab.config.limits.ledger_timeout = Duration::from_millis(50);
-        let relay = lab.relay(Node::default());
+        let mut relay = lab.relay(Node::default());
         let keys = [1, 2].map(|n| Signer::new(n).public());
         for key in &keys {
             relay.update(key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
@@ -250,7 +250,12 @@ fn a_change_goes_on_when_nobody_waits_for_it_and_the_next_one_comes_after() {
         assert!(relay.revoke(&keys[1]).await.is_err());
         let allowed = |n: usize| held(&relay.state).allowed(&keys[n], HOST, NOW).is_ok();
         assert!(allowed(0) && allowed(1));
-        drop(taken);
+        // A relay that stops waits for it as well, but not for ever.
+        relay.limits.stop_timeout = Duration::from_millis(50);
+        assert!(relay.stop().await.is_err());
+        relay.limits.stop_timeout = Duration::from_secs(20);
+        assert!(tokio::join!(relay.stop(), async { drop(taken) }).0.is_ok());
+        assert!(!allowed(0) && allowed(1));
         relay.revoke(&keys[1]).await.unwrap();
         assert!(!allowed(0) && !allowed(1));
         let stored: ledger::Book = load(&lab.state("passes.json")).unwrap().unwrap();

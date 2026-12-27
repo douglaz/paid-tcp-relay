@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::{
     sync::{OwnedMutexGuard, watch},
-    time::{Instant, timeout_at},
+    time::{Instant, timeout, timeout_at},
 };
 
 /// Locks shared state. A holder that panicked may have left it half changed, so nobody goes on with it.
@@ -180,6 +180,8 @@ pub struct Relay<B = Lnd> {
     /// Held by whoever changes the ledger.
     writing: Arc<tokio::sync::Mutex<()>>,
     pub node: watch::Sender<NodeState>,
+    /// Set once the relay ends.
+    pub stopping: watch::Sender<bool>,
     /// By payment hash, the turns of those who ask the node about a quote now.
     turns: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     pub usage: Usage,
@@ -275,6 +277,7 @@ impl<B: Invoices> Relay<B> {
             })),
             writing: Arc::default(),
             node: watch::channel(NodeState::Checking).0,
+            stopping: watch::channel(false).0,
             turns: Mutex::default(),
             usage: Usage::new(limits),
             operations: Operations::default(),
@@ -307,6 +310,34 @@ impl<B: Invoices> Relay<B> {
             result
         });
         timeout_at(writer.until, written).await.map_err(|_| ())?.map_err(|_| ())?
+    }
+
+    /// Ready once the relay ends.
+    pub async fn stopped(&self) {
+        let _ = self.stopping.subscribe().wait_for(|stopping| *stopping).await;
+    }
+
+    /// What `work` comes to, or nothing if the relay ends first.
+    pub async fn unless_stopped<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! { biased;
+            _ = self.stopped() => None,
+            done = work => Some(done),
+        }
+    }
+
+    /// Ends the connections and waits for the change of the ledger in hand, and for its copy. Fails if that change
+    /// does not end in time.
+    pub async fn stop(&self) -> Result<(), String> {
+        let Limits { stop_timeout, ledger_timeout, copy_timeout, total_connections, .. } = self.limits;
+        let until = Instant::now() + stop_timeout;
+        self.stopping.send_replace(true);
+        // Those that ask for a change get its answer. What is left of the time is for the ledger.
+        let all = self.usage.total.acquire_many(total_connections as u32);
+        let _ = timeout(stop_timeout.saturating_sub(ledger_timeout + copy_timeout), all).await;
+        let stored = timeout_at(until, self.writing.lock()).await.map(drop);
+        stored.map_err(|_| "it stopped before the state volume had taken the last change of the ledger")?;
+        let _ = timeout_at(until, self.changes_copied()).await;
+        Ok(())
     }
 
     /// Whether a change has been on its way to the disk for too long.

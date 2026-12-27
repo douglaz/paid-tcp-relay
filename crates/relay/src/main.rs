@@ -67,8 +67,22 @@ async fn run(command: &str, rest: &[String]) -> Result<(), Failure> {
     result.map_err(Failure::Refused)
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+    let runtime = match runtime {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("paid-tcp-relay: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let code = runtime.block_on(command_line());
+    // A write to a volume that hangs must not keep the program from its end.
+    runtime.shutdown_background();
+    code
+}
+
+async fn command_line() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let usage = USAGE.replace("ACTIONS", &admin::ACTIONS.join("|"));
     let failure = match arguments.split_first() {

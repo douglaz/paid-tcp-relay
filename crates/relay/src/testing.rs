@@ -231,7 +231,8 @@ impl Lab {
     pub async fn serve(&self) -> Served<'_> {
         let listener = TcpListener::bind(self.config.listen).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let task = server::start(listener, &self.config, self.world.machine()).unwrap();
+        let forever = std::future::pending();
+        let task = server::start(listener, &self.config, self.world.machine(), forever).unwrap();
         Served { address, trust: &self.world.trust, task: Some(task) }
     }
 }
@@ -473,7 +474,7 @@ pub async fn echo() -> Outside {
 pub struct Served<'a> {
     pub address: SocketAddr,
     pub trust: &'a Path,
-    pub task: Option<tokio::task::JoinHandle<String>>,
+    pub task: Option<tokio::task::JoinHandle<Result<(), String>>>,
 }
 
 impl Drop for Served<'_> {

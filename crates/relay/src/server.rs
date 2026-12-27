@@ -19,6 +19,7 @@ use std::{
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, TcpStream},
+    signal::unix::{SignalKind, signal},
     sync::OwnedSemaphorePermit,
     task::JoinHandle,
     time::{Instant, timeout},
@@ -26,16 +27,31 @@ use tokio::{
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
 pub async fn serve(config: Config) -> Result<(), String> {
+    let stop = signals().map_err(|e| format!("the signals to stop cannot be received ({e})"))?;
     let listener = TcpListener::bind(config.listen).await.map_err(|e| {
         format!("listen cannot be bound ({e}). Free the port or choose an available address and port.")
     })?;
-    let task = start(listener, &config, Machine::default())?;
+    let task = start(listener, &config, Machine::default(), stop)?;
     log(format_args!("serving"));
-    Err(task.await.unwrap_or_else(|e| e.to_string()))
+    task.await.unwrap_or_else(|e| Err(e.to_string()))
 }
 
-/// Serves on `listener` until the task is aborted, or ends by itself and says why.
-pub fn start(listener: TcpListener, config: &Config, machine: Machine) -> Result<JoinHandle<String>, String> {
+/// Ready at the first SIGTERM or SIGINT. The process receives both from now on, which the first process of a
+/// container does only if it asks for them.
+pub fn signals() -> std::io::Result<impl Future<Output = ()>> {
+    let (mut terminate, mut interrupt) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
+    Ok(async move {
+        tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
+    })
+}
+
+/// Serves on `listener` until `stop` is ready, and then ends in good order.
+pub fn start(
+    listener: TcpListener,
+    config: &Config,
+    machine: Machine,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> Result<JoinHandle<Result<(), String>>, String> {
     let tls = RotatingTls::new(&config.tls, &config.url, machine.trust.as_deref())?;
     let relay = Arc::new(Relay::open(&config.url, &config.paid, &config.limits, machine)?);
     let (ready, admin) = relay.local_listeners()?;
@@ -53,9 +69,14 @@ pub fn start(listener: TcpListener, config: &Config, machine: Machine) -> Result
             }
         };
         tokio::select! {
-            _ = maintenance => "the node at lnd_host is not the one expected_node_pubkey names".into(),
+            _ = maintenance => {
+                return Err("the node at lnd_host is not the one expected_node_pubkey names".into());
+            }
             never = accept(&relay, &listener, &tls) => match never {},
+            _ = stop => {}
         }
+        drop(listener);
+        relay.stop().await
     }))
 }
 
@@ -85,9 +106,11 @@ impl<B: Invoices> Relay<B> {
         acceptor: tokio_rustls::TlsAcceptor,
         permit: OwnedSemaphorePermit,
     ) {
-        let Some((visitor, guest)) = self.visitor(&mut tcp, peer, accepted).await else { return };
+        let visitor = self.unless_stopped(self.visitor(&mut tcp, peer, accepted)).await;
+        let Some((visitor, guest)) = visitor.flatten() else { return };
         let Ok(tcp) = transport(tcp, &self.limits) else { return };
-        let Ok(Ok(tls)) = timeout(self.limits.handshake_timeout, acceptor.accept(tcp)).await else { return };
+        let handshake = timeout(self.limits.handshake_timeout, acceptor.accept(tcp));
+        let Some(Ok(Ok(tls))) = self.unless_stopped(handshake).await else { return };
         let request = self.request(Box::new(tls), visitor);
         let Ok(Some((mut ws, path))) = timeout(self.limits.request_timeout, request).await else { return };
         let parts: Vec<&str> = path.split('/').collect();
@@ -106,7 +129,9 @@ impl<B: Invoices> Relay<B> {
                 break searched + end + 4;
             }
             searched = head.len().saturating_sub(3);
-            if head.len() >= self.limits.request_max_bytes || stream.read_buf(&mut head).await.ok()? == 0 {
+            if head.len() >= self.limits.request_max_bytes
+                || self.unless_stopped(stream.read_buf(&mut head)).await?.ok()? == 0
+            {
                 return None;
             }
         };

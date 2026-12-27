@@ -6,7 +6,13 @@ use crate::{
     timing::timing,
 };
 use futures_util::{SinkExt, StreamExt};
-use nix::sys::resource::{Resource, getrlimit, setrlimit};
+use nix::{
+    sys::{
+        resource::{Resource, getrlimit, setrlimit},
+        signal::{Signal, kill},
+    },
+    unistd::Pid,
+};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -38,11 +44,12 @@ async fn child() {
         trust: dir.join("cert.pem"),
     };
     let listener = TcpListener::bind(config.listen).await.unwrap();
-    let task = crate::server::start(listener, &config, world.machine()).unwrap();
+    let stop = crate::server::signals().unwrap();
+    let task = crate::server::start(listener, &config, world.machine(), stop).unwrap();
     // The ledger is that of a restart, so nothing is dialed for a window. Skip it.
     tokio::time::advance(timing().window).await;
     tokio::time::resume();
-    panic!("{}", task.await.unwrap());
+    task.await.unwrap().unwrap();
 }
 
 struct Process {
@@ -285,5 +292,36 @@ async fn a_connection_leaves_nothing_behind() {
         let name = path.file_stem().unwrap().to_str().unwrap().trim_start_matches("ledger-").to_owned();
         let since = begun.duration_since(std::time::UNIX_EPOCH).unwrap() - year;
         assert!(u128::from(name.parse::<u64>().unwrap()) < since.as_secs().into());
+    }
+}
+
+#[tokio::test]
+async fn a_signal_ends_every_connection_and_then_the_program() {
+    for signal in [Signal::SIGTERM, Signal::SIGINT] {
+        let mut process = Process::start(&["8.8.8.8".into()], false).await;
+        let address = process.address;
+        let id = Pid::from_raw(process.child.id() as i32);
+        let served = Served { address, trust: &process.lab.world.trust, task: None };
+        let (mut open, answer) = served.tunnel(&Signer::new(1), "8.8.8.8", 22).await;
+        assert_eq!(answer, json!({"ok": true}));
+        // One that has not sent its AUTH, and one that has not said what it wants.
+        let mut early = served.open("v2/tcp/8.8.8.8/22").await;
+        next(&mut early).await.unwrap();
+        let _silent = served.tls().await;
+        kill(id, signal).unwrap();
+        for ws in [&mut open, &mut early] {
+            assert_eq!(next(ws).await, Err((1001, String::new())));
+        }
+        let ended = async {
+            loop {
+                if let Some(status) = process.child.try_wait().unwrap() {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let status = timeout(Duration::from_secs(20), ended).await.unwrap();
+        assert!(status.success(), "{signal} {status}");
+        assert!(TcpStream::connect(address).await.is_err());
     }
 }
