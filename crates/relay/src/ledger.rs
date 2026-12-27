@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
+    io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// A quote: one invoice, and the terms it was issued under.
@@ -61,11 +63,74 @@ pub type Book = HashMap<String, Pass>;
 /// By relay key, the hosts the operator took off a pass and has not allowed again (`PAS-4`).
 pub type Removed = BTreeMap<String, BTreeSet<String>>;
 
+/// What the files of the ledger hold. Each part is shared with whoever writes it or a copy of it.
+#[derive(Clone)]
+pub struct Records {
+    pub passes: Arc<Book>,
+    /// What the operator refuses to every pass.
+    pub blocked: Arc<BTreeSet<String>>,
+    pub removed: Arc<Removed>,
+    /// Payment hashes given up without the node's word on them, kept for investigation.
+    pub missing: Arc<BTreeSet<String>>,
+}
+
+/// One change of the ledger. Each replaces one file.
+pub enum Edit {
+    Pass(String, Pass),
+    Block(String),
+    /// Takes a host off a pass, whatever the pass itself still lists.
+    Refuse {
+        pass: String,
+        host: String,
+    },
+    /// Takes that back.
+    Allow {
+        pass: String,
+        host: String,
+    },
+    Missing(String),
+}
+
+impl Records {
+    /// Writes the file that `edit` changes, and returns what the files hold then.
+    pub fn write(mut self, dir: &Path, edit: &Edit) -> Result<Self, ()> {
+        match edit {
+            Edit::Pass(key, pass) => {
+                let taken =
+                    |hash| self.passes.iter().any(|(k, p)| k != key && p.invoice_hash() == Some(hash));
+                if pass.invoice_hash().is_some_and(taken) {
+                    return Err(());
+                }
+                Arc::make_mut(&mut self.passes).insert(key.clone(), pass.clone());
+                replace(dir, "passes.json", &self.passes)?;
+            }
+            Edit::Block(host) => {
+                Arc::make_mut(&mut self.blocked).insert(host.clone());
+                replace(dir, "blocked.json", &self.blocked)?;
+            }
+            Edit::Refuse { pass, host } | Edit::Allow { pass, host } => {
+                // The key stays, even with no hosts, so that the file never looks like a lost one.
+                let hosts = Arc::make_mut(&mut self.removed).entry(pass.clone()).or_default();
+                match edit {
+                    Edit::Refuse { .. } => hosts.insert(host.clone()),
+                    _ => hosts.remove(host),
+                };
+                replace(dir, "removed.json", &self.removed)?;
+            }
+            Edit::Missing(hash) => {
+                Arc::make_mut(&mut self.missing).insert(hash.clone());
+                replace(dir, "missing.json", &self.missing)?;
+            }
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
-    pub passes: Book,
-    pub blocked: BTreeSet<String>,
+    pub passes: Arc<Book>,
+    pub blocked: Arc<BTreeSet<String>>,
 }
 
 /// The file beside the numbered copies that holds the state after its last change.
@@ -112,10 +177,10 @@ pub struct Newest {
     /// The starts behind this state. A state directory whose own do not lead at least this far is out of date,
     /// or comes from another restore.
     pub starts: Vec<Start>,
-    pub passes: Book,
-    pub blocked: BTreeSet<String>,
-    pub removed: Removed,
-    pub missing: BTreeSet<String>,
+    pub passes: Arc<Book>,
+    pub blocked: Arc<BTreeSet<String>>,
+    pub removed: Arc<Removed>,
+    pub missing: Arc<BTreeSet<String>>,
 }
 
 impl Newest {
@@ -145,7 +210,7 @@ pub fn replace(dir: &Path, name: &str, data: &impl Serialize) -> Result<(), ()> 
     let tmp = dir.join(format!("{name}.new"));
     let mut file =
         File::options().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(|_| ())?;
-    serde_json::to_writer(&mut file, data).map_err(|_| ())?;
+    file.write_all(&serde_json::to_vec(data).map_err(|_| ())?).map_err(|_| ())?;
     file.sync_all().map_err(|_| ())?;
     fs::rename(tmp, dir.join(name)).map_err(|_| ())
 }
@@ -325,7 +390,7 @@ mod tests {
     fn copies_rotate_and_removals_travel_with_them() {
         let lab = Lab::new();
         let dir = &lab.config.paid.backup_dir;
-        let snapshot = Snapshot { passes: Book::new(), blocked: BTreeSet::new() };
+        let snapshot = Snapshot { passes: Arc::default(), blocked: Arc::default() };
         let mut removed = Removed::new();
         let numbers = |kind| copies(dir, kind).unwrap().iter().map(|(n, _)| *n).collect::<Vec<_>>();
         copy(dir, &snapshot, &removed, 3).unwrap();
@@ -354,14 +419,14 @@ mod tests {
         write_private(&lab.config.paid.backup_dir.join(copied), fs::read(live.join(copied)).unwrap());
         let relay = lab.relay(Node::default());
         let state = crate::relay::held(&relay.state);
-        assert_eq!(serde_json::to_value(&state.book).unwrap(), kept[0]);
-        assert_eq!(serde_json::to_value(&state.blocked).unwrap(), kept[1]);
-        assert_eq!(serde_json::to_value(&state.missing).unwrap(), kept[2]);
+        assert_eq!(serde_json::to_value(&*state.records.passes).unwrap(), kept[0]);
+        assert_eq!(serde_json::to_value(&*state.records.blocked).unwrap(), kept[1]);
+        assert_eq!(serde_json::to_value(&*state.records.missing).unwrap(), kept[2]);
         let snapshot: Snapshot = load(&lab.config.paid.backup_dir.join(copied)).unwrap().unwrap();
-        assert_eq!(snapshot.passes, state.book);
+        assert_eq!(snapshot.passes, state.records.passes);
 
         // What this version writes keeps to the members the earlier readers know.
-        for pass in serde_json::to_value(&state.book).unwrap().as_object().unwrap().values() {
+        for pass in serde_json::to_value(&*state.records.passes).unwrap().as_object().unwrap().values() {
             let members = |value: &serde_json::Value| -> BTreeSet<String> {
                 value.as_object().into_iter().flatten().map(|(name, _)| name.clone()).collect()
             };

@@ -6,6 +6,7 @@ use crate::{
     auth::Refusal,
     limits::Usage,
     lnd::tests::{at, peer},
+    operations::RotatingTls,
     relay::held,
     testing::{
         HOST, Held, Lab, NOW, Name, Node, Outside, Served, Signer, StoppedClock, URL, attempt, authorize,
@@ -263,9 +264,10 @@ async fn the_checks_run_in_their_order_and_nothing_is_dialed_before_the_last() {
     let (holder, expired) = (Signer::new(1), Signer::new(2));
     let recorded = [HOST, "1.1.1.1", "10.0.0.1"].into_iter().chain(names.iter().map(|(name, _)| *name));
     let recorded: Vec<_> = recorded.collect();
-    relay.update(&holder.public(), |_, _| Ok(pass(&recorded))).unwrap();
+    relay.update(&holder.public(), |_, _| Ok(pass(&recorded))).await.unwrap();
     relay
         .update(&expired.public(), |_, _| Ok(crate::ledger::Pass { expires: NOW, ..pass(&[HOST]) }))
+        .await
         .unwrap();
     for host in ["1.1.1.1", "1.1.1.2", "9.9.9.8"] {
         relay.administer(Admin::Block(host.into())).await.unwrap();
@@ -303,7 +305,7 @@ async fn the_checks_run_in_their_order_and_nothing_is_dialed_before_the_last() {
     drop(slots);
     // Recording asks the same of an address, and says so (`WIR-18`).
     let buyer = Signer::new(4);
-    relay.update(&buyer.public(), |_, _| Ok(pass(&[]))).unwrap();
+    relay.update(&buyer.public(), |_, _| Ok(pass(&[]))).await.unwrap();
     for host in ["9.9.9.8", "10.0.0.1", "private.example", "blocked.example"] {
         let answer = relay.action(&buyer.control(&["record", host]), crate::testing::VISITOR).await;
         assert_eq!(answer, Ok((403, json!({"status": "refused", "reason": "address"}))), "{host}");
@@ -343,7 +345,7 @@ async fn each_wait_before_ok_has_its_deadline() {
     let lab = Lab::new();
     let relay = lab.relay(Node::default());
     let holder = Signer::new(1);
-    relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).unwrap();
+    relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).await.unwrap();
     *lab.world.outside.lock().unwrap() = Outside::Silent;
     for (silent, reason, code, limit) in
         [(true, "auth", 1008, timing().auth_timeout), (false, "dial", 1011, timing().dial_timeout)]
@@ -377,7 +379,7 @@ async fn the_lookup_takes_nothing_from_the_time_of_the_dial() {
     *lab.world.outside.lock().unwrap() = Outside::Silent;
     let relay = lab.relay(Node::default());
     let holder = Signer::new(1);
-    relay.update(&holder.public(), |_, _| Ok(pass(&["slow.example"]))).unwrap();
+    relay.update(&holder.public(), |_, _| Ok(pass(&["slow.example"]))).await.unwrap();
     let (server, mut client) = sockets(&lab.config, 4096).await;
     let client = async {
         authorize(&mut client, &holder, "slow.example", 22).await;
@@ -426,7 +428,7 @@ async fn the_first_fragment_of_a_message_before_ok_ends_the_connection() {
             lab.world.dials.lock().unwrap().clear();
             let _ = std::fs::remove_file(lab.state("passes.json"));
             let relay = lab.relay(Node::default());
-            relay.update(&holder.public(), |_, _| Ok(pass(&[HOST, "slow.example"]))).unwrap();
+            relay.update(&holder.public(), |_, _| Ok(pass(&[HOST, "slow.example"]))).await.unwrap();
             let host = if moment == Moment::WhileTheNameIsLookedUp { "slow.example" } else { HOST };
             let (server, mut client) = sockets(&lab.config, 4096).await;
             let client = async {
@@ -472,7 +474,7 @@ async fn a_pass_that_ends_while_its_dial_is_open_gets_no_ok() {
     let lab = Lab::new();
     let relay = lab.relay(Node::default());
     let holder = Signer::new(1);
-    relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).unwrap();
+    relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).await.unwrap();
     *lab.world.outside.lock().unwrap() = Outside::Silent;
     let (server, mut client) = sockets(&lab.config, 4096).await;
     let client = async {
@@ -486,4 +488,48 @@ async fn a_pass_that_ends_while_its_dial_is_open_gets_no_ok() {
     let (seen, ()) = tokio::join!(client, relay.tunnel(server, HOST, "22", places(&relay)));
     assert_eq!(seen, (json!({"ok": false, "reason": "destination"}), (1008, "destination".into())));
     assert!(held(&relay.state).allowed(&holder.public(), HOST, NOW).is_err());
+}
+
+#[tokio::test]
+async fn a_state_volume_that_hangs_holds_up_no_tunnel() {
+    let mut lab = Lab::new();
+    lab.config.limits.ledger_timeout = Duration::from_millis(50);
+    *lab.world.outside.lock().unwrap() = crate::testing::echo().await;
+    let tls = RotatingTls::new(&lab.config.tls, &lab.config.url, Some(&lab.world.trust)).unwrap();
+    let relay = lab.relay(Node::default());
+    relay.reconcile_once().await.unwrap();
+    let holder = Signer::new(1);
+    let key = holder.public();
+    relay.update(&key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
+    let (server, mut client) = sockets(&lab.config, 4096).await;
+    let client = async {
+        authorize(&mut client, &holder, HOST, 22).await;
+        assert_eq!(next(&mut client).await, Ok(json!({"ok": true})));
+        // Opening this for writing waits until somebody reads.
+        let pipe = lab.state("passes.json.new");
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let mut revoke = std::pin::pin!(relay.revoke(&key));
+        assert!(revoke.as_mut().now_or_never().is_none());
+        client.send(Message::binary(b"on".to_vec())).await.unwrap();
+        let back = tokio::select! { biased; back = client.next() => back, _ = &mut revoke => None };
+        assert_eq!(back.unwrap().unwrap(), Message::binary(b"on".to_vec()));
+        // The revocation is not acknowledged, and nothing is sold meanwhile.
+        assert!(revoke.await.is_err());
+        let report = relay.health_details(&tls);
+        assert_eq!(
+            (report.0, &report.1["ledger"], &report.1["sales"]),
+            (200, &json!("slow"), &json!("paused"))
+        );
+        let buy = relay.purchase(&Signer::new(2).public(), true, crate::testing::VISITOR).await;
+        assert_eq!(buy.unwrap().1["reason"], "sales-paused");
+        assert_eq!(relay.invoices.issued.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // The write ends in a failure, because a pipe cannot be synced. The next one can be made.
+        let reader = pipe.clone();
+        tokio::task::spawn_blocking(|| std::fs::read(reader)).await.unwrap().unwrap();
+        std::fs::remove_file(&pipe).unwrap();
+        relay.revoke(&key).await.unwrap();
+        assert_eq!(next(&mut client).await, Err((1008, "pass".into())));
+        assert_eq!(relay.health_details(&tls).1["ledger"], "ok");
+    };
+    tokio::join!(relay.tunnel(server, HOST, "22", places(&relay)), client);
 }

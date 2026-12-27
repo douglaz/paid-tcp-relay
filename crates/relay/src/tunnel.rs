@@ -188,7 +188,7 @@ impl<B: Invoices> Relay<B> {
             other => other?,
         };
         if state.removals(&claim.key, &claim.host) != claim.removals
-            || claim.address.is_some_and(|ip| state.blocked.contains(&ip.to_string()))
+            || claim.address.is_some_and(|ip| state.records.blocked.contains(&ip.to_string()))
         {
             return Err(Refusal::Destination);
         }
@@ -499,7 +499,7 @@ mod tests {
             let lab = Lab::new();
             let relay = lab.relay(Node::default());
             let key = Signer::new(1).public();
-            relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
+            relay.update(&key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
             // One byte can enter the transport. The rest is still in the WebSocket library.
             let (socket, mut client) = duplex(1);
             let (tcp, mut destination) = duplex(1024);
@@ -509,15 +509,15 @@ mod tests {
             let peer = async {
                 destination.write_all(b"queued payload").await.unwrap();
                 assert_eq!(client.read_u8().await.unwrap(), 0x82);
-                // That read only wakes the relay. The pass ends before it polls the write again.
+                // That read makes room for one byte more, which can go before the pass ends.
                 if block {
                     relay.administer(Admin::Block(HOST.into())).await.unwrap();
                 } else {
-                    relay.revoke(&key).unwrap();
+                    relay.revoke(&key).await.unwrap();
                 }
                 let mut rest = Vec::new();
                 client.read_to_end(&mut rest).await.unwrap();
-                assert!(rest.is_empty());
+                assert!(rest.len() <= 1, "{rest:?}");
             };
             tokio::join!(relay.forward(ws, opened), peer);
         }
@@ -529,7 +529,7 @@ mod tests {
             let lab = Lab::new();
             let relay = lab.relay(Node::default());
             let key = Signer::new(1).public();
-            relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
+            relay.update(&key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
             // The transport has no room from the beginning.
             let (mut socket, mut client) = duplex(1);
             socket.write_all(b"x").await.unwrap();
@@ -544,7 +544,7 @@ mod tests {
                 if block {
                     relay.administer(Admin::Block(HOST.into())).await.unwrap();
                 } else {
-                    relay.revoke(&key).unwrap();
+                    relay.revoke(&key).await.unwrap();
                 }
                 let mut seen = Vec::new();
                 client.read_to_end(&mut seen).await.unwrap();
@@ -560,7 +560,7 @@ mod tests {
         let lab = Lab::new();
         let relay = lab.relay(Node::default());
         let key = Signer::new(1).public();
-        relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
+        relay.update(&key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
         let before = claim(&key, Some(HOST.parse().unwrap()));
         let mut ended = std::pin::pin!(relay.terminated(&before));
         assert!(futures_util::FutureExt::now_or_never(ended.as_mut()).is_none());
@@ -580,7 +580,7 @@ mod tests {
         let lab = Lab::new();
         let relay = lab.relay(Node::default());
         let key = Signer::new(1).public();
-        relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
+        relay.update(&key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
         let claim = claim(&key, None);
         let ended = relay.terminated(&claim);
         tokio::pin!(ended);

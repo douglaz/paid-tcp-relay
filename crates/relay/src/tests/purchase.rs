@@ -136,10 +136,10 @@ async fn a_commit_that_may_not_last_shows_no_invoice_and_stops_everything() {
     let lab = Lab::new();
     let mut relay = lab.relay(Node::default());
     let holder = Signer::new(2);
-    relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).unwrap();
+    relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).await.unwrap();
     relay.reconcile_once().await.unwrap();
     // The replacement is written and renamed, but this descriptor cannot be synced.
-    relay.directory = fs::File::open("/dev/null").unwrap();
+    relay.directory = std::sync::Arc::new(fs::File::open("/dev/null").unwrap());
     for _ in 0..2 {
         assert!(relay.purchase(&Signer::new(1).public(), true, VISITOR).await.is_err());
     }
@@ -158,7 +158,7 @@ async fn an_invoice_is_shown_only_once_the_copy_volume_holds_its_quote() {
     let copies = &lab.config.paid.backup_dir;
     let shown = ask(1, true).await;
     assert_eq!(shown.0, 402);
-    relay.update(&key(2), |_, _| Ok(pass(&[HOST]))).unwrap();
+    relay.update(&key(2), |_, _| Ok(pass(&[HOST]))).await.unwrap();
 
     // A volume that hangs: opening this for writing waits until somebody reads.
     let pipe = copies.join("newest.json.new");
@@ -167,9 +167,9 @@ async fn an_invoice_is_shown_only_once_the_copy_volume_holds_its_quote() {
         assert_eq!(ask(3, buy).await.1["reason"], "payment-unavailable");
     }
     // The quote stands, and nothing else waits: not the ledger, and not a quote that was copied before.
-    let quote = held(&relay.state).book[&key(3)].pending.clone().unwrap();
+    let quote = held(&relay.state).records.passes[&key(3)].pending.clone().unwrap();
     assert_eq!(ask(1, true).await, shown);
-    relay.revoke(&key(2)).unwrap();
+    relay.revoke(&key(2)).await.unwrap();
     tokio::task::spawn_blocking({
         let pipe = pipe.clone();
         move || fs::read(pipe)
@@ -193,24 +193,23 @@ async fn an_invoice_is_shown_only_once_the_copy_volume_holds_its_quote() {
     assert_eq!(relay.purchase(&key(3), false, VISITOR).await.unwrap().1["status"], "active");
 }
 
-#[test]
-fn an_invoice_is_not_shown_after_a_change_that_came_while_it_was_copied() {
-    // The one thread for blocking work is taken until a test lets it go, and the copy waits for it.
-    let mut runtime = tokio::runtime::Builder::new_current_thread();
-    let runtime = runtime.enable_all().max_blocking_threads(1).build().unwrap();
-    let case = async |change: u8| {
+#[tokio::test]
+async fn an_invoice_is_not_shown_after_a_change_that_came_while_it_was_copied() {
+    for change in 0..4 {
         let lab = Lab::new();
         let relay = lab.relay(Node::default());
         relay.reconcile_once().await.unwrap();
-        let (taken, wait) = std::sync::mpsc::channel::<()>();
-        tokio::task::spawn_blocking(move || wait.recv());
+        // The copy waits until a test lets it go.
+        let turn = relay.operations.newest_turn.clone().lock_owned().await;
         let key = Signer::new(1).public();
         let mut asking = std::pin::pin!(relay.purchase(&key, true, VISITOR));
-        // It waits for the node first, and then for the copy.
-        for _ in 0..2 {
-            assert!(asking.as_mut().now_or_never().is_none());
-        }
-        let quote = held(&relay.state).book[&key].pending.clone().unwrap();
+        let waits = async {
+            while held(&relay.state).answered.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! { _ = &mut asking => panic!("no copy was needed"), _ = waits => {} }
+        let quote = held(&relay.state).records.passes[&key].pending.clone().unwrap();
         match change {
             0 => held(&relay.state).durable = false,
             1 => relay.invoice_result::<()>(Err(InvoiceError::WrongNode)).unwrap_err(),
@@ -220,15 +219,43 @@ fn an_invoice_is_not_shown_after_a_change_that_came_while_it_was_copied() {
             }
             _ => {}
         }
-        drop(taken);
+        drop(turn);
         let (code, answer) = asking.await.unwrap();
-        assert!(relay.quote_copied(&quote.hash).await);
-        (code, answer["reason"].as_str().unwrap_or_default().to_owned())
-    };
-    for change in 0..3 {
-        assert_eq!(runtime.block_on(case(change)), (200, "payment-unavailable".into()), "{change}");
+        if change == 3 {
+            assert_eq!(code, 402);
+        } else {
+            assert_eq!((code, &answer["reason"]), (200, &json!("payment-unavailable")), "{change}");
+        }
     }
-    assert_eq!(runtime.block_on(case(3)).0, 402);
+}
+
+#[test]
+fn a_change_goes_on_when_nobody_waits_for_it_and_the_next_one_comes_after() {
+    // The one thread for blocking work is taken until the test lets it go, as by a slow volume.
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().max_blocking_threads(1).build().unwrap();
+    runtime.block_on(async {
+        let mut lab = Lab::new();
+        lab.config.limits.ledger_timeout = Duration::from_millis(50);
+        let relay = lab.relay(Node::default());
+        let keys = [1, 2].map(|n| Signer::new(n).public());
+        for key in &keys {
+            relay.update(key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
+        }
+        let (taken, wait) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || wait.recv());
+        let slow = relay.administer(Admin::Revoke(keys[0].clone())).await.unwrap_err();
+        assert!(slow.contains("may still take effect"), "{slow}");
+        // It does not count before it is stored, and nothing overtakes it.
+        assert!(relay.revoke(&keys[1]).await.is_err());
+        let allowed = |n: usize| held(&relay.state).allowed(&keys[n], HOST, NOW).is_ok();
+        assert!(allowed(0) && allowed(1));
+        drop(taken);
+        relay.revoke(&keys[1]).await.unwrap();
+        assert!(!allowed(0) && !allowed(1));
+        let stored: ledger::Book = load(&lab.state("passes.json")).unwrap().unwrap();
+        assert!(keys.iter().all(|key| stored[key].revoked));
+    });
 }
 
 #[tokio::test]
@@ -244,13 +271,13 @@ async fn every_change_reaches_the_copy_volume() {
     };
     let changes = async {
         until(&|last| last.passes.is_empty()).await;
-        relay.update(&key, |_, _| Ok(pass(&[HOST, "1.1.1.1"]))).unwrap();
+        relay.update(&key, |_, _| Ok(pass(&[HOST, "1.1.1.1"]))).await.unwrap();
         until(&|last| last.passes.contains_key(&key)).await;
         relay.administer(Admin::Block("1.1.1.1".into())).await.unwrap();
         until(&|last| last.blocked.contains("1.1.1.1")).await;
         relay.administer(Admin::Remove { pass: key.clone(), host: HOST.into() }).await.unwrap();
         until(&|last| last.removed.contains_key(&key) && !last.passes[&key].hosts.contains(HOST)).await;
-        relay.revoke(&key).unwrap();
+        relay.revoke(&key).await.unwrap();
         until(&|last| last.passes[&key].revoked).await;
     };
     tokio::select! { _ = relay.follow_changes() => {}, _ = changes => {} }
@@ -302,14 +329,16 @@ async fn a_state_directory_behind_the_copy_does_not_start() {
     relay.purchase(&keys[0], true, VISITOR).await.unwrap();
     relay.invoices.answers(Ok(None));
     for key in &keys[1..] {
-        relay.update(key, |_, _| Ok(pass(&[HOST]))).unwrap();
+        relay.update(key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
     }
     let mut cases = Vec::new();
     for change in 0..3 {
         let older = Files::of(&lab);
         match change {
             0 => assert_eq!(relay.purchase(&keys[0], true, VISITOR).await.unwrap().0, 402),
-            1 => drop(relay.update(&keys[1], |_, _| Ok(ledger::Pass { expires: NOW + 5, ..pass(&[HOST]) }))),
+            1 => drop(
+                relay.update(&keys[1], |_, _| Ok(ledger::Pass { expires: NOW + 5, ..pass(&[HOST]) })).await,
+            ),
             _ => drop(relay.administer(Admin::Revoke(keys[2].clone())).await.unwrap()),
         }
         assert!(relay.changes_copied().await);
@@ -343,7 +372,7 @@ async fn a_directory_set_aside_for_a_restore_does_not_start_again() {
     let copy = fs::read(&newest).unwrap();
     // The directory goes on for long without a copy.
     for _ in 0..20 {
-        relay.update(&Signer::new(2).public(), |_, _| Ok(pass(&[HOST]))).unwrap();
+        relay.update(&Signer::new(2).public(), |_, _| Ok(pass(&[HOST]))).await.unwrap();
     }
     drop(relay);
     let aside = Files::of(&lab);
@@ -360,7 +389,7 @@ async fn a_directory_set_aside_for_a_restore_does_not_start_again() {
         relay.reconcile_once().await.unwrap();
         assert_eq!(relay.purchase(&key, true, VISITOR).await.unwrap().0, 402);
         // The other pass is sold again, so that both directories have the same keys.
-        relay.update(&Signer::new(2).public(), |_, _| Ok(pass(&[HOST]))).unwrap();
+        relay.update(&Signer::new(2).public(), |_, _| Ok(pass(&[HOST]))).await.unwrap();
         assert!(relay.changes_copied().await);
         drop(relay);
         let (now, last) = (Files::of(&lab), fs::read(&newest).unwrap());
@@ -375,21 +404,21 @@ async fn a_directory_set_aside_for_a_restore_does_not_start_again() {
 #[tokio::test]
 async fn any_number_of_starts_without_a_copy_leaves_the_state_good() {
     let lab = Lab::new();
-    let change = |relay: &Relay<Node>| {
-        relay.update(&Signer::new(1).public(), |_, _| Ok(pass(&[HOST]))).unwrap();
+    let change = async |relay: &Relay<Node>| {
+        relay.update(&Signer::new(1).public(), |_, _| Ok(pass(&[HOST]))).await.unwrap();
         ledger::starts(&lab.config.paid.state_dir).unwrap().len()
     };
     assert!(lab.relay(Node::default()).changes_copied().await);
     for _ in 0..2 * ledger::STARTS_KEPT {
         vacated(&lab.config.paid.state_dir);
-        change(&lab.relay(Node::default()));
+        change(&lab.relay(Node::default())).await;
     }
     assert!(starts(&lab));
     // With a copy that names the present start, the old ones go.
     let relay = lab.relay(Node::default());
-    assert_eq!(change(&relay), 2 * ledger::STARTS_KEPT + 2);
+    assert_eq!(change(&relay).await, 2 * ledger::STARTS_KEPT + 2);
     assert!(relay.changes_copied().await);
-    assert_eq!(change(&relay), ledger::STARTS_KEPT);
+    assert_eq!(change(&relay).await, ledger::STARTS_KEPT);
     assert!(relay.changes_copied().await);
     drop(relay);
     assert!(starts(&lab));
@@ -404,7 +433,7 @@ async fn a_stop_between_two_writes_never_blocks_the_start() {
         let relay = lab.relay(Node::default());
         relay.reconcile_once().await.unwrap();
         let [holder, buyer] = [1, 2].map(|n| Signer::new(n).public());
-        relay.update(&holder, |_, _| Ok(pass(&[HOST]))).unwrap();
+        relay.update(&holder, |_, _| Ok(pass(&[HOST]))).await.unwrap();
         assert_eq!(relay.purchase(&buyer, true, VISITOR).await.unwrap().0, 402);
         relay.invoices.answers(Err(InvoiceError::Missing));
         relay.reconcile_once().await.unwrap();
@@ -420,7 +449,7 @@ async fn a_stop_between_two_writes_never_blocks_the_start() {
         let _ = relay.administer(Admin::Settle { hash: format!("{:064x}", 1), paid_at: None }).await;
         if [STARTS, NEWEST].contains(&stopped) {
             assert!(!relay.changes_copied().await);
-            assert!(!held(&relay.state).book[&holder].hosts.contains(HOST));
+            assert!(!held(&relay.state).records.passes[&holder].hosts.contains(HOST));
             assert_eq!(fs::read(copies.join(NEWEST)).unwrap(), copy);
         }
         drop(relay);
@@ -441,7 +470,7 @@ async fn a_refusal_is_acknowledged_only_once_the_copy_volume_holds_it() {
     let holders = [1, 2, 3, 4].map(Signer::new);
     let hosts = [HOST, "1.1.1.1", HOST, HOST];
     for (holder, host) in holders.iter().zip(hosts) {
-        relay.update(&holder.public(), |_, _| Ok(pass(&[host]))).unwrap();
+        relay.update(&holder.public(), |_, _| Ok(pass(&[host]))).await.unwrap();
     }
     let ask = async |n: usize| {
         let key = holders[n].public();
@@ -538,7 +567,7 @@ async fn a_lapsed_invoice_is_reported_once_and_frees_the_key() {
     assert_eq!(lapsed, json!({"status": "expired", "expires": 0, "remaining": 4}));
     assert_eq!(relay.purchase(&key, false, VISITOR).await.unwrap().1["status"], "none");
     // Nothing began, so there is nothing to revoke.
-    assert!(relay.revoke(&key).is_err());
+    assert!(relay.revoke(&key).await.is_err());
     relay.invoices.answers(Ok(None));
     assert_eq!(relay.purchase(&key, true, VISITOR).await.unwrap().0, 402);
 }

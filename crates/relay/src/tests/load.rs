@@ -279,7 +279,7 @@ async fn a_connection_leaves_nothing_behind() {
     let year = Duration::from_secs(365 * 86400);
     for (path, bytes) in copies() {
         let copy: crate::ledger::Snapshot = serde_json::from_slice(&bytes).unwrap();
-        assert!(copy.passes == book && copy.blocked.is_empty(), "{}", path.display());
+        assert!(*copy.passes == book && copy.blocked.is_empty(), "{}", path.display());
         assert_eq!(bytes.len(), serde_json::to_vec(&copy).unwrap().len());
         // The name counts copies. It is no time.
         let name = path.file_stem().unwrap().to_str().unwrap().trim_start_matches("ledger-").to_owned();

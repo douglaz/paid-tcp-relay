@@ -45,7 +45,7 @@ impl Range {
         lab.world.resolver = resolver(&names).await;
         let mut relay = lab.relay(Node::default());
         for n in 1..=5 {
-            relay.update(&Signer::new(n).public(), |_, _| Ok(pass(hosts))).unwrap();
+            relay.update(&Signer::new(n).public(), |_, _| Ok(pass(hosts))).await.unwrap();
         }
         relay.usage = Usage::new(&relay.limits);
         Self { lab, relay, _clock }

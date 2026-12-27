@@ -195,7 +195,7 @@ pub struct Operations {
     newest_status: Mutex<Option<bool>>,
     copied: Arc<Mutex<Copied>>,
     /// Held by whoever writes `newest.json`.
-    newest_turn: Arc<tokio::sync::Mutex<()>>,
+    pub newest_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// What `newest.json` holds.
@@ -253,11 +253,11 @@ impl<B: Invoices> Relay<B> {
         InventoryStatus::read(&self.config.inventory_file, self.now(), self.limits.inventory_warning)
     }
 
-    fn health_details(&self, tls: &RotatingTls) -> (u16, Value) {
+    pub fn health_details(&self, tls: &RotatingTls) -> (u16, Value) {
         let inventory = self.inventory_status();
         let (durable, missing, unanswered) = {
             let state = held(&self.state);
-            (state.durable, state.missing.union(&state.unknown).count(), state.unanswered())
+            (state.durable, state.records.missing.union(&state.unknown).count(), state.unanswered())
         };
         let node = match *self.node.borrow() {
             NodeState::Checking => "checking",
@@ -290,7 +290,11 @@ impl<B: Invoices> Relay<B> {
         };
         let details = json!({
             "ready": ready,
-            "ledger": if durable { "ok" } else { "unavailable" },
+            "ledger": match (durable, self.overdue()) {
+                (false, _) => "unavailable",
+                (_, true) => "slow",
+                _ => "ok",
+            },
             "copies": copies,
             "inventory": inventory.message(self.limits.inventory_warning),
             "interfaces": if interfaces { "ok" } else { "unavailable" },
@@ -376,26 +380,16 @@ impl<B: Invoices> Relay<B> {
         if enough(&held(&copied)) {
             return true;
         }
-        let newest = {
-            let mut state = held(&self.state);
-            if self.store_number(&mut state).is_err() {
-                return false;
-            }
-            ledger::Newest {
-                starts: state.starts.clone(),
-                passes: state.book.clone(),
-                blocked: state.blocked.clone(),
-                removed: state.removed.clone(),
-                missing: state.missing.clone(),
-            }
-        };
+        let Ok((starts, records)) = self.numbered().await else { return false };
+        let ledger::Records { passes, blocked, removed, missing } = records;
+        let newest = ledger::Newest { starts, passes, blocked, removed, missing };
         let dir = self.config.backup_dir.clone();
         let written = tokio::task::spawn_blocking(move || {
             let _turn = turn;
             newest.write(&dir)?;
             let number = newest.starts.last().map_or(0, |start| start.number);
-            let quotes = newest.passes.into_values().filter_map(|pass| pass.pending);
-            let quotes = quotes.map(|quote| quote.hash).collect();
+            let quotes = newest.passes.values().filter_map(|pass| pass.pending.as_ref());
+            let quotes = quotes.map(|quote| quote.hash.clone()).collect();
             *held(&copied) = Copied { number, quotes };
             Ok::<_, ()>(())
         });
@@ -423,8 +417,8 @@ impl<B: Invoices> Relay<B> {
             tick.tick().await;
             let records = {
                 let state = held(&self.state);
-                let (passes, blocked) = (state.book.clone(), state.blocked.clone());
-                state.durable.then(|| (ledger::Snapshot { passes, blocked }, state.removed.clone()))
+                let ledger::Records { passes, blocked, removed, .. } = state.records.clone();
+                state.durable.then_some((ledger::Snapshot { passes, blocked }, removed))
             };
             let (dir, keep) = (self.config.backup_dir.clone(), self.limits.backup_keep);
             let copied = tokio::task::spawn_blocking(move || {
@@ -535,7 +529,7 @@ mod tests {
         std::fs::remove_dir(blocker).unwrap();
 
         let hash = "cd".repeat(32);
-        held(&relay.state).missing.insert(hash.clone());
+        Arc::make_mut(&mut held(&relay.state).records.missing).insert(hash.clone());
         held(&relay.state).unknown.extend([hash.clone(), "ab".repeat(32)]);
         relay.invoice_result::<()>(Err(InvoiceError::Unavailable)).unwrap_err();
         // The copies cannot be made while others can read the directory.

@@ -2,7 +2,7 @@
 
 use crate::{
     auth::{Refusal, public_key},
-    ledger::{self, Book, Invoice, Pass, Removed},
+    ledger::{self, Book, Edit, Invoice, Pass, Records, Removed},
     limits::Usage,
     lnd::{InvoiceError, Invoices, Lnd},
     machine::Machine,
@@ -11,14 +11,17 @@ use crate::{
     settings::Settings,
     timing::{Limits, timing},
 };
-use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     net::SocketAddr,
+    path::Path,
     sync::{Arc, Mutex, MutexGuard, Weak},
 };
-use tokio::sync::{OwnedMutexGuard, watch};
+use tokio::{
+    sync::{OwnedMutexGuard, watch},
+    time::{Instant, timeout_at},
+};
 
 /// Locks shared state. A holder that panicked may have left it half changed, so nobody goes on with it.
 pub fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -26,7 +29,7 @@ pub fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub struct State {
-    pub book: Book,
+    pub records: Records,
     /// Cleared when a write may not survive a crash. Nothing is served from a ledger in doubt.
     pub durable: bool,
     /// The starts behind this state. The last one is this process, with the number of the last change.
@@ -36,15 +39,13 @@ pub struct State {
     pub numbered: u64,
     /// Keys a new invoice is being made for.
     pub issuing: BTreeSet<String>,
-    /// Payment hashes given up without the node's word on them, kept for investigation.
-    pub missing: BTreeSet<String>,
     /// Payment hashes of quotes the node has no record of, as of its last answer.
     pub unknown: BTreeSet<String>,
     /// Payment hashes of open quotes that the node said, since the start, can still be paid, and
     /// did not forget since.
     pub answered: BTreeSet<String>,
-    pub blocked: BTreeSet<String>,
-    pub removed: Removed,
+    /// Since when a change is being written.
+    pub writing: Option<Instant>,
     /// By relay key and host, how often the operator removed it since the start. A connection from before a
     /// removal ends, even when the host was recorded again since.
     pub removals: BTreeMap<String, BTreeMap<String, u64>>,
@@ -58,22 +59,46 @@ impl State {
         self.starts.last().map_or(0, |start| start.number)
     }
 
+    /// Lets a stored change count. The tunnels that it ends are told.
+    fn apply(&mut self, records: Records, edit: &Edit) {
+        self.records = records;
+        match edit {
+            Edit::Pass(_, Pass { pending: None, bound_invoice: Some(hash), .. }) => {
+                self.answered.remove(hash);
+                self.unknown.remove(hash);
+            }
+            Edit::Refuse { pass, host } => {
+                *self.removals.entry(pass.clone()).or_default().entry(host.clone()).or_default() += 1;
+            }
+            _ => {}
+        }
+        if let Some(start) = self.starts.last_mut() {
+            start.number += 1;
+        }
+        self.changes.send_replace(());
+    }
+
     /// Checks 3 and 4 of `WIR-6`, and the part of check 5 that is known by name. Returns the pass's
     /// expiry.
     pub fn allowed(&self, key: &str, host: &str, now: u64) -> Result<u64, Refusal> {
-        let pass = self.book.get(key).filter(|pass| self.durable && pass.active(now)).ok_or(Refusal::Pass)?;
+        let pass = self
+            .records
+            .passes
+            .get(key)
+            .filter(|pass| self.durable && pass.active(now))
+            .ok_or(Refusal::Pass)?;
         // The removal decides, whether or not the pass itself could be stored without the host.
         if !pass.hosts.contains(host) || self.is_removed(key, host) {
             return Err(Refusal::Destination);
         }
-        if self.blocked.contains(host) {
+        if self.records.blocked.contains(host) {
             return Err(Refusal::Address);
         }
         Ok(pass.expires)
     }
 
     pub fn is_removed(&self, key: &str, host: &str) -> bool {
-        self.removed.get(key).is_some_and(|hosts| hosts.contains(host))
+        self.records.removed.get(key).is_some_and(|hosts| hosts.contains(host))
     }
 
     pub fn removals(&self, key: &str, host: &str) -> u64 {
@@ -83,13 +108,13 @@ impl State {
     /// The open quotes of which nobody knows since the start whether they were paid. While there are any, a
     /// relay restored from a copy may still owe somebody a pass.
     pub fn unanswered(&self) -> usize {
-        let quotes = self.book.values().filter_map(|pass| pass.pending.as_ref());
+        let quotes = self.records.passes.values().filter_map(|pass| pass.pending.as_ref());
         quotes.filter(|quote| !self.answered.contains(&quote.hash)).count()
     }
 
     /// Whether the operator blocked one of these addresses.
     pub fn blocks(&self, answers: &[SocketAddr]) -> bool {
-        answers.iter().any(|answer| self.blocked.contains(&answer.ip().to_string()))
+        answers.iter().any(|answer| self.records.blocked.contains(&answer.ip().to_string()))
     }
 }
 
@@ -101,20 +126,66 @@ pub enum NodeState {
     WrongNode,
 }
 
+/// The right to change the ledger. While it is held, nobody else does, so what its holder read stays true. The
+/// worker of a change shares it.
+pub struct Writer {
+    turn: Arc<OwnedMutexGuard<()>>,
+    until: Instant,
+}
+
+/// Replaces one file of the ledger, and only then lets the change count. When the replacement cannot be made, the
+/// old one stands. When it may not survive a crash, the whole ledger is in doubt until a restart.
+fn write(state: &Mutex<State>, dir: &Path, directory: &File, edit: Edit, trim: bool) -> Result<(), ()> {
+    let records = held(state).records.clone();
+    let records = records.write(dir, &edit)?;
+    let durable = directory.sync_all().is_ok();
+    {
+        let mut state = held(state);
+        state.durable &= durable;
+        state.apply(records, &edit);
+        if trim {
+            let excess = state.starts.len().saturating_sub(ledger::STARTS_KEPT);
+            state.starts.drain(..excess);
+        }
+    }
+    // The change stands without its number. Only a copy has to wait for that.
+    let _ = store_number(state, dir, directory);
+    durable.then_some(()).ok_or(())
+}
+
+/// Makes `starts.json` say how far the stored state is.
+fn store_number(state: &Mutex<State>, dir: &Path, directory: &File) -> Result<(), ()> {
+    let (starts, number) = {
+        let state = held(state);
+        if !state.durable || state.numbered == state.number() {
+            return state.durable.then_some(()).ok_or(());
+        }
+        (state.starts.clone(), state.number())
+    };
+    ledger::replace(dir, ledger::STARTS, &starts)?;
+    let durable = directory.sync_all().is_ok();
+    let mut state = held(state);
+    state.durable &= durable;
+    state.numbered = number;
+    durable.then_some(()).ok_or(())
+}
+
 pub struct Relay<B = Lnd> {
     pub url: String,
     pub config: Settings,
     pub limits: Limits,
     pub machine: Machine,
     pub invoices: B,
-    pub state: Mutex<State>,
+    pub state: Arc<Mutex<State>>,
+    /// Held by whoever changes the ledger.
+    writing: Arc<tokio::sync::Mutex<()>>,
     pub node: watch::Sender<NodeState>,
     /// By payment hash, the turns of those who ask the node about a quote now.
     turns: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     pub usage: Usage,
     pub operations: Operations,
     /// The state directory, locked against a second process.
-    pub directory: File,
+    pub directory: Arc<File>,
 }
 
 impl Relay {
@@ -184,26 +255,30 @@ impl<B: Invoices> Relay<B> {
             limits: limits.clone(),
             machine,
             invoices,
-            state: Mutex::new(State {
-                book,
+            state: Arc::new(Mutex::new(State {
+                records: Records {
+                    passes: book.into(),
+                    blocked: blocked.into(),
+                    removed: removed.into(),
+                    missing: Arc::new(missing),
+                },
                 durable: true,
                 starts,
                 numbered: 0,
                 issuing: BTreeSet::new(),
-                missing,
                 unknown: BTreeSet::new(),
                 answered: BTreeSet::new(),
-                blocked,
-                removed,
+                writing: None,
                 removals: BTreeMap::new(),
                 pace: Pace::new(restart, limits.paced_destinations),
                 changes: watch::channel(()).0,
-            }),
+            })),
+            writing: Arc::default(),
             node: watch::channel(NodeState::Checking).0,
             turns: Mutex::default(),
             usage: Usage::new(limits),
             operations: Operations::default(),
-            directory,
+            directory: directory.into(),
         })
     }
 
@@ -211,59 +286,67 @@ impl<B: Invoices> Relay<B> {
         (self.machine.clock)()
     }
 
-    /// Replaces one file of the ledger. When the replacement cannot be made, the old one stands. When
-    /// it may not survive a crash, the whole ledger is in doubt until a restart.
-    pub fn store(&self, state: &mut State, name: &str, data: &impl Serialize) -> Result<(), ()> {
-        ledger::replace(&self.config.state_dir, name, data)?;
-        state.durable = self.directory.sync_all().is_ok();
-        if let Some(start) = state.starts.last_mut() {
-            start.number += 1;
-        }
-        if self.operations.copied_since_start() {
-            let excess = state.starts.len().saturating_sub(ledger::STARTS_KEPT);
-            state.starts.drain(..excess);
-        }
-        // The change stands without its number. Only a copy has to wait for that.
-        let _ = self.store_number(state);
-        state.changes.send_replace(());
-        state.durable.then_some(()).ok_or(())
+    /// Waits for the change in hand, for as long as a request may wait for the ledger.
+    pub async fn writer(&self) -> Result<Writer, ()> {
+        let until = Instant::now() + self.limits.ledger_timeout;
+        let turn = timeout_at(until, self.writing.clone().lock_owned()).await.map_err(|_| ())?;
+        held(&self.state).durable.then(|| Writer { turn: Arc::new(turn), until }).ok_or(())
     }
 
-    /// Makes `starts.json` say how far the stored state is. Without that no copy may be made of it.
-    pub fn store_number(&self, state: &mut State) -> Result<(), ()> {
-        if state.durable && state.numbered != state.number() {
-            ledger::replace(&self.config.state_dir, ledger::STARTS, &state.starts)?;
-            state.durable = self.directory.sync_all().is_ok();
-            state.numbered = state.number();
-        }
-        state.durable.then_some(()).ok_or(())
+    /// Makes one change of the ledger, and returns once it is durable. A worker writes it, so that a slow volume
+    /// holds up no connection. The change goes on, and counts, even if nobody waits for its end.
+    pub async fn store(&self, writer: &Writer, edit: Edit) -> Result<(), ()> {
+        let (turn, state) = (writer.turn.clone(), self.state.clone());
+        let (dir, directory) = (self.config.state_dir.clone(), self.directory.clone());
+        let trim = self.operations.copied_since_start();
+        held(&self.state).writing = Some(Instant::now());
+        let written = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            let result = write(&state, &dir, &directory, edit, trim);
+            held(&state).writing = None;
+            result
+        });
+        timeout_at(writer.until, written).await.map_err(|_| ())?.map_err(|_| ())?
     }
 
-    pub fn commit(&self, state: &mut State, key: &str, pass: Pass) -> Result<Pass, ()> {
-        if let Some(hash) = pass.invoice_hash()
-            && state.book.iter().any(|(other, p)| other != key && p.invoice_hash() == Some(hash))
-        {
-            return Err(());
-        }
-        let mut next = state.book.clone();
-        next.insert(key.into(), pass.clone());
-        self.store(state, "passes.json", &next)?;
-        state.book = next;
-        Ok(pass)
+    /// Whether a change has been on its way to the disk for too long.
+    pub fn overdue(&self) -> bool {
+        held(&self.state).writing.is_some_and(|since| since.elapsed() >= self.limits.ledger_timeout)
     }
 
-    /// Changes one pass under the lock, and returns only once the change is durable.
-    pub fn update(
+    /// All records, with the starts behind them, once `starts.json` says how far they are. Without that no copy may
+    /// be made of them.
+    pub async fn numbered(&self) -> Result<(Vec<ledger::Start>, Records), ()> {
+        let numbered = || {
+            let state = held(&self.state);
+            let current = state.durable && state.numbered == state.number();
+            current.then(|| (state.starts.clone(), state.records.clone())).ok_or(())
+        };
+        if let Ok(records) = numbered() {
+            return Ok(records);
+        }
+        let turn = self.writing.clone().lock_owned().await;
+        let (dir, directory, state) =
+            (self.config.state_dir.clone(), self.directory.clone(), self.state.clone());
+        let written = tokio::task::spawn_blocking(move || (store_number(&state, &dir, &directory), turn));
+        let (stored, _turn) = written.await.map_err(|_| ())?;
+        stored?;
+        numbered()
+    }
+
+    /// Changes one pass, and returns only once the change is durable.
+    pub async fn update(
         &self,
         key: &str,
         edit: impl FnOnce(Option<Pass>, &State) -> Result<Pass, ()>,
     ) -> Result<Pass, ()> {
-        let mut state = held(&self.state);
-        if !state.durable {
-            return Err(());
-        }
-        let pass = edit(state.book.get(key).cloned(), &state)?;
-        self.commit(&mut state, key, pass)
+        let writer = self.writer().await?;
+        let pass = {
+            let state = held(&self.state);
+            edit(state.records.passes.get(key).cloned(), &state)?
+        };
+        self.store(&writer, Edit::Pass(key.into(), pass.clone())).await?;
+        Ok(pass)
     }
 
     /// Passes a node's answer on, and keeps what a failure says about the node itself.
@@ -299,7 +382,8 @@ impl<B: Invoices> Relay<B> {
         }
         self.invoice_result(self.invoices.verify().await)?;
         let pending: Vec<_> = held(&self.state)
-            .book
+            .records
+            .passes
             .iter()
             .filter_map(|(key, pass)| Some((key.clone(), pass.pending.clone()?)))
             .collect();
@@ -332,6 +416,7 @@ impl<B: Invoices> Relay<B> {
     pub fn sales_open(&self) -> bool {
         self.config.sales_enabled
             && held(&self.state).durable
+            && !self.overdue()
             && *self.node.borrow() == NodeState::Ready
             && self.deliverable()
     }
@@ -362,7 +447,7 @@ impl<B: Invoices> Relay<B> {
         {
             // Whoever had the turn before may have decided it.
             let state = held(&self.state);
-            let pass = state.book.get(key).filter(|_| state.durable).ok_or(())?;
+            let pass = state.records.passes.get(key).filter(|_| state.durable).ok_or(())?;
             if pass.pending.as_ref().is_none_or(|quote| quote.hash != invoice.hash) {
                 return Ok(pass.clone());
             }
@@ -374,43 +459,49 @@ impl<B: Invoices> Relay<B> {
             state.answered.remove(&invoice.hash);
         }
         let settlement = self.invoice_result(result)?;
-        let mut state = held(&self.state);
-        state.unknown.remove(&invoice.hash);
-        if !state.durable || self.wrong_node() {
-            return Err(());
-        }
-        let pass = state.book.get(key).cloned().ok_or(())?;
-        match settlement {
-            Some(at) => self.conclude(&mut state, key, pass, at),
-            None => {
-                state.answered.insert(invoice.hash.clone());
-                Ok(pass)
+        held(&self.state).unknown.remove(&invoice.hash);
+        let writer = match settlement {
+            Some(_) => Some(self.writer().await?),
+            None => None,
+        };
+        let pass = {
+            let mut state = held(&self.state);
+            if !state.durable || self.wrong_node() {
+                return Err(());
             }
+            if settlement.is_none() {
+                state.answered.insert(invoice.hash.clone());
+            }
+            state.records.passes.get(key).cloned().ok_or(())?
+        };
+        match writer.zip(settlement) {
+            Some((writer, at)) => self.conclude(&writer, key, pass, at).await,
+            None => Ok(pass),
         }
     }
 
     /// Ends a quote: paid at `at`, or lapsed unpaid when that is 0.
-    pub fn conclude(&self, state: &mut State, key: &str, mut pass: Pass, at: u64) -> Result<Pass, ()> {
+    pub async fn conclude(&self, writer: &Writer, key: &str, mut pass: Pass, at: u64) -> Result<Pass, ()> {
         let invoice = pass.pending.take().ok_or(())?;
         pass.expires = match at {
             0 => 0,
             at if at <= self.now() => at.checked_add(invoice.length).ok_or(())?,
             _ => return Err(()),
         };
-        state.answered.remove(&invoice.hash);
         pass.bound_invoice = Some(invoice.hash);
-        self.commit(state, key, pass)
+        self.store(writer, Edit::Pass(key.into(), pass.clone())).await?;
+        Ok(pass)
     }
 
     /// Ends a pass for good (`PAS-5`, `PAS-9`). A key without one has nothing to revoke, and one that is
     /// revoked already needs no change.
-    pub fn revoke(&self, key: &str) -> Result<(), ()> {
-        let mut state = held(&self.state);
-        let pass = state.book.get(key).filter(|pass| state.durable && pass.pending.is_none());
-        let mut pass = pass.filter(|pass| pass.began()).ok_or(())?.clone();
+    pub async fn revoke(&self, key: &str) -> Result<(), ()> {
+        let writer = self.writer().await?;
+        let pass = held(&self.state).records.passes.get(key).cloned();
+        let mut pass = pass.filter(|pass| pass.pending.is_none() && pass.began()).ok_or(())?;
         if !pass.revoked {
             pass.revoked = true;
-            self.commit(&mut state, key, pass)?;
+            self.store(&writer, Edit::Pass(key.into(), pass)).await?;
         }
         Ok(())
     }

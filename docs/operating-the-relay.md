@@ -156,7 +156,7 @@ exists on the public listener.
 
 | Member | Good value | Otherwise |
 |---|---|---|
-| `ledger` | `ok` | the state could not be written: free the disk and start the relay again |
+| `ledger` | `ok` | `unavailable`: the state could not be written: free the disk and start the relay again. `slow`: a change has been on its way to `state_dir` for longer than `ledger_timeout`: look at the volume |
 | `inventory` | `current` | replace the inventory |
 | `interfaces` | `ok` | the machine's addresses cannot be listed: allow `AF_NETLINK` |
 | `tls` | `ok` | the new pair is unusable, or the certificate has expired |
@@ -166,7 +166,11 @@ exists on the public listener.
 | `missing_invoices` | `0` | see [Payments that need a decision](#payments-that-need-a-decision); it can stay above `0` for good |
 | `unanswered_quotes` | `0` | open quotes about which the node has said nothing conclusive since the start: see [Backup and restore](#backup-and-restore) |
 
-The node and the copies do not make the relay unready, so watch those members as well.
+The node, the copies and a slow ledger do not make the relay unready, so watch those members as well.
+
+A slow volume under `state_dir` holds up no tunnel. Only what needs a change waits for it: a purchase, a record, a
+revocation and the operator's commands. Each waits for `ledger_timeout` and is then refused, while the change goes on
+and counts once it is stored. Until then nothing is sold.
 
 ## Operator commands
 

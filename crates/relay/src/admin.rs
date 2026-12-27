@@ -5,10 +5,10 @@ use crate::{
     auth::public_key,
     bolt11::payable_until,
     config::Config,
-    ledger::{Invoice, Pass},
+    ledger::{Edit, Invoice, Pass},
     lnd::{InvoiceError, Invoices},
     policy::canonical,
-    relay::{Relay, State, held},
+    relay::{Relay, State, Writer, held},
     timing::Limits,
 };
 use data_encoding::HEXLOWER;
@@ -51,15 +51,17 @@ pub enum Admin {
 type Reply = Result<Vec<String>, String>;
 
 const FAILED: &str = "the change could not be stored";
+const SLOW: &str = "the change is not stored yet, because the state volume is slow, and may still take effect: \
+                    repeat the command";
 const UNCOPIED: &str = "the change is in force, but newest.json does not hold it yet, so a restore could undo it: \
                         repeat the command";
 const KNOWN: &str = "the node has not said just now that it does not know that invoice, and only then can it be \
                      settled by hand";
 
-/// One exchange on the socket, with the wait for the copy or the question to the node that a command can take.
-/// Such a question can have to wait for another about the same quote.
+/// One exchange on the socket, with the waits for the ledger, its copy and the node that a command can take.
+/// A question to the node can have to wait for another about the same quote.
 fn patience(limits: &Limits) -> Duration {
-    limits.handshake_timeout + 2 * limits.node_timeout + limits.copy_timeout
+    limits.handshake_timeout + 2 * limits.node_timeout + limits.ledger_timeout + limits.copy_timeout
 }
 
 pub fn listener(dir: &Path) -> Result<UnixListener, String> {
@@ -89,97 +91,113 @@ impl<B: Invoices> Relay<B> {
     pub async fn administer(&self, command: Admin) -> Reply {
         match command {
             Admin::Settle { hash, paid_at } => self.settle_by_hand(&hash, paid_at).await,
-            // What the operator refused must outlast the state directory (`PAS-10`).
-            refusal @ (Admin::Revoke(_) | Admin::Block(_) | Admin::Remove { .. }) => {
-                let reply = self.change(refusal)?;
-                self.changes_copied().await.then_some(reply).ok_or(UNCOPIED.into())
-            }
-            other => self.change(other),
-        }
-    }
-
-    /// Every command that needs nobody but the relay itself.
-    fn change(&self, command: Admin) -> Reply {
-        let done = |result: Result<(), ()>| result.map(|()| Vec::new()).map_err(|()| FAILED.into());
-        let mut state = held(&self.state);
-        if !state.durable {
-            return Err("the ledger is unavailable until a restart".into());
-        }
-        match command {
             Admin::Find(host) => {
-                let holders = state.book.iter().filter(|(_, pass)| pass.hosts.contains(&host));
+                let state = held(&self.state);
+                let holders = state.records.passes.iter().filter(|(_, pass)| pass.hosts.contains(&host));
                 let holders = holders.map(|(key, _)| key).filter(|key| !state.is_removed(key, &host));
                 let mut keys: Vec<_> = holders.cloned().collect();
                 keys.sort_unstable();
                 Ok(keys)
             }
+            Admin::Unknown => {
+                let state = held(&self.state);
+                let passes = state.records.passes.iter();
+                let quotes = passes.filter_map(|(key, pass)| Some((key, pass.pending.as_ref()?)));
+                let unknown = quotes.filter(|(_, quote)| state.unknown.contains(&quote.hash));
+                Ok(unknown.map(|(key, quote)| format!("{} {key}", quote.hash)).collect())
+            }
+            // What the operator refused must outlast the state directory (`PAS-10`).
+            refusal @ (Admin::Revoke(_) | Admin::Block(_) | Admin::Remove { .. }) => {
+                let reply = self.change(refusal).await?;
+                self.changes_copied().await.then_some(reply).ok_or(UNCOPIED.into())
+            }
+            other => self.change(other).await,
+        }
+    }
+
+    /// What to say of a change that did not get onto the disk.
+    fn unstored(&self) -> String {
+        let state = held(&self.state);
+        match (state.durable, state.writing) {
+            (false, _) => "the ledger is unavailable until a restart",
+            (_, Some(_)) => SLOW,
+            _ => FAILED,
+        }
+        .into()
+    }
+
+    /// Every command that changes the ledger and needs nobody but the relay itself.
+    async fn change(&self, command: Admin) -> Reply {
+        let writer = self.writer().await.map_err(|()| self.unstored())?;
+        let done = |result: Result<(), ()>| result.map(|()| Vec::new()).map_err(|()| self.unstored());
+        match command {
             Admin::Revoke(key) => {
-                drop(state);
-                self.revoke(&key).map(|()| Vec::new()).map_err(|()| "that key has no pass to revoke".into())
+                drop(writer);
+                let pass = held(&self.state).records.passes.get(&key).cloned();
+                if !pass.is_some_and(|pass| pass.pending.is_none() && pass.began()) {
+                    return Err("that key has no pass to revoke".into());
+                }
+                done(self.revoke(&key).await)
             }
             Admin::Block(host) if canonical(&host) => {
-                let mut next = state.blocked.clone();
-                if !next.insert(host) {
+                if held(&self.state).records.blocked.contains(&host) {
                     return Ok(Vec::new());
                 }
-                done(self.store(&mut state, "blocked.json", &next).map(|()| state.blocked = next))
+                done(self.store(&writer, Edit::Block(host)).await)
             }
             Admin::Remove { pass, host } => {
-                if !state.is_removed(&pass, &host) {
-                    if !state.book.get(&pass).is_some_and(|pass| pass.hosts.contains(&host)) {
+                let (removed, listed) = {
+                    let state = held(&self.state);
+                    let listed = state.records.passes.get(&pass).is_some_and(|p| p.hosts.contains(&host));
+                    (state.is_removed(&pass, &host), listed)
+                };
+                if !removed {
+                    if !listed {
                         return Err("that pass does not hold that destination".into());
                     }
-                    let mut next = state.removed.clone();
-                    next.entry(pass.clone()).or_default().insert(host.clone());
-                    if self.store(&mut state, "removed.json", &next).is_err() {
-                        return Err(FAILED.into());
-                    }
-                    state.removed = next;
-                    *state.removals.entry(pass.clone()).or_default().entry(host.clone()).or_default() += 1;
+                    let edit = Edit::Refuse { pass: pass.clone(), host: host.clone() };
+                    done(self.store(&writer, edit).await)?;
                 }
                 // The stored removal decides from here on. If the pass still lists the host, the next start
                 // takes it off.
-                self.strike(&mut state, &pass, &host).map(|()| Vec::new()).map_err(|()| {
+                self.strike(&writer, &pass, &host).await.map(|()| Vec::new()).map_err(|()| {
                     "the destination is refused from now on, but the pass could not be stored without it: \
                      repeat the command"
                         .into()
                 })
             }
             Admin::Allow { pass, host } => {
-                if !state.is_removed(&pass, &host) {
+                if !held(&self.state).is_removed(&pass, &host) {
                     return Err("that destination was not removed from that pass".into());
                 }
                 // Only a new record brings the host back.
-                if self.strike(&mut state, &pass, &host).is_err() {
-                    return Err(FAILED.into());
-                }
-                let mut next = state.removed.clone();
-                // The key stays, with no hosts, so that the file never looks like a lost one.
-                next.entry(pass).or_default().remove(&host);
-                done(self.store(&mut state, "removed.json", &next).map(|()| state.removed = next))
+                done(self.strike(&writer, &pass, &host).await)?;
+                done(self.store(&writer, Edit::Allow { pass, host }).await)
             }
-            Admin::Unknown => {
-                let quotes = state.book.iter().filter_map(|(key, pass)| Some((key, pass.pending.as_ref()?)));
-                let unknown = quotes.filter(|(_, quote)| state.unknown.contains(&quote.hash));
-                Ok(unknown.map(|(key, quote)| format!("{} {key}", quote.hash)).collect())
-            }
-            Admin::Settle { .. } => Err(KNOWN.into()),
             Admin::Block(_) => Err("that is no destination as passes record one".into()),
+            Admin::Find(_) | Admin::Unknown | Admin::Settle { .. } => Err("that changes nothing".into()),
         }
     }
 
     /// Takes a removed host off the pass's own record.
-    fn strike(&self, state: &mut State, key: &str, host: &str) -> Result<(), ()> {
-        let Some(mut pass) = state.book.get(key).cloned() else { return Ok(()) };
-        if pass.hosts.remove(host) { self.commit(state, key, pass).map(drop) } else { Ok(()) }
+    async fn strike(&self, writer: &Writer, key: &str, host: &str) -> Result<(), ()> {
+        let pass = held(&self.state).records.passes.get(key).cloned();
+        let Some(mut pass) = pass else { return Ok(()) };
+        if !pass.hosts.remove(host) {
+            return Ok(());
+        }
+        self.store(writer, Edit::Pass(key.into(), pass)).await
     }
 
     /// Asks the node about the quote now, and goes on only if it does not know the invoice. An earlier answer
     /// may be out of date. Nobody else decides the quote meanwhile, because this holds its turn.
     async fn settle_by_hand(&self, hash: &str, paid_at: Option<u64>) -> Reply {
         let waiting = |state: &State| -> Result<(String, Pass, Invoice), String> {
-            let mut quotes =
-                state.book.iter().filter_map(|(key, pass)| Some((key, pass, pass.pending.as_ref()?)));
+            let mut quotes = state
+                .records
+                .passes
+                .iter()
+                .filter_map(|(key, pass)| Some((key, pass, pass.pending.as_ref()?)));
             let (key, pass, quote) = quotes
                 .find(|(_, _, quote)| quote.hash == hash)
                 .ok_or("no quote is waiting for that payment hash")?;
@@ -206,22 +224,17 @@ impl<B: Invoices> Relay<B> {
             let _ = self.invoice_result(answer);
             return Err(KNOWN.into());
         }
-        let mut state = held(&self.state);
-        if !state.durable || self.wrong_node() {
+        let writer = self.writer().await.map_err(|()| self.unstored())?;
+        if self.wrong_node() {
             return Err("the relay changed while the node was asked, and nothing was settled".into());
         }
-        let settle = || -> Result<(), ()> {
+        let settle = async {
             if paid_at.is_none() {
-                let mut next = state.missing.clone();
-                next.insert(hash.into());
-                self.store(&mut state, "missing.json", &next)?;
-                state.missing = next;
+                self.store(&writer, Edit::Missing(hash.into())).await?;
             }
-            self.conclude(&mut state, &key, pass, paid_at.unwrap_or(0))?;
-            state.unknown.remove(hash);
-            Ok(())
+            self.conclude(&writer, &key, pass, paid_at.unwrap_or(0)).await
         };
-        settle().map(|()| Vec::new()).map_err(|()| FAILED.into())
+        settle.await.map(|_| Vec::new()).map_err(|()| self.unstored())
     }
 
     pub async fn admin(&self, listener: UnixListener) {
@@ -332,7 +345,7 @@ mod tests {
         let relay = lab.relay(Node::default());
         let (holder, other) = (Signer::new(1), Signer::new(2));
         for signer in [&holder, &other] {
-            relay.update(&signer.public(), |_, _| Ok(pass(&[HOST, "1.1.1.1"]))).unwrap();
+            relay.update(&signer.public(), |_, _| Ok(pass(&[HOST, "1.1.1.1"]))).await.unwrap();
         }
         let named = |pass: &Signer| (pass.public(), HOST.to_owned());
         let (key, host) = named(&holder);
@@ -370,7 +383,7 @@ mod tests {
         let relay = lab.relay(Node::default());
         let holder = Signer::new(1);
         let (key, host) = (holder.public(), HOST.to_owned());
-        relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
+        relay.update(&key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
         // The next replacement of passes.json cannot be made.
         let blocker = lab.state("passes.json.new");
         fs::create_dir(&blocker).unwrap();
@@ -410,7 +423,7 @@ mod tests {
         };
         // While the node knows the invoice, its answer decides.
         assert!(relay.administer(settle(0, Some(NOW - 5))).await.is_err());
-        let stands = |n: usize| held(&relay.state).book[&keys[n]].pending.is_some();
+        let stands = |n: usize| held(&relay.state).records.passes[&keys[n]].pending.is_some();
         relay.invoices.answers(Err(InvoiceError::Missing));
         relay.reconcile_once().await.unwrap();
         for buy in [true, false] {
@@ -458,7 +471,7 @@ mod tests {
         relay.invoices.answers(Ok(None));
         assert_eq!(relay.purchase(&keys[1], true, VISITOR).await.unwrap().0, 402);
         let again = Pass { pending: Some(quote(0)), ..Pass::default() };
-        let again = relay.update(&Signer::new(3).public(), |_, _| Ok(again));
+        let again = relay.update(&Signer::new(3).public(), |_, _| Ok(again)).await;
         assert!(again.is_err());
     }
 
@@ -490,7 +503,7 @@ mod tests {
         let (swept, by_hand) = tokio::join!(sweep, by_hand);
         assert!(swept.is_ok() && by_hand.is_err());
         let state = held(&relay.state);
-        assert!(state.missing.is_empty() && state.book[&key].active(relay.now()));
+        assert!(state.records.missing.is_empty() && state.records.passes[&key].active(relay.now()));
     }
 
     #[tokio::test]
@@ -498,7 +511,7 @@ mod tests {
         let lab = Lab::new();
         let relay = lab.relay(Node::default());
         let key = Signer::new(1).public();
-        relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
+        relay.update(&key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
         let listener = listener(&lab.config.paid.state_dir).unwrap();
         let commands = async {
             let answers = |action: &'static str| {
