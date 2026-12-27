@@ -27,13 +27,14 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::{Error, Message};
 
-/// A socket whose silent peer is noticed, and whose stalled writes end it.
+/// A socket whose silent peer is noticed, whose stalled writes end it, and whose small writes go out at once.
 pub fn transport(tcp: TcpStream, limits: &Limits) -> std::io::Result<impl Io + use<>> {
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(limits.keepalive_idle)
         .with_interval(limits.keepalive_interval)
         .with_retries(limits.keepalive_probes);
     socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive)?;
+    tcp.set_nodelay(true)?;
     Ok(limit_writes(tcp, limits.write_stall))
 }
 
@@ -436,6 +437,17 @@ mod tests {
         let said = format!("{ending:?}");
         finish(&mut server, ending, unsent, &flow, lab.config.limits.send_timeout).await;
         said
+    }
+
+    #[tokio::test]
+    async fn a_small_write_goes_out_at_once() {
+        // Both sockets of a tunnel pass through here.
+        let (listener, _) = crate::testing::destination().await;
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap().into_std().unwrap();
+        let same = TcpStream::from_std(tcp.try_clone().unwrap()).unwrap();
+        assert!(!tcp.nodelay().unwrap());
+        let _transport = transport(same, &Lab::new().config.limits).unwrap();
+        assert!(tcp.nodelay().unwrap());
     }
 
     #[tokio::test(start_paused = true)]
