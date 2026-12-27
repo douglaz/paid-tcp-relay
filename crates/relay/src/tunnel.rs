@@ -14,7 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use std::{
     future::poll_fn,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -243,40 +243,54 @@ impl<B: Invoices> Relay<B> {
             let removals = state.removals(&key, host);
             Claim { key, host: host.to_owned(), address: None, removals }
         };
-        let deadline = Instant::now() + timing().dial_timeout;
 
         let check = async {
             if !self.config.covers(port) {
                 return Err(Refusal::Port);
             }
+            // The lookup has a deadline of its own.
             let answers = dns::resolve(self.machine.resolver, host, port).await?;
-            if held(&self.state).blocks(&answers) {
-                return Err(Refusal::Address);
-            }
-            self.config.admit(&answers, (self.machine.interfaces)(), self.now())
+            self.eligible(&held(&self.state), &answers).map(|_| answers)
         };
-        let to = tokio::select! { biased;
+        let answers = tokio::select! { biased;
+            ending = early(ws) => return Err(ending.into()),
+            reason = self.terminated(&claim) => return Err(reason.into()),
+            checked = check => checked?,
+        };
+        let deadline = Instant::now() + timing().dial_timeout;
+        // One step under the lock (`DST-3`, `WIR-7`): the pass and every answer pass again, every count has
+        // room and is taken, and the dial starts, which it does when it is first polled. So each dial that
+        // is counted has started, and each that has started is counted.
+        let start = poll_fn(|cx| {
+            let mut state = held(&self.state);
+            self.standing(&state, &claim)?;
+            let to = self.eligible(&state, &answers)?;
+            let session = self.usage.session(&claim.key)?;
+            state.pace.start(&claim.key, host, to.ip(), Instant::now())?;
+            let mut dial = (self.machine.connect)(to);
+            let first = dial.as_mut().poll(cx);
+            Poll::Ready(Ok::<_, Refusal>((to.ip(), session, dial, first)))
+        });
+        let (address, session, dial, first) = tokio::select! { biased;
             ending = early(ws) => return Err(ending.into()),
             reason = self.terminated(&claim) => return Err(reason.into()),
             _ = sleep_until(deadline) => return Err(Refusal::Dial.into()),
-            checked = check => checked?,
+            started = start => started?,
         };
-        let address = to.ip();
         claim.address = Some(address);
-        let session = self.usage.session(&claim.key)?;
-        // One atomic step (`DST-3`): the pass still stands, every count has room and is taken, and only then
-        // is there a dial.
-        let dial = {
-            let mut state = held(&self.state);
-            self.standing(&state, &claim)?;
-            state.pace.start(&claim.key, host, address, Instant::now())?;
-            (self.machine.connect)(to)
+        let dialed = async {
+            match first {
+                Poll::Ready(dialed) => dialed,
+                Poll::Pending => dial.await,
+            }
         };
         let tcp = tokio::select! { biased;
             ending = early(ws) => return Err(ending.into()),
             reason = self.terminated(&claim) => return Err(reason.into()),
             _ = sleep_until(deadline) => return Err(Refusal::Dial.into()),
-            dialed = dial => dialed.and_then(|tcp| transport(tcp, &self.limits)).map_err(|_| Refusal::Dial)?,
+            dialed = dialed => {
+                dialed.and_then(|tcp| transport(tcp, &self.limits)).map_err(|_| Refusal::Dial)?
+            }
         };
         let mut begun = false;
         let send = poll_fn(|cx| {
@@ -295,6 +309,14 @@ impl<B: Invoices> Relay<B> {
             Err(_) if begun => Err(Ending::Disconnect.into()),
             Err(stop) => Err(stop),
         }
+    }
+
+    /// `DST-4` and the operator's blocks for a whole list of answers. Returns the address to dial.
+    pub fn eligible(&self, state: &State, answers: &[SocketAddr]) -> Result<SocketAddr, Refusal> {
+        if state.blocks(answers) {
+            return Err(Refusal::Address);
+        }
+        self.config.admit(answers, (self.machine.interfaces)(), self.now())
     }
 
     async fn forward(&self, mut ws: Ws, opened: Opened<'_, impl Io>) {

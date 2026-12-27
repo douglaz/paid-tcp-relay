@@ -5,13 +5,25 @@ use crate::{
     limits::Usage,
     relay::{Relay, held},
     testing::{
-        Held, Lab, Name, Node, Outside, Signer, StoppedClock, attempt, authorize, pass, places, resolver,
-        sockets,
+        Held, Lab, Name, Node, Outside, Signer, StoppedClock, attempt, authorize, next, pass, places,
+        resolver, sockets,
     },
     timing::timing,
 };
-use std::{net::IpAddr, sync::Arc, time::Duration};
-use tokio::time::advance;
+use futures_util::FutureExt;
+use std::{
+    net::IpAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncWriteExt, DuplexStream},
+    time::advance,
+};
+use tokio_tungstenite::WebSocketStream;
 
 const FIRST: &str = "8.8.8.8";
 const SECOND: &str = "1.1.1.1";
@@ -163,6 +175,49 @@ async fn a_started_dial_counts_whatever_becomes_of_it_and_a_refused_one_does_not
     *range.lab.world.outside.lock().unwrap() = Outside::Refused;
     advance(timing().min_spacing).await;
     assert_eq!(range.attempt(1, FIRST).await, "started");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dial_is_counted_exactly_when_it_starts() {
+    let others = [("two.example", Name::Has(vec![FIRST, SECOND]))];
+    let mut range = Range::new(&others, &["two.example", FIRST]).await;
+    // The answer that is not dialed becomes an address of this machine right after check 5 passed.
+    let looks = AtomicUsize::new(0);
+    range.relay.machine.interfaces = Box::new(move || match looks.fetch_add(1, Relaxed) {
+        0 => Some(vec![]),
+        _ => Some(vec![SECOND.parse().unwrap()]),
+    });
+    let config = range.lab.config.clone();
+    let refused = attempt(&range.relay, &config, &Signer::new(1), "two.example", 22).await;
+    assert_eq!((refused, range.dials()), (("address".into(), 1008), 0));
+
+    // A message comes in at that same moment, or while the step that starts the dial is under way.
+    for (moment, dials) in [(0, 0), (1, 1)] {
+        let (server, mut ws) = sockets(&config, 4096).await;
+        let slot = Arc::new(Mutex::new(None::<WebSocketStream<DuplexStream>>));
+        let (client, looks) = (slot.clone(), AtomicUsize::new(0));
+        range.relay.machine.interfaces = Box::new(move || {
+            if looks.fetch_add(1, Relaxed) == moment {
+                let message = [0x82, 0x81, 0, 0, 0, 0, 1];
+                let mut client = client.lock().unwrap();
+                client.as_mut().unwrap().get_mut().write_all(&message).now_or_never().unwrap().unwrap();
+            }
+            Some(vec![])
+        });
+        let authorized = async {
+            authorize(&mut ws, &Signer::new(1), FIRST, 22).await;
+            *slot.lock().unwrap() = Some(ws);
+        };
+        tokio::join!(authorized, range.relay.tunnel(server, FIRST, "22", places(&range.relay)));
+        let mut ws = slot.lock().unwrap().take().unwrap();
+        assert_eq!((next(&mut ws).await, range.dials()), (Err((1002, String::new())), dials));
+    }
+
+    // Only the dial that started has taken anything.
+    range.relay.machine.interfaces = Box::new(|| Some(vec![]));
+    assert_eq!(range.attempt(1, "two.example").await, "started");
+    assert_eq!(range.attempt(1, FIRST).await, "paced");
+    assert_eq!(range.dials(), 2);
 }
 
 #[tokio::test(start_paused = true)]

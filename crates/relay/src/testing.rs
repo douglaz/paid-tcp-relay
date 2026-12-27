@@ -153,9 +153,11 @@ impl World {
             resolver: self.resolver,
             interfaces: Box::new(move || own.lock().unwrap().clone()),
             connect: Box::new(move |address| {
-                world.dials.lock().unwrap().push((tokio::time::Instant::now(), address));
-                let outside = *world.outside.lock().unwrap();
+                let world = world.clone();
+                // Nothing in here runs before the first poll, and neither does a real dial.
                 Box::pin(async move {
+                    world.dials.lock().unwrap().push((tokio::time::Instant::now(), address));
+                    let outside = *world.outside.lock().unwrap();
                     match outside {
                         Outside::Refused => Err(std::io::ErrorKind::ConnectionRefused.into()),
                         Outside::Silent => std::future::pending().await,

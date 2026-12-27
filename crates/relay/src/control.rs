@@ -161,12 +161,8 @@ impl<B: Invoices> Relay<B> {
             }
         }
         let checked = async {
-            let answers = dns::resolve(self.machine.resolver, host, 1).await?;
-            if held(&self.state).blocks(&answers) {
-                return Err(Refusal::Address);
-            }
-            self.config.admit(&answers, (self.machine.interfaces)(), self.now())?;
-            Ok::<_, Refusal>(answers)
+            let answers: Vec<_> = dns::resolve(self.machine.resolver, host, 1).await?;
+            self.eligible(&held(&self.state), &answers).map(|_| answers)
         };
         let answers = match checked.await {
             Ok(answers) => answers,

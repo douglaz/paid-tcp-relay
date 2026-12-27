@@ -8,17 +8,17 @@ use crate::{
     lnd::tests::{at, peer},
     relay::held,
     testing::{
-        HOST, Lab, NOW, Name, Node, Outside, Served, Signer, URL, attempt, authorize, destination, next,
-        pass, places, resolver, sockets,
+        HOST, Held, Lab, NOW, Name, Node, Outside, Served, Signer, StoppedClock, URL, attempt, authorize,
+        destination, next, pass, places, resolver, sockets,
     },
     timing::timing,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    time::Instant,
+    time::{Instant, advance},
 };
 use tokio_tungstenite::tungstenite::{
     Message,
@@ -326,6 +326,34 @@ async fn each_wait_before_ok_has_its_deadline() {
             start.elapsed()
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lookup_takes_nothing_from_the_time_of_the_dial() {
+    let _clock = StoppedClock::new();
+    let (mut lab, slow, brief) = (Lab::new(), Arc::new(Held::default()), Duration::from_millis(2));
+    lab.world.resolver = resolver(&[("slow.example", Name::Later(slow.clone(), HOST))]).await;
+    *lab.world.outside.lock().unwrap() = Outside::Silent;
+    let relay = lab.relay(Node::default());
+    let holder = Signer::new(1);
+    relay.update(&holder.public(), |_, _| Ok(pass(&["slow.example"]))).unwrap();
+    let (server, mut client) = sockets(&lab.config, 4096).await;
+    let client = async {
+        authorize(&mut client, &holder, "slow.example", 22).await;
+        slow.asked(2).await;
+        advance(timing().dns_timeout - brief).await;
+        slow.permits.add_permits(2);
+        while lab.world.dialed().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let mut answer = std::pin::pin!(next(&mut client));
+        advance(timing().dial_timeout - brief).await;
+        tokio::task::yield_now().await;
+        assert!(answer.as_mut().now_or_never().is_none());
+        advance(2 * brief).await;
+        assert_eq!(answer.await, Ok(json!({"ok": false, "reason": "dial"})));
+    };
+    tokio::join!(client, relay.tunnel(server, "slow.example", "22", places(&relay)));
 }
 
 /// When a client sends its first byte too many.

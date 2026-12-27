@@ -17,7 +17,8 @@ pub struct Machine {
     pub resolver: SocketAddr,
     /// Every address on this machine's own interfaces (`DST-4`), or `None` when they cannot be read.
     pub interfaces: Box<dyn Fn() -> Option<Vec<IpAddr>> + Send + Sync>,
-    /// Starts one dial. The relay calls it only for a dial it has counted (`DST-3`).
+    /// One dial, which starts when it is first polled. The relay polls it at once, in the step that counts it
+    /// (`DST-3`).
     pub connect: Box<dyn Fn(SocketAddr) -> Connecting + Send + Sync>,
 }
 
