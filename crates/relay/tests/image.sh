@@ -4,12 +4,14 @@
 # and OpenSSL, uses no network, and removes the container and the volume that it makes.
 set -eu
 image=$(docker load --quiet --input "$1")
-image=${image#Loaded image: }
+# There is a line before this one when another image had the name.
+image=${image##*Loaded image: }
 live=$(dirname "$0")/live/paid.toml
 name=paid-tcp-relay-test-$$
 dir=/etc/paid-tcp-relay
 files=$(mktemp -d)
-trap 'docker rm --force "$name" >/dev/null; docker volume rm "$name" >/dev/null; rm -r "$files"' EXIT
+work=$(mktemp -d)
+trap 'docker rm --force "$name" >/dev/null; docker volume rm "$name" >/dev/null; rm -r "$files" "$work"' EXIT
 
 fail() {
   echo "FAIL $*" >&2
@@ -35,19 +37,28 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 30 -c
 printf '{"valid_until": %s, "own": ["1.0.0.1"], "environment": ["9.9.9.0/24"]}' "$(($(date +%s) + 86400))" \
   > "$files/inventory.json"
 printf 'macaroon' > "$files/macaroon"
+echo 'no certificate' > "$files/none.pem"
 chmod 600 "$files"/*
 
 docker volume create "$name" >/dev/null
 docker create --name "$name" --volume "$name:$dir" "$image" >/dev/null
 tar --create --directory "$files" --owner=65532 --group=65532 . | docker cp --quiet - "$name:$dir"
 
-# Docker adds a few empty files of its own.
-held=$(docker export "$name" | tar --list | grep -vE '/$|^(\.dockerenv|dev/console|etc/(hostname|hosts|mtab|resolv\.conf))$' | sort)
-test "$held" = "bin/paid-tcp-relay
+docker export --output "$work/image.tar" "$name" || fail "the image cannot be exported"
+tar --list --file "$work/image.tar" > "$work/all" || fail "the exported image cannot be read"
+cat > "$work/expected" <<'EOF'
+bin/paid-tcp-relay
 etc/ssl/certs/ca-certificates.crt
 licenses/LICENSE-APACHE
 licenses/LICENSE-MIT
-licenses/THIRD-PARTY-NOTICES.txt" || fail "other files than expected: $held"
+licenses/THIRD-PARTY-NOTICES.txt
+EOF
+# Docker adds a few empty files of its own.
+grep -vE '/$|^(\.dockerenv|dev/console|etc/(hostname|hosts|mtab|resolv\.conf))$' "$work/all" |
+  LC_ALL=C sort > "$work/held"
+added=$(LC_ALL=C comm -13 "$work/expected" "$work/held")
+missing=$(LC_ALL=C comm -23 "$work/expected" "$work/held")
+test -z "$added$missing" || fail "other files than expected, added:" $added "missing:" $missing
 test "$(docker inspect --format '{{.Config.User}}' "$name")" = 65532:65532 || fail "the user"
 docker rm "$name" >/dev/null
 
@@ -57,10 +68,17 @@ run() {
     --tmpfs /state:uid=65532,gid=65532,mode=0700 --tmpfs /copies:uid=65532,gid=65532,mode=0700 \
     --volume "$name:$dir:ro" "$@"
 }
-# The authorities in the image are found, and they did not issue this certificate.
-if said=$(run "$image" check-config --config paid.toml 2>&1); then fail "any certificate is good"; fi
-case $said in *"system certificate bundle"*) fail "no authorities: $said" ;; *certificate*) ;; *) fail "$said" ;; esac
-docker rm "$name" >/dev/null
+# `refused MESSAGE ARGUMENTS` checks the configuration, which has to fail with that message and no other.
+refused() {
+  message=$1
+  shift
+  if said=$(run "$@" "$image" check-config --config paid.toml 2>&1); then fail "accepted, without: $message"; fi
+  test "$said" = "paid-tcp-relay: paid.toml: $message" || fail "expected: $message, and it said: $said"
+  docker rm "$name" >/dev/null
+}
+# The authorities in the image are found, and they did not issue this certificate. Without any, it says so.
+refused "tls_cert and tls_key are not a current certificate chain for url and its key"
+refused "$dir/none.pem holds no usable certificate" --env "SSL_CERT_FILE=$dir/none.pem"
 
 run --detach --env "SSL_CERT_FILE=$dir/cert.pem" "$image" >/dev/null
 tries=0

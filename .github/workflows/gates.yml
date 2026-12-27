@@ -211,5 +211,5 @@ jobs:
             docker build --quiet --tag paid-tcp-relay-more --file - .
           docker save --output "$tmp/more" paid-tcp-relay-more
           nix shell --inputs-from . nixpkgs#openssl --command \
-            "$SPEC_GATES" expect-fail "other files than expected" \
+            "$SPEC_GATES" expect-fail "other files than expected, added: more missing:" \
             sh crates/relay/tests/image.sh "$tmp/more"
