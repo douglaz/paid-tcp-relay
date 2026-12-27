@@ -1,0 +1,324 @@
+//! The state of a running relay: the ledger in memory and on disk, and the node its invoices come from.
+
+use crate::{
+    auth::{Refusal, public_key},
+    ledger::{self, Book, Invoice, Pass, Removed},
+    limits::Usage,
+    lnd::{InvoiceError, Invoices, Lnd},
+    machine::Machine,
+    operations::Operations,
+    policy::{Inventory, Pace, canonical},
+    settings::Settings,
+    timing::{Limits, timing},
+};
+use serde::Serialize;
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    sync::{Mutex, MutexGuard},
+};
+use tokio::sync::watch;
+
+/// Locks shared state. A holder that panicked may have left it half changed, so nobody goes on with it.
+pub fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().expect("no holder of this lock panicked")
+}
+
+pub struct State {
+    pub book: Book,
+    /// Cleared when a write may not survive a crash. Nothing is served from a ledger in doubt.
+    pub durable: bool,
+    /// Keys a new invoice is being made for.
+    pub issuing: BTreeSet<String>,
+    /// Payment hashes given up without the node's word on them, kept for investigation.
+    pub missing: BTreeSet<String>,
+    /// Payment hashes of quotes the node has no record of, as of its last answer.
+    pub unknown: BTreeSet<String>,
+    pub blocked: BTreeSet<String>,
+    pub removed: Removed,
+    pub pace: Pace,
+    pub changes: watch::Sender<()>,
+}
+
+impl State {
+    /// Checks 3 and 4 of `WIR-6`, and the part of check 5 that is known by name. Returns the pass's
+    /// expiry.
+    pub fn allowed(&self, key: &str, host: &str, now: u64) -> Result<u64, Refusal> {
+        let pass = self.book.get(key).filter(|pass| self.durable && pass.active(now)).ok_or(Refusal::Pass)?;
+        if !pass.hosts.contains(host) {
+            return Err(Refusal::Destination);
+        }
+        if self.blocked.contains(host) {
+            return Err(Refusal::Address);
+        }
+        Ok(pass.expires)
+    }
+
+    pub fn is_removed(&self, key: &str, host: &str) -> bool {
+        self.removed.get(key).is_some_and(|hosts| hosts.contains(host))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeState {
+    Checking,
+    Unavailable,
+    Ready,
+    WrongNode,
+}
+
+pub struct Relay<B = Lnd> {
+    pub url: String,
+    pub config: Settings,
+    pub limits: Limits,
+    pub machine: Machine,
+    pub invoices: B,
+    pub state: Mutex<State>,
+    pub node: watch::Sender<NodeState>,
+    pub usage: Usage,
+    pub operations: Operations,
+    /// The state directory, locked against a second process.
+    pub directory: File,
+}
+
+impl Relay {
+    pub fn open(url: &str, config: &Settings, limits: &Limits, machine: Machine) -> Result<Self, String> {
+        let invoices = config.invoice_client(limits)?;
+        Self::load(url, config, limits, machine, invoices).map_err(|()| {
+            if ledger::lost(config) == Ok(true) {
+                "records are missing from the state directory, but a copy may still hold them: restore the copy"
+            } else {
+                "pass storage unavailable, invalid or already in use"
+            }
+            .into()
+        })
+    }
+}
+
+impl<B: Invoices> Relay<B> {
+    pub fn load(
+        url: &str,
+        config: &Settings,
+        limits: &Limits,
+        machine: Machine,
+        invoices: B,
+    ) -> Result<Self, ()> {
+        let dir = &config.state_dir;
+        let directory = File::open(dir).map_err(|_| ())?;
+        directory.try_lock().map_err(|_| ())?;
+        if ledger::lost(config)? {
+            return Err(());
+        }
+        let saved: Option<Book> = ledger::load(&dir.join("passes.json"))?;
+        let restart = saved.is_some();
+        let mut book = saved.unwrap_or_default();
+        let blocked: BTreeSet<String> = ledger::load(&dir.join("blocked.json"))?.unwrap_or_default();
+        let removed: Removed = ledger::load(&dir.join("removed.json"))?.unwrap_or_default();
+        let missing = ledger::load(&dir.join("missing.json"))?.unwrap_or_default();
+        let mut invoices_seen = BTreeSet::new();
+        for (key, pass) in &book {
+            if public_key(key).is_none()
+                || pass.hosts.len() > timing().max_destinations
+                || pass.hosts.iter().any(|host| !canonical(host))
+                || pass.invoice_hash().is_some_and(|hash| !invoices_seen.insert(hash))
+            {
+                return Err(());
+            }
+        }
+        if blocked.iter().chain(removed.values().flatten()).any(|host| !canonical(host)) {
+            return Err(());
+        }
+        // A removal stands even if the pass still lists the host, as it does after a stop between the
+        // two writes.
+        for (key, hosts) in &removed {
+            if let Some(pass) = book.get_mut(key) {
+                pass.hosts.retain(|host| !hosts.contains(host));
+            }
+        }
+        if !restart {
+            ledger::replace(dir, "passes.json", &book)?;
+            directory.sync_all().map_err(|_| ())?;
+        }
+        Ok(Self {
+            url: url.into(),
+            config: config.clone(),
+            limits: limits.clone(),
+            machine,
+            invoices,
+            state: Mutex::new(State {
+                book,
+                durable: true,
+                issuing: BTreeSet::new(),
+                missing,
+                unknown: BTreeSet::new(),
+                blocked,
+                removed,
+                pace: Pace::new(restart, limits.paced_destinations),
+                changes: watch::channel(()).0,
+            }),
+            node: watch::channel(NodeState::Checking).0,
+            usage: Usage::new(limits),
+            operations: Operations::default(),
+            directory,
+        })
+    }
+
+    pub fn now(&self) -> u64 {
+        (self.machine.clock)()
+    }
+
+    /// Replaces one file of the ledger. When the replacement cannot be made, the old one stands. When
+    /// it may not survive a crash, the whole ledger is in doubt until a restart.
+    pub fn store(&self, state: &mut State, name: &str, data: &impl Serialize) -> Result<(), ()> {
+        ledger::replace(&self.config.state_dir, name, data)?;
+        state.durable = self.directory.sync_all().is_ok();
+        state.changes.send_replace(());
+        state.durable.then_some(()).ok_or(())
+    }
+
+    pub fn commit(&self, state: &mut State, key: &str, pass: Pass) -> Result<Pass, ()> {
+        if let Some(hash) = pass.invoice_hash()
+            && state.book.iter().any(|(other, p)| other != key && p.invoice_hash() == Some(hash))
+        {
+            return Err(());
+        }
+        let mut next = state.book.clone();
+        next.insert(key.into(), pass.clone());
+        self.store(state, "passes.json", &next)?;
+        state.book = next;
+        Ok(pass)
+    }
+
+    /// Changes one pass under the lock, and returns only once the change is durable.
+    pub fn update(
+        &self,
+        key: &str,
+        edit: impl FnOnce(Option<Pass>, &State) -> Result<Pass, ()>,
+    ) -> Result<Pass, ()> {
+        let mut state = held(&self.state);
+        if !state.durable {
+            return Err(());
+        }
+        let pass = edit(state.book.get(key).cloned(), &state)?;
+        self.commit(&mut state, key, pass)
+    }
+
+    /// Passes a node's answer on, and keeps what a failure says about the node itself.
+    pub fn invoice_result<T>(&self, result: Result<T, InvoiceError>) -> Result<T, ()> {
+        result.map_err(|error| {
+            let node = match error {
+                InvoiceError::WrongNode => NodeState::WrongNode,
+                InvoiceError::Unavailable => NodeState::Unavailable,
+                InvoiceError::Invalid | InvoiceError::Missing => return,
+            };
+            let state = held(&self.state);
+            if !self.wrong_node() {
+                self.node.send_replace(node);
+                if node == NodeState::WrongNode {
+                    state.changes.send_replace(());
+                }
+            }
+        })
+    }
+
+    pub fn wrong_node(&self) -> bool {
+        *self.node.borrow() == NodeState::WrongNode
+    }
+
+    pub async fn wait_for_wrong_node(&self) {
+        let _ = self.node.subscribe().wait_for(|node| *node == NodeState::WrongNode).await;
+    }
+
+    pub async fn reconcile_once(&self) -> Result<(), ()> {
+        let observed = self.node.subscribe();
+        if self.wrong_node() {
+            return Err(());
+        }
+        self.invoice_result(self.invoices.verify().await)?;
+        let pending: Vec<_> = held(&self.state)
+            .book
+            .iter()
+            .filter_map(|(key, pass)| Some((key.clone(), pass.pending.clone()?)))
+            .collect();
+        for (key, invoice) in pending {
+            let _ = self.settle(&key, &invoice).await;
+            if self.wrong_node() {
+                return Err(());
+            }
+        }
+        // Serialize with failures. A newer node error wins over this sweep.
+        let _state = held(&self.state);
+        if observed.has_changed().map_err(|_| ())? {
+            return Err(());
+        }
+        self.node.send_replace(NodeState::Ready);
+        Ok(())
+    }
+
+    pub async fn reconcile(&self) {
+        let mut tick = tokio::time::interval(self.limits.settlement_poll);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if self.reconcile_once().await.is_err() && self.wrong_node() {
+                return;
+            }
+        }
+    }
+
+    pub fn sales_open(&self) -> bool {
+        self.config.sales_enabled
+            && held(&self.state).durable
+            && *self.node.borrow() == NodeState::Ready
+            && self.deliverable()
+    }
+
+    /// Whether what the relay knows of its addresses lets a new pass record and dial at all.
+    pub fn deliverable(&self) -> bool {
+        Inventory::load(&self.config.inventory_file).is_ok_and(|inventory| inventory.valid_until > self.now())
+            && (self.machine.interfaces)().is_some()
+    }
+
+    /// Asks the node about one quote and records what it says (`PAS-11`). An error means that nobody
+    /// can tell, and the quote stands.
+    pub async fn settle(&self, key: &str, invoice: &Invoice) -> Result<Pass, ()> {
+        let result = self.invoices.settlement(&invoice.hash, invoice.sats, &invoice.invoice).await;
+        if result == Err(InvoiceError::Missing) {
+            held(&self.state).unknown.insert(invoice.hash.clone());
+        }
+        let settlement = self.invoice_result(result)?;
+        let mut state = held(&self.state);
+        state.unknown.remove(&invoice.hash);
+        if !state.durable || self.wrong_node() {
+            return Err(());
+        }
+        let pass = state.book.get(key).cloned().ok_or(())?;
+        let current = pass.pending.as_ref().is_some_and(|quote| quote.hash == invoice.hash);
+        match settlement {
+            Some(at) if current => self.conclude(&mut state, key, pass, at),
+            _ => Ok(pass),
+        }
+    }
+
+    /// Ends a quote: paid at `at`, or lapsed unpaid when that is 0.
+    pub fn conclude(&self, state: &mut State, key: &str, mut pass: Pass, at: u64) -> Result<Pass, ()> {
+        let invoice = pass.pending.take().ok_or(())?;
+        pass.expires = match at {
+            0 => 0,
+            at if at <= self.now() => at.checked_add(invoice.length).ok_or(())?,
+            _ => return Err(()),
+        };
+        pass.bound_invoice = Some(invoice.hash);
+        self.commit(state, key, pass)
+    }
+
+    /// Ends a pass for good (`PAS-5`, `PAS-9`). A key without one has nothing to revoke.
+    pub fn revoke(&self, key: &str) -> Result<(), ()> {
+        self.update(key, |pass, _| {
+            let mut pass = pass.filter(|p| p.pending.is_none() && (p.revoked || p.expires != 0)).ok_or(())?;
+            pass.revoked = true;
+            Ok(pass)
+        })
+        .map(drop)
+    }
+}

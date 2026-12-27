@@ -1,0 +1,197 @@
+//! How a pass comes to be, and what stops it (`PAS-1` to `PAS-11`).
+
+use crate::{
+    lnd::{InvoiceError, Invoices},
+    relay::held,
+    testing::{HOST, Lab, NOW, Node, Signer, VISITOR, pass},
+    timing::timing,
+};
+use futures_util::FutureExt;
+use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+#[tokio::test]
+async fn a_pass_is_bought_used_revoked_and_never_comes_back() {
+    let lab = Lab::new();
+    let relay = lab.relay(Node::default());
+    relay.reconcile_once().await.unwrap();
+    let holder = Signer::new(1);
+    let key = holder.public();
+    let terms = relay.config.terms().to_string();
+    let buy = holder.control(&["buy", &terms]);
+    let (code, quote) = relay.action(&buy, VISITOR).await.unwrap();
+    assert_eq!((code, &quote["terms"]), (402, &relay.config.terms()));
+    let refused = async |operation: &[&str]| relay.action(&holder.control(operation), VISITOR).await.is_err();
+    assert!(refused(&["revoke"]).await && refused(&["record", HOST]).await);
+    assert_eq!(relay.action(&buy, VISITOR).await.unwrap().1, quote);
+    // A time of settlement that is still to come is no settlement.
+    relay.invoices.answers(Ok(Some(NOW + 1)));
+    assert_eq!(relay.action(&buy, VISITOR).await.unwrap().1["reason"], "payment-unavailable");
+    relay.invoices.answers(Ok(Some(NOW)));
+    let active = relay.action(&buy, VISITOR).await.unwrap().1;
+    assert_eq!(active, json!({"status": "active", "expires": NOW + 2_592_000, "remaining": 4}));
+
+    for n in 1..=timing().max_destinations {
+        let answer = relay.action(&holder.control(&["record", &format!("1.1.1.{n}")]), VISITOR).await;
+        assert_eq!(answer.unwrap().1["status"], "recorded");
+    }
+    assert!(refused(&["record", HOST]).await);
+    // One the full pass already holds is acknowledged, even while nothing could be checked.
+    *lab.world.interfaces.lock().unwrap() = None;
+    assert!(!refused(&["record", "1.1.1.1"]).await);
+    *lab.world.interfaces.lock().unwrap() = Some(vec![]);
+    let status = relay.purchase(&key, false, VISITOR).await.unwrap().1;
+    assert_eq!((&status["status"], &status["remaining"]), (&json!("active"), &json!(0)));
+
+    assert!(!refused(&["revoke"]).await && !refused(&["revoke"]).await);
+    assert!(refused(&["record", "1.1.1.1"]).await);
+    drop(relay);
+    // An interrupted replacement has no authority. The last commit does.
+    std::fs::write(lab.state("passes.json.new"), "{").unwrap();
+    let relay = lab.relay(Node::answering(Ok(Some(NOW))));
+    relay.reconcile_once().await.unwrap();
+    assert_eq!(relay.action(&buy, VISITOR).await.unwrap().1["status"], "revoked");
+    // The invoice that paid for it pays for no other key.
+    let second = Signer::new(2).public();
+    assert!(relay.purchase(&second, true, VISITOR).await.is_err());
+}
+
+#[tokio::test]
+async fn sales_stop_without_touching_what_was_bought() {
+    let mut lab = Lab::new();
+    let keys = [1, 2, 3].map(|n| Signer::new(n).public());
+    let reason = |answer: Result<(u16, serde_json::Value), ()>| answer.unwrap().1["reason"].take();
+    let relay = lab.relay(Node::default());
+    // Nothing is sold before the node was asked about everything that is pending.
+    assert_eq!(reason(relay.purchase(&keys[0], true, VISITOR).await), "sales-paused");
+    relay.reconcile_once().await.unwrap();
+    assert_eq!(relay.purchase(&keys[0], true, VISITOR).await.unwrap().0, 402);
+    for (stop, start) in [
+        (
+            Box::new(|| lab.inventory(NOW)) as Box<dyn Fn()>,
+            Box::new(|| lab.inventory(NOW + 60)) as Box<dyn Fn()>,
+        ),
+        (
+            Box::new(|| *lab.world.interfaces.lock().unwrap() = None),
+            Box::new(|| *lab.world.interfaces.lock().unwrap() = Some(vec![])),
+        ),
+    ] {
+        stop();
+        assert_eq!(reason(relay.purchase(&keys[1], true, VISITOR).await), "sales-paused");
+        start();
+    }
+    relay.invoice_result::<()>(Err(InvoiceError::Unavailable)).unwrap_err();
+    assert_eq!(reason(relay.purchase(&keys[1], true, VISITOR).await), "sales-paused");
+    assert_eq!(relay.invoices.issued.load(Relaxed), 1);
+    drop(relay);
+
+    lab.config.paid.sales_enabled = false;
+    let relay = lab.relay(Node::answering(Ok(Some(NOW))));
+    assert_eq!(reason(relay.purchase(&keys[1], true, VISITOR).await), "sales-off");
+    relay.reconcile_once().await.unwrap();
+    assert_eq!(relay.purchase(&keys[0], false, VISITOR).await.unwrap().1["status"], "active");
+    // Another node than the expected one ends it all.
+    relay.invoice_result::<()>(Err(InvoiceError::WrongNode)).unwrap_err();
+    assert!(relay.reconcile_once().await.is_err() && relay.wrong_node());
+}
+
+#[tokio::test]
+async fn too_many_purchases_are_refused() {
+    let mut lab = Lab::new();
+    lab.config.limits.max_pending = 2;
+    lab.config.limits.visitor_purchases = 1;
+    let relay = lab.relay(Node::default());
+    relay.reconcile_once().await.unwrap();
+    let buy = async |n: u8, visitor: u8| {
+        relay.purchase(&Signer::new(n).public(), true, [192, 0, 2, visitor].into()).await.unwrap().1
+    };
+    assert_eq!(buy(1, 1).await["status"], "pending");
+    assert_eq!(buy(2, 1).await["reason"], "purchase-limit");
+    assert_eq!(buy(2, 2).await["status"], "pending");
+    assert_eq!(buy(3, 3).await["reason"], "sales-paused");
+    // A quote the node lost is the operator's to settle and takes no buyer's place.
+    relay.invoices.answers(Err(InvoiceError::Missing));
+    relay.reconcile_once().await.unwrap();
+    relay.invoices.answers(Ok(None));
+    assert_eq!(buy(3, 3).await["status"], "pending");
+}
+
+#[tokio::test]
+async fn a_commit_that_may_not_last_shows_no_invoice_and_stops_everything() {
+    let lab = Lab::new();
+    let mut relay = lab.relay(Node::default());
+    let holder = Signer::new(2);
+    relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).unwrap();
+    relay.reconcile_once().await.unwrap();
+    // The replacement is written and renamed, but this descriptor cannot be synced.
+    relay.directory = std::fs::File::open("/dev/null").unwrap();
+    for _ in 0..2 {
+        assert!(relay.purchase(&Signer::new(1).public(), true, VISITOR).await.is_err());
+    }
+    let allowed = held(&relay.state).allowed(&holder.public(), HOST, NOW);
+    assert_eq!(allowed, Err(crate::auth::Refusal::Pass));
+}
+
+/// A node whose first call to `issue` never ends and whose second fails.
+struct Interrupted(AtomicUsize, Node);
+
+impl Invoices for Interrupted {
+    async fn verify(&self) -> Result<(), InvoiceError> {
+        Ok(())
+    }
+
+    async fn issue(&self, sats: u64) -> Result<(String, String), InvoiceError> {
+        match self.0.fetch_add(1, Relaxed) {
+            0 => std::future::pending().await,
+            1 => Err(InvoiceError::Unavailable),
+            _ => self.1.issue(sats).await,
+        }
+    }
+
+    async fn settlement(&self, hash: &str, sats: u64, text: &str) -> Result<Option<u64>, InvoiceError> {
+        self.1.settlement(hash, sats, text).await
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_purchase_leaves_the_key_free_to_try_again() {
+    let lab = Lab::new();
+    let key = Signer::new(1).public();
+    let relay = lab.relay(Interrupted(AtomicUsize::new(0), Node::default()));
+    relay.reconcile_once().await.unwrap();
+    let buy = async || relay.purchase(&key, true, VISITOR).await.map(|(_, answer)| answer);
+    {
+        let mut first = std::pin::pin!(buy());
+        assert!(first.as_mut().now_or_never().is_none());
+        assert_eq!(buy().await.unwrap()["reason"], "payment-check-in-progress");
+    }
+    assert_eq!(buy().await.unwrap()["reason"], "invoice-unconfirmed");
+    relay.reconcile_once().await.unwrap();
+    // Without a stored quote there is no invoice to show.
+    let blocker = lab.state("passes.json.new");
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(buy().await.is_err());
+    std::fs::remove_dir(blocker).unwrap();
+    let quote = buy().await.unwrap();
+    assert_eq!(quote["status"], "pending");
+    drop(relay);
+    let relay = lab.relay(Node::default());
+    assert_eq!(relay.purchase(&key, true, VISITOR).await.unwrap().1, quote);
+}
+
+#[tokio::test]
+async fn a_lapsed_invoice_is_reported_once_and_frees_the_key() {
+    let lab = Lab::new();
+    let relay = lab.relay(Node::default());
+    relay.reconcile_once().await.unwrap();
+    let key = Signer::new(1).public();
+    assert_eq!(relay.purchase(&key, true, VISITOR).await.unwrap().0, 402);
+    relay.invoices.answers(Ok(Some(0)));
+    let lapsed = relay.purchase(&key, true, VISITOR).await.unwrap().1;
+    assert_eq!(lapsed, json!({"status": "expired", "expires": 0, "remaining": 4}));
+    assert_eq!(relay.purchase(&key, false, VISITOR).await.unwrap().1["status"], "none");
+    // Nothing began, so there is nothing to revoke.
+    assert!(relay.revoke(&key).is_err());
+    relay.invoices.answers(Ok(None));
+    assert_eq!(relay.purchase(&key, true, VISITOR).await.unwrap().0, 402);
+}

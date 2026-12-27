@@ -1,0 +1,267 @@
+//! The relay as a process of its own, full, and what it leaves behind.
+
+use crate::{
+    config::Config,
+    testing::{Lab, NOW, Outside, Served, Signer, World, echo, next, pass},
+    timing::timing,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+use tokio_tungstenite::tungstenite::Message;
+
+/// The program under test. It does nothing unless a test below starts it with a directory to serve.
+#[tokio::test(start_paused = true)]
+async fn child() {
+    let Some(dir) = std::env::var_os("PAID_TCP_RELAY_TEST_CHILD").map(PathBuf::from) else { return };
+    let config = Config::load(&dir.join("paid.toml")).unwrap();
+    let outside: SocketAddr = std::fs::read_to_string(dir.join("outside")).unwrap().parse().unwrap();
+    let world = World {
+        now: std::sync::Arc::new(NOW.into()),
+        interfaces: std::sync::Arc::new(Some(vec![]).into()),
+        outside: std::sync::Arc::new(Outside::At(outside).into()),
+        dials: Default::default(),
+        resolver: (Ipv4Addr::LOCALHOST, 1).into(),
+        trust: dir.join("cert.pem"),
+    };
+    let listener = TcpListener::bind(config.listen).await.unwrap();
+    let task = crate::server::start(listener, &config, world.machine()).unwrap();
+    // The ledger is that of a restart, so nothing is dialed for a window. Skip it.
+    tokio::time::advance(timing().window).await;
+    tokio::time::resume();
+    panic!("{}", task.await.unwrap());
+}
+
+struct Process {
+    child: Child,
+    lab: Lab,
+    address: SocketAddr,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Process {
+    /// Starts the program with a pass for each host, the first for signer 1 and so on.
+    async fn start(hosts: &[String], front: bool) -> Self {
+        let mut lab = Lab::new();
+        let port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (address, ready) = (port(), port());
+        let dir = &lab.dir.0;
+        let front = if front { "127.0.0.1/32" } else { "192.0.2.0/24" };
+        let text = crate::testing::LIVE
+            .replace("/run/relay", dir.to_str().unwrap())
+            .replace("0.0.0.0:8443", &address.to_string())
+            .replace("127.0.0.1:9080", &ready.to_string())
+            .replace("192.0.2.0/24", front)
+            + "\n[limits]\nbackup_interval = \"1s\"\n";
+        std::fs::write(dir.join("paid.toml"), &text).unwrap();
+        lab.config = Config::parse(&text).unwrap();
+        let Outside::At(outside) = echo().await else { unreachable!() };
+        std::fs::write(dir.join("outside"), outside.to_string()).unwrap();
+        let book: crate::ledger::Book =
+            hosts.iter().zip(1..).map(|(host, n)| (Signer::new(n).public(), pass(&[host]))).collect();
+        crate::testing::write_private(&lab.state("passes.json"), serde_json::to_vec(&book).unwrap());
+        let output = |name: &str| File::create(dir.join(name)).unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::load::child", "--nocapture"])
+            .env("PAID_TCP_RELAY_TEST_CHILD", dir)
+            .stdin(Stdio::null())
+            .stdout(output("stdout"))
+            .stderr(output("stderr"))
+            .spawn()
+            .unwrap();
+        let process = Self { child, lab, address };
+        let up = async {
+            while !process.ready().await.contains("\"copies\":\"ok\"") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        if timeout(Duration::from_secs(20), up).await.is_err() {
+            panic!("no start: {:?}", process.output());
+        }
+        process
+    }
+
+    fn served(&self) -> Served<'_> {
+        Served { address: self.address, trust: &self.lab.world.trust, task: None }
+    }
+
+    async fn ready(&self) -> String {
+        let mut reply = String::new();
+        if let Ok(mut stream) = TcpStream::connect(self.lab.config.paid.readiness_listen).await {
+            let _ = stream.write_all(b"GET /readyz HTTP/1.1\r\n\r\n").await;
+            let _ = stream.read_to_string(&mut reply).await;
+        }
+        reply
+    }
+
+    fn output(&self) -> [String; 2] {
+        ["stdout", "stderr"].map(|name| std::fs::read_to_string(self.lab.dir.0.join(name)).unwrap())
+    }
+
+    /// The most memory the process has held, in KiB.
+    fn peak(&self) -> u64 {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.child.id())).unwrap();
+        let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:")).unwrap();
+        line.split_whitespace().next().unwrap().parse().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_full_relay_stays_within_its_limits_and_starves_nobody() {
+    let count = Config::parse(crate::testing::LIVE).unwrap().limits.total_connections;
+    let hosts: Vec<_> = (0..count).map(|n| format!("8.8.8.{n}")).collect();
+    let process = Process::start(&hosts, false).await;
+    let served = process.served();
+    let mut tunnels = Vec::new();
+    for (host, n) in hosts.iter().zip(1..) {
+        let (ws, answer) = served.tunnel(&Signer::new(n), host, 22).await;
+        assert_eq!(answer, json!({"ok": true}));
+        tunnels.push(ws);
+    }
+    // One more gets no answer at all, until one of the others leaves.
+    let mut extra = TcpStream::connect(process.address).await.unwrap();
+    let refused = timeout(Duration::from_secs(2), extra.read(&mut [0])).await.unwrap();
+    assert!(matches!(refused, Ok(0) | Err(_)));
+    let mut leaving = tunnels.pop().unwrap();
+    leaving.close(None).await.unwrap();
+    while leaving.next().await.is_some() {}
+    drop(leaving);
+    tokio::time::sleep(timing().min_spacing).await;
+    let (ws, answer) = served.tunnel(&Signer::new(count as u8), &hosts[count - 1], 22).await;
+    assert_eq!(answer, json!({"ok": true}));
+    tunnels.push(ws);
+
+    // Every tunnel echoes for a while, a third of them in small messages.
+    let (start, run) = (Instant::now(), Duration::from_secs(3));
+    let jobs: Vec<_> = tunnels
+        .into_iter()
+        .enumerate()
+        .map(|(n, mut ws)| {
+            tokio::spawn(async move {
+                let (mut moved, mut rounds) = (0, 0_u32);
+                while start.elapsed() < run {
+                    let data: Vec<u8> = [n as u32, rounds].map(u32::to_be_bytes).concat();
+                    let data = data.repeat(if n % 3 == 0 { 128 } else { 2048 });
+                    ws.send(Message::binary(data.clone())).await.unwrap();
+                    let mut rest = &data[..];
+                    while !rest.is_empty() {
+                        let frame = timeout(Duration::from_secs(5), ws.next())
+                            .await
+                            .expect("starved")
+                            .unwrap()
+                            .unwrap();
+                        rest = rest.strip_prefix(&*frame.into_data()).expect("other bytes than were sent");
+                    }
+                    (moved, rounds) = (moved + 2 * data.len(), rounds + 1);
+                }
+                assert!(rounds > 1, "tunnel {n} was starved");
+                moved
+            })
+        })
+        .collect();
+    let mut moved = Vec::new();
+    for job in jobs {
+        moved.push(job.await.unwrap());
+    }
+    // Each rate allows one second's worth at once.
+    let seconds = start.elapsed().as_secs_f64() + 1.0;
+    let limits = &process.lab.config.limits;
+    assert!(moved.iter().sum::<usize>() as f64 <= limits.total_bytes_per_second as f64 * seconds);
+    assert!(moved.iter().all(|bytes| *bytes as f64 <= limits.session_bytes_per_second as f64 * seconds));
+    assert!(process.peak() < 512 * 1024, "{} KiB", process.peak());
+}
+
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            found.append(&mut files(&entry.path()));
+        } else {
+            let bytes = if kind.is_file() { std::fs::read(entry.path()).unwrap() } else { vec![] };
+            found.insert(entry.path(), bytes);
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn a_connection_leaves_nothing_behind() {
+    const VISITOR: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
+    let process = Process::start(&["8.8.8.8".into()], true).await;
+    let served = process.served();
+    let connect = async || {
+        let mut tcp = TcpStream::connect(process.address).await.unwrap();
+        let mut header = b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c".to_vec();
+        header.extend([VISITOR.octets(), [127, 0, 0, 1], [0, 80, 1, 187]].concat());
+        tcp.write_all(&header).await.unwrap();
+        tcp
+    };
+    let copies = || files(&process.lab.config.paid.backup_dir);
+    let steady = || {
+        let mut all = files(&process.lab.dir.0);
+        all.retain(|path, _| !path.starts_with(&process.lab.config.paid.backup_dir));
+        all
+    };
+    let (before, health, begun) = (steady(), process.ready().await, std::time::SystemTime::now());
+    let tunnel = async |host: &str| {
+        let tls = served.tls_over(connect().await).await;
+        let url = format!("wss://relay.example/v2/tcp/{host}/22");
+        let mut ws = tokio_tungstenite::client_async(url, tls).await.unwrap().0;
+        crate::testing::authorize(&mut ws, &Signer::new(1), host, 22).await;
+        let answer = next(&mut ws).await.unwrap();
+        (ws, answer)
+    };
+    let (mut ws, answer) = tunnel("8.8.8.8").await;
+    assert_eq!(answer, json!({"ok": true}));
+    ws.send(Message::binary(b"payload".to_vec())).await.unwrap();
+    assert_eq!(ws.next().await.unwrap().unwrap().into_data(), &b"payload"[..]);
+    ws.close(None).await.unwrap();
+    assert_eq!(tunnel("8.8.4.8").await.1["reason"], "destination");
+    drop(connect().await);
+
+    // Two more copies are made after all of that.
+    let last = copies().len();
+    timeout(Duration::from_secs(10), async {
+        while copies().len() < last + 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Every file, both outputs among them, and the readiness report are what they were, to the byte. That
+    // leaves no room for an address, a key, a host or a time in any spelling.
+    assert_eq!(steady(), before);
+    assert_eq!(process.ready().await, health);
+    let ledger = std::fs::read(process.lab.state("passes.json")).unwrap();
+    let book: crate::ledger::Book = serde_json::from_slice(&ledger).unwrap();
+    let year = Duration::from_secs(365 * 86400);
+    for (path, bytes) in copies() {
+        let copy: crate::ledger::Snapshot = serde_json::from_slice(&bytes).unwrap();
+        assert!(copy.passes == book && copy.blocked.is_empty(), "{}", path.display());
+        assert_eq!(bytes.len(), serde_json::to_vec(&copy).unwrap().len());
+        // The name counts copies. It is no time.
+        let name = path.file_stem().unwrap().to_str().unwrap().trim_start_matches("ledger-").to_owned();
+        let since = begun.duration_since(std::time::UNIX_EPOCH).unwrap() - year;
+        assert!(u128::from(name.parse::<u64>().unwrap()) < since.as_secs().into());
+    }
+}

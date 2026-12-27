@@ -1,0 +1,265 @@
+//! The state directory: what each key bought, and what the operator refused.
+//!
+//! `passes.json`, `blocked.json`, `missing.json` and the copies called `ledger-…` have a fixed form,
+//! and their readers refuse a member they do not know. Anything new gets a file of its own, which an
+//! earlier version does not open: `removed.json`, and its copies.
+
+use crate::settings::Settings;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs::{self, File},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+
+/// A quote: one invoice, and the terms it was issued under.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Invoice {
+    pub operator: String,
+    /// The payment hash.
+    pub hash: String,
+    pub invoice: String,
+    pub sats: u64,
+    pub length: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pass {
+    /// Unix seconds; 0 while no pass has begun.
+    pub expires: u64,
+    pub revoked: bool,
+    pub hosts: BTreeSet<String>,
+    pub pending: Option<Invoice>,
+    /// The hash of the last invoice that ended, paid or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_invoice: Option<String>,
+}
+
+impl Pass {
+    pub fn active(&self, now: u64) -> bool {
+        !self.revoked && self.expires > now
+    }
+
+    /// Whether this key ever had a pass, so that it cannot buy another (`PAS-11`).
+    pub fn began(&self) -> bool {
+        self.revoked || self.expires != 0
+    }
+
+    pub fn invoice_hash(&self) -> Option<&str> {
+        self.pending.as_ref().map(|invoice| invoice.hash.as_str()).or(self.bound_invoice.as_deref())
+    }
+}
+
+/// Passes by relay key.
+pub type Book = HashMap<String, Pass>;
+
+/// By relay key, the hosts the operator took off a pass and has not allowed again (`PAS-4`).
+pub type Removed = BTreeMap<String, BTreeSet<String>>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snapshot {
+    pub passes: Book,
+    pub blocked: BTreeSet<String>,
+}
+
+pub fn private_dir(path: &Path) -> Result<(), ()> {
+    let meta = fs::metadata(path).map_err(|_| ())?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(());
+    }
+    Ok(())
+}
+
+pub fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, ()> {
+    if !path.try_exists().map_err(|_| ())? {
+        return Ok(None);
+    }
+    serde_json::from_reader(crate::config::owner_only(path).map_err(|_| ())?).map(Some).map_err(|_| ())
+}
+
+pub fn replace(dir: &Path, name: &str, data: &impl Serialize) -> Result<(), ()> {
+    let tmp = dir.join(format!("{name}.new"));
+    let mut file =
+        File::options().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(|_| ())?;
+    serde_json::to_writer(&mut file, data).map_err(|_| ())?;
+    file.sync_all().map_err(|_| ())?;
+    fs::rename(tmp, dir.join(name)).map_err(|_| ())
+}
+
+/// The numbered copies whose names begin with `kind`, oldest first.
+fn copies(dir: &Path, kind: &str) -> Result<Vec<(u64, PathBuf)>, ()> {
+    let mut copies = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|_| ())? {
+        let entry = entry.map_err(|_| ())?;
+        let name = entry.file_name();
+        if let Some(number) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(kind)?.strip_suffix(".json"))
+            .filter(|n| n.len() == 20)
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            copies.push((number, entry.path()));
+        }
+    }
+    copies.sort_unstable();
+    Ok(copies)
+}
+
+/// Whether passes, blocks or removals are missing here that a kept copy holds or may hold. Starting
+/// would forget them, and the next copies would replace the good ones. The relay never takes back any
+/// of these records, so an empty file counts as missing.
+pub fn lost(config: &Settings) -> Result<bool, ()> {
+    let (state, dir) = (&config.state_dir, &config.backup_dir);
+    let passes = load::<Book>(&state.join("passes.json"))?.is_none_or(|p| p.is_empty());
+    let blocked = load::<BTreeSet<String>>(&state.join("blocked.json"))?.is_none_or(|b| b.is_empty());
+    let removed = load::<Removed>(&state.join("removed.json"))?.is_none_or(|r| r.is_empty());
+    if !(passes || blocked || removed) || !dir.try_exists().map_err(|_| ())? {
+        return Ok(false);
+    }
+    let ledgers = (passes || blocked)
+        && copies(dir, "ledger-")?.iter().any(|(_, path)| match load::<Snapshot>(path) {
+            Ok(Some(copy)) => passes && !copy.passes.is_empty() || blocked && !copy.blocked.is_empty(),
+            _ => true,
+        });
+    let removals = removed
+        && copies(dir, "removed-")?.iter().any(|(_, path)| match load::<Removed>(path) {
+            Ok(Some(copy)) => !copy.is_empty(),
+            _ => true,
+        });
+    Ok(ledgers || removals)
+}
+
+/// Adds one copy and lets the oldest go, so that `keep` stay. Removals are copied beside the ledger,
+/// under its number.
+pub fn copy(dir: &Path, snapshot: &Snapshot, removed: &Removed, keep: usize) -> Result<(), ()> {
+    let directory = File::open(dir).map_err(|_| ())?;
+    let discard = |path: &Path| fs::remove_file(path).map_err(|_| ());
+    let previous = copies(dir, "ledger-")?;
+    let sequence = previous.last().map_or(Ok(1), |(n, _)| n.checked_add(1).ok_or(()))?;
+    // If publication succeeded before the previous task stopped, recover its retention first.
+    let excess = previous.len().saturating_sub(keep);
+    for (_, path) in previous.iter().take(excess) {
+        discard(path)?;
+    }
+    if !removed.is_empty() {
+        replace(dir, &format!("removed-{sequence:020}.json"), removed)?;
+    }
+    replace(dir, &format!("ledger-{sequence:020}.json"), snapshot)?;
+    directory.sync_all().map_err(|_| ())?;
+    if previous.len() >= keep {
+        discard(&previous[excess].1)?;
+    }
+    let oldest = copies(dir, "ledger-")?.first().map_or(sequence, |(n, _)| *n);
+    for (_, path) in copies(dir, "removed-")?.iter().filter(|(n, _)| *n < oldest) {
+        discard(path)?;
+    }
+    directory.sync_all().map_err(|_| ())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{Lab, Node, Signer, write_private};
+
+    #[test]
+    fn missing_records_stop_the_start_while_a_copy_holds_them() {
+        let key = Signer::new(1).public();
+        let passes = format!(r#"{{"{key}":{{"expires":1,"revoked":true,"hosts":[],"pending":null}}}}"#);
+        let passes = passes.as_str();
+        let full = format!(r#"{{"passes":{passes},"blocked":["blocked.example"]}}"#);
+        let no_blocks = format!(r#"{{"passes":{passes},"blocked":[]}}"#);
+        let (empty, blocks) = (r#"{"passes":{},"blocked":[]}"#, r#"["blocked.example"]"#);
+        let removed = format!(r#"{{"{key}":["removed.example"]}}"#);
+        let ledger = |text: &'static str| ("ledger", text);
+        // Kept copies from old to new, the files in the state directory, and whether the relay starts.
+        let leak = |text: String| &*Box::leak(text.into_boxed_str());
+        let (full, no_blocks, removed) = (ledger(leak(full)), ledger(leak(no_blocks)), leak(removed));
+        type Case<'a> = (&'a [(&'a str, &'a str)], [Option<&'a str>; 3], bool);
+        let cases: [Case; 15] = [
+            (&[full], [None, None, None], false),
+            (&[full, ledger(empty)], [None, None, None], false),
+            (&[full], [Some(passes), None, None], false),
+            (&[full], [None, Some(blocks), None], false),
+            (&[full], [Some("{}"), Some(blocks), None], false),
+            (&[full], [Some(passes), Some("[]"), None], false),
+            (&[("ledger", "{")], [None, None, None], false),
+            (&[no_blocks, ("ledger", "{")], [Some(passes), None, None], false),
+            (&[full, ("removed", removed)], [Some(passes), Some(blocks), None], false),
+            (&[full], [Some(passes), Some(blocks), None], true),
+            (&[("ledger", "{")], [Some(passes), Some(blocks), None], true),
+            (&[no_blocks], [Some(passes), None, None], true),
+            (&[ledger(empty)], [Some("{}"), None, None], true),
+            (&[full, ("removed", removed)], [Some(passes), Some(blocks), Some(removed)], true),
+            (&[], [None, None, None], true),
+        ];
+        for (number, (kept, state, starts)) in cases.into_iter().enumerate() {
+            let lab = Lab::new();
+            for (n, (kind, text)) in kept.iter().enumerate() {
+                write_private(&lab.config.paid.backup_dir.join(format!("{kind}-{n:020}.json")), text);
+            }
+            for (name, text) in ["passes.json", "blocked.json", "removed.json"].iter().zip(state) {
+                if let Some(text) = text {
+                    write_private(&lab.state(name), text);
+                }
+            }
+            assert_eq!(lost(&lab.config.paid), Ok(!starts), "case {number}");
+            let crate::config::Config { url, paid, limits, .. } = &lab.config;
+            let relay = crate::relay::Relay::load(url, paid, limits, lab.world.machine(), Node::default());
+            assert_eq!(relay.is_ok(), starts, "case {number}");
+        }
+    }
+
+    #[test]
+    fn copies_rotate_and_removals_travel_with_them() {
+        let lab = Lab::new();
+        let dir = &lab.config.paid.backup_dir;
+        let snapshot = Snapshot { passes: Book::new(), blocked: BTreeSet::new() };
+        let mut removed = Removed::new();
+        let numbers = |kind| copies(dir, kind).unwrap().iter().map(|(n, _)| *n).collect::<Vec<_>>();
+        copy(dir, &snapshot, &removed, 3).unwrap();
+        assert!(numbers("removed-").is_empty());
+        removed.insert(Signer::new(1).public(), ["a.example".into()].into());
+        for _ in 0..5 {
+            copy(dir, &snapshot, &removed, 3).unwrap();
+        }
+        assert_eq!((numbers("ledger-"), numbers("removed-")), (vec![4, 5, 6], vec![4, 5, 6]));
+        let kept: Removed = load(&dir.join("removed-00000000000000000006.json")).unwrap().unwrap();
+        assert_eq!(kept, removed);
+    }
+
+    #[test]
+    fn files_of_the_live_relay_open_and_open_there_again() {
+        // `tests/live/README.md` says how the live version wrote these files.
+        let live = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/live");
+        let lab = Lab::new();
+        let mut kept = Vec::new();
+        for name in ["passes.json", "blocked.json", "missing.json"] {
+            let bytes = fs::read(live.join(name)).unwrap();
+            write_private(&lab.state(name), &bytes);
+            kept.push(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap());
+        }
+        let copied = "ledger-00000000000000000001.json";
+        write_private(&lab.config.paid.backup_dir.join(copied), fs::read(live.join(copied)).unwrap());
+        let relay = lab.relay(Node::default());
+        let state = crate::relay::held(&relay.state);
+        assert_eq!(serde_json::to_value(&state.book).unwrap(), kept[0]);
+        assert_eq!(serde_json::to_value(&state.blocked).unwrap(), kept[1]);
+        assert_eq!(serde_json::to_value(&state.missing).unwrap(), kept[2]);
+        let snapshot: Snapshot = load(&lab.config.paid.backup_dir.join(copied)).unwrap().unwrap();
+        assert_eq!(snapshot.passes, state.book);
+
+        // What this version writes keeps to the members the earlier readers know.
+        for pass in serde_json::to_value(&state.book).unwrap().as_object().unwrap().values() {
+            let members = |value: &serde_json::Value| -> BTreeSet<String> {
+                value.as_object().into_iter().flatten().map(|(name, _)| name.clone()).collect()
+            };
+            let known = ["expires", "revoked", "hosts", "pending", "bound_invoice"].map(str::to_owned).into();
+            assert!(members(pass).is_subset(&known));
+            let known = ["operator", "hash", "invoice", "sats", "length"].map(str::to_owned).into();
+            assert!(members(&pass["pending"]).is_subset(&known));
+        }
+    }
+}

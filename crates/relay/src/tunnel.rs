@@ -1,0 +1,484 @@
+//! One connection under `/v2/`: the challenge, the checks, the dial, and then bytes both ways.
+
+use crate::{
+    auth::{self, Refusal},
+    dns,
+    limits::{Guest, Session},
+    lnd::Invoices,
+    net::{self, Ending, Io, Ws, ended, poll_early},
+    policy::canonical,
+    relay::{Relay, State, held},
+    timing::{Limits, timing},
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
+use std::{
+    future::poll_fn,
+    net::IpAddr,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::OwnedSemaphorePermit,
+    time::{Instant, sleep, sleep_until, timeout},
+};
+use tokio_tungstenite::tungstenite::Message;
+
+/// A socket whose silent peer is noticed, and whose stalled writes end it.
+pub fn transport(tcp: TcpStream, limits: &Limits) -> std::io::Result<impl Io + use<>> {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(limits.keepalive_idle)
+        .with_interval(limits.keepalive_interval)
+        .with_retries(limits.keepalive_probes);
+    socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive)?;
+    Ok(limit_writes(tcp, limits.write_stall))
+}
+
+/// Below TLS, so that each short socket write resets the bound.
+fn limit_writes<T: Io>(io: T, stall: Duration) -> impl Io + use<T> {
+    let mut writer = tokio_io_timeout::TimeoutWriter::new(io);
+    writer.set_timeout(Some(stall));
+    Box::pin(writer)
+}
+
+/// Why a connection ends before OK.
+enum Stop {
+    /// With the refusal JSON of `WIR-7`.
+    Refuse(Refusal),
+    /// Without one.
+    End(Ending),
+}
+
+impl From<Refusal> for Stop {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refuse(refusal)
+    }
+}
+
+impl From<Ending> for Stop {
+    fn from(ending: Ending) -> Self {
+        Self::End(ending)
+    }
+}
+
+/// A connection that got its OK.
+struct Opened<'a, T> {
+    tcp: T,
+    session: Session<'a>,
+    key: String,
+    address: IpAddr,
+}
+
+async fn refuse(ws: &mut Ws, refusal: Refusal, within: Duration) {
+    net::send_json(ws, json!({"ok": false, "reason": refusal.tunnel_reason()}), within).await;
+    let code = if refusal == Refusal::Dial { 1011 } else { 1008 };
+    let reason = match refusal {
+        Refusal::Pass | Refusal::Destination => refusal.reason(),
+        _ => "",
+    };
+    net::close(ws, code, reason, within).await;
+}
+
+async fn finish(ws: &mut Ws, ending: Ending, payload_pending: bool, within: Duration) {
+    // A cancelled WebSocket send can leave payload in the library or in TLS. Any further write, even a
+    // policy Close, could flush that payload.
+    if payload_pending {
+        return;
+    }
+    match ending {
+        Ending::ReplyToClose => {
+            let _ = timeout(within, ws.flush()).await;
+        }
+        Ending::Close(code, reason) => net::close(ws, code, reason, within).await,
+        Ending::Disconnect => {}
+    }
+}
+
+async fn bridge(
+    ws: &mut Ws,
+    mut tcp: impl Io,
+    session: &mut Session<'_>,
+    payload_pending: &mut bool,
+) -> Ending {
+    let mut buf = [0; 16384];
+    loop {
+        tokio::select! {
+            read = tcp.read(&mut buf) => match read {
+                Ok(0) => return Ending::Close(1000, ""),
+                Err(_) => return Ending::Close(1011, ""),
+                Ok(n) => {
+                    session.transfer(n).await;
+                    *payload_pending = true;
+                    if ws.send(Message::binary(buf[..n].to_vec())).await.is_err() {
+                        return Ending::Disconnect;
+                    }
+                    *payload_pending = false;
+                }
+            },
+            frame = ws.next() => match frame {
+                Some(Ok(Message::Binary(data))) => {
+                    session.transfer(data.len()).await;
+                    if tcp.write_all(&data).await.is_err() {
+                        return Ending::Close(1011, "");
+                    }
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                other => return ended(other),
+            }
+        }
+    }
+}
+
+/// Ready once the client closed or began a message before OK.
+async fn early(ws: &mut Ws) -> Ending {
+    poll_fn(|cx| poll_early(ws, cx)).await
+}
+
+/// Sends OK. The input is polled before each attempt to flush it, and `begun` tells whether some of it may
+/// be out, because then only dropping the stream keeps the rest back.
+fn poll_ok(ws: &mut Ws, begun: &mut bool, cx: &mut Context<'_>) -> Poll<Result<(), Ending>> {
+    if let Poll::Ready(ending) = poll_early(ws, cx) {
+        return Poll::Ready(Err(ending));
+    }
+    let gone = |_| Ending::Disconnect;
+    if !*begun {
+        ready!(ws.poll_ready_unpin(cx)).map_err(gone)?;
+        *begun = true;
+        ws.start_send_unpin(Message::text(r#"{"ok":true}"#)).map_err(gone)?;
+    }
+    ws.poll_flush_unpin(cx).map_err(gone)
+}
+
+fn policy_close(reason: Refusal) -> Ending {
+    Ending::Close(1008, reason.reason())
+}
+
+impl<B: Invoices> Relay<B> {
+    /// Whether `key` may still hold a connection to `host`, dialed at `address` if it was, and until when.
+    /// A block ends a connection as a removal does, because `WIR-12` has no other word for it.
+    fn standing(
+        &self,
+        state: &State,
+        key: &str,
+        host: &str,
+        address: Option<IpAddr>,
+    ) -> Result<u64, Refusal> {
+        if self.wrong_node() {
+            return Err(Refusal::Pass);
+        }
+        let until = match state.allowed(key, host, self.now()) {
+            Err(Refusal::Address) => return Err(Refusal::Destination),
+            other => other?,
+        };
+        if address.is_some_and(|ip| state.blocked.contains(&ip.to_string())) {
+            return Err(Refusal::Destination);
+        }
+        Ok(until)
+    }
+
+    /// Ready once a pending or live connection may no longer stand (`PAS-9`).
+    async fn terminated(&self, key: &str, host: &str, address: Option<IpAddr>) -> Refusal {
+        let mut changes = held(&self.state).changes.subscribe();
+        loop {
+            let until = match self.standing(&held(&self.state), key, host, address) {
+                Ok(until) => until,
+                Err(reason) => return reason,
+            };
+            // Not the whole time at once, so that a clock set forward is noticed.
+            let left = Duration::from_secs(until.saturating_sub(self.now()));
+            tokio::select! {
+                _ = sleep(left.min(self.limits.maintenance_poll)) => {}
+                _ = changes.changed() => {}
+            }
+        }
+    }
+
+    /// Serves one connection. `places` are the ones it holds until OK.
+    pub async fn tunnel(&self, mut ws: Ws, host: &str, port: &str, places: (OwnedSemaphorePermit, Guest)) {
+        let within = self.limits.send_timeout;
+        let number = port.parse::<u16>().ok().filter(|n| *n != 0 && n.to_string() == port);
+        let Some(number) = number.filter(|_| canonical(host)) else {
+            return net::close(&mut ws, 1008, "", within).await;
+        };
+        match self.open_tunnel(&mut ws, host, number).await {
+            Ok(opened) => {
+                drop(places);
+                self.forward(ws, host, opened).await;
+            }
+            Err(Stop::Refuse(refusal)) => refuse(&mut ws, refusal, within).await,
+            Err(Stop::End(ending)) => finish(&mut ws, ending, false, within).await,
+        }
+    }
+
+    /// Everything from the challenge to OK, in the order of `WIR-6`.
+    async fn open_tunnel(
+        &self,
+        ws: &mut Ws,
+        host: &str,
+        port: u16,
+    ) -> Result<Opened<'_, impl Io + use<B>>, Stop> {
+        let challenge = (self.machine.challenge)();
+        let opening = json!({"challenge": challenge, "relay": self.url});
+        if !net::send_json(ws, opening, self.limits.send_timeout).await {
+            return Err(Ending::Disconnect.into());
+        }
+        let event =
+            timeout(timing().auth_timeout, net::auth_message(ws)).await.map_err(|_| Refusal::Auth)??;
+        // The early-data rule runs from here (`WIR-8`), before any check.
+        if let Poll::Ready(ending) = poll_fn(|cx| Poll::Ready(poll_early(ws, cx))).await {
+            return Err(ending.into());
+        }
+        let (key, tag) = auth::verify(&event, &self.url, &challenge, self.now(), "destination")?;
+        if tag != ["destination", host, &port.to_string()] {
+            return Err(Refusal::Auth.into());
+        }
+        held(&self.state).allowed(&key, host, self.now())?;
+        let deadline = Instant::now() + timing().dial_timeout;
+
+        let check = async {
+            if !self.config.covers(port) {
+                return Err(Refusal::Port);
+            }
+            let answers = dns::resolve(self.machine.resolver, host, port).await?;
+            if answers.iter().any(|a| held(&self.state).blocked.contains(&a.ip().to_string())) {
+                return Err(Refusal::Address);
+            }
+            self.config.admit(&answers, (self.machine.interfaces)(), self.now())
+        };
+        let to = tokio::select! { biased;
+            ending = early(ws) => return Err(ending.into()),
+            reason = self.terminated(&key, host, None) => return Err(reason.into()),
+            _ = sleep_until(deadline) => return Err(Refusal::Dial.into()),
+            checked = check => checked?,
+        };
+        let address = to.ip();
+        let session = self.usage.session(&key)?;
+        // One atomic step (`DST-3`): the pass still stands, every count has room and is taken, and only then
+        // is there a dial.
+        let dial = {
+            let mut state = held(&self.state);
+            self.standing(&state, &key, host, Some(address))?;
+            state.pace.start(&key, host, address, Instant::now())?;
+            (self.machine.connect)(to)
+        };
+        let tcp = tokio::select! { biased;
+            ending = early(ws) => return Err(ending.into()),
+            reason = self.terminated(&key, host, Some(address)) => return Err(reason.into()),
+            _ = sleep_until(deadline) => return Err(Refusal::Dial.into()),
+            dialed = dial => dialed.and_then(|tcp| transport(tcp, &self.limits)).map_err(|_| Refusal::Dial)?,
+        };
+        let mut begun = false;
+        let send = poll_fn(|cx| {
+            // The lock is held across the attempt, so that a revocation is before the OK or after it.
+            let state = held(&self.state);
+            self.standing(&state, &key, host, Some(address))?;
+            poll_ok(ws, &mut begun, cx).map_err(Stop::from)
+        });
+        let sent = tokio::select! { biased;
+            reason = self.terminated(&key, host, Some(address)) => Err(reason.into()),
+            _ = sleep_until(deadline) => Err(Refusal::Dial.into()),
+            sent = send => sent,
+        };
+        match sent {
+            Ok(()) => Ok(Opened { tcp, session, key, address }),
+            Err(_) if begun => Err(Ending::Disconnect.into()),
+            Err(stop) => Err(stop),
+        }
+    }
+
+    async fn forward(&self, mut ws: Ws, host: &str, opened: Opened<'_, impl Io>) {
+        let Opened { tcp, mut session, key, address } = opened;
+        let mut payload_pending = false;
+        let ending = {
+            let bridge = bridge(&mut ws, tcp, &mut session, &mut payload_pending);
+            tokio::pin!(bridge);
+            let forward = poll_fn(|cx| {
+                let state = held(&self.state);
+                match self.standing(&state, &key, host, Some(address)) {
+                    Ok(_) => bridge.as_mut().poll(cx),
+                    Err(reason) => Poll::Ready(policy_close(reason)),
+                }
+            });
+            tokio::select! { biased;
+                reason = self.terminated(&key, host, Some(address)) => policy_close(reason),
+                ending = forward => ending,
+            }
+        };
+        finish(&mut ws, ending, payload_pending, self.limits.send_timeout).await;
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        limits::Usage,
+        testing::{HOST, Lab, Node, Signer, pass, relay_socket},
+    };
+    use tokio::io::{DuplexStream, duplex};
+    use tokio_tungstenite::{
+        WebSocketStream,
+        tungstenite::protocol::{CloseFrame, Role},
+    };
+
+    /// A relay's side of a WebSocket over memory with the write bound beneath it, a client's side, and the
+    /// two ends of a destination's stream.
+    async fn ends(
+        lab: &Lab,
+        client: usize,
+        tcp: usize,
+    ) -> (Ws, WebSocketStream<DuplexStream>, impl Io, DuplexStream) {
+        let stall = lab.config.limits.write_stall;
+        let ((relay, client), (near, far)) = (duplex(client), duplex(tcp));
+        let server = relay_socket(&lab.config, Box::new(limit_writes(relay, stall))).await;
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        (server, client, limit_writes(near, stall), far)
+    }
+
+    /// Carries one tunnel to its end and says what the end was.
+    async fn carry(lab: &Lab, mut server: Ws, tcp: impl Io) -> String {
+        let usage = Usage::new(&lab.config.limits);
+        let mut session = usage.session("key").unwrap();
+        let mut pending = false;
+        let ending = bridge(&mut server, tcp, &mut session, &mut pending).await;
+        let said = format!("{ending:?}");
+        finish(&mut server, ending, pending, lab.config.limits.send_timeout).await;
+        said
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_tunnel_lives_and_a_close_is_answered_in_kind() {
+        let lab = Lab::new();
+        let coded = CloseFrame { code: 1000.into(), reason: "done".into() };
+        for frame in [None, Some(coded)] {
+            let (server, mut client, tcp, mut destination) = ends(&lab, 1024, 1024).await;
+            let peer = async {
+                sleep(Duration::from_secs(3600)).await;
+                client.send(Message::binary(b"after an hour".to_vec())).await.unwrap();
+                let mut bytes = [0; 13];
+                destination.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(&bytes, b"after an hour");
+                client.send(Message::Close(frame.clone())).await.unwrap();
+                assert_eq!(client.next().await.unwrap().unwrap(), Message::Close(frame));
+            };
+            tokio::join!(carry(&lab, server, tcp), peer);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn text_and_oversized_messages_end_a_tunnel() {
+        let lab = Lab::new();
+        let most = lab.config.limits.message_max_bytes;
+        for (message, code) in [(Message::text("x"), 1002), (Message::binary(vec![0; most + 1]), 1009)] {
+            let (server, mut client, tcp, _destination) = ends(&lab, 2 * most, 1024).await;
+            let peer = async {
+                client.send(message).await.unwrap();
+                assert_eq!(crate::testing::next(&mut client).await, Err((code, String::new())));
+            };
+            tokio::join!(carry(&lab, server, tcp), peer);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_without_progress_ends_the_tunnel() {
+        let lab = Lab::new();
+        for stalled_client in [true, false] {
+            let (server, mut client, tcp, mut destination) = ends(&lab, 32, 1).await;
+            let peer = async {
+                if stalled_client {
+                    let _ = destination.write_all(&[1; 256]).await;
+                    return Some(client);
+                }
+                client.send(Message::binary(vec![2; 8])).await.unwrap();
+                assert_eq!(destination.read_u8().await.unwrap(), 2);
+                // The client disappears, and the destination reads no more.
+                None
+            };
+            let start = Instant::now();
+            let (said, _held) = tokio::join!(carry(&lab, server, tcp), peer);
+            assert!(["Disconnect", "Close(1011, \"\")"].contains(&said.as_str()), "{said}");
+            assert!(start.elapsed() < lab.config.limits.write_stall + Duration::from_secs(15));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_progress_is_progress_and_the_last_bytes_come_before_the_close() {
+        let lab = Lab::new();
+        let (server, mut client, tcp, mut destination) = ends(&lab, 2, 1).await;
+        let peers = async {
+            client.send(Message::binary(b"slow".to_vec())).await.unwrap();
+            for byte in b"slow" {
+                sleep(lab.config.limits.write_stall / 2).await;
+                assert_eq!(destination.read_u8().await.unwrap(), *byte);
+            }
+            destination.write_all(b"x").await.unwrap();
+            destination.shutdown().await.unwrap();
+            assert_eq!(client.next().await.unwrap().unwrap(), Message::binary(vec![b'x']));
+            assert_eq!(crate::testing::next(&mut client).await, Err((1000, String::new())));
+        };
+        tokio::join!(carry(&lab, server, tcp), peers);
+    }
+
+    #[tokio::test]
+    async fn early_data_or_a_close_interrupts_a_partial_ok() {
+        let lab = Lab::new();
+        for (frame, wanted) in [
+            (Message::binary(vec![1]), Ending::Close(1002, "")),
+            (Message::Close(None), Ending::ReplyToClose),
+        ] {
+            let (mut server, mut client, _tcp, _destination) = ends(&lab, 8, 1).await;
+            let mut begun = false;
+            let send = poll_fn(|cx| poll_ok(&mut server, &mut begun, cx));
+            tokio::pin!(send);
+            assert!(futures_util::FutureExt::now_or_never(send.as_mut()).is_none());
+            client.send(frame).await.unwrap();
+            assert_eq!(send.await, Err(wanted));
+            assert!(begun);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_ends_drops_what_still_waits_in_the_websocket() {
+        for block in [false, true] {
+            let lab = Lab::new();
+            let relay = lab.relay(Node::default());
+            let key = Signer::new(1).public();
+            relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
+            // One byte can enter the transport. The rest is still in the WebSocket library.
+            let (socket, mut client) = duplex(1);
+            let (tcp, mut destination) = duplex(1024);
+            let ws = relay_socket(&lab.config, Box::new(socket)).await;
+            let session = relay.usage.session(&key).unwrap();
+            let opened = Opened { tcp, session, key: key.clone(), address: HOST.parse().unwrap() };
+            let peer = async {
+                destination.write_all(b"queued payload").await.unwrap();
+                assert_eq!(client.read_u8().await.unwrap(), 0x82);
+                // That read only wakes the relay. The pass ends before it polls the write again.
+                if block {
+                    relay.administer(crate::admin::Admin::Block(HOST.into())).unwrap();
+                } else {
+                    relay.revoke(&key).unwrap();
+                }
+                let mut rest = Vec::new();
+                client.read_to_end(&mut rest).await.unwrap();
+                assert!(rest.is_empty());
+            };
+            tokio::join!(relay.forward(ws, HOST, opened), peer);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_clock_set_forward_ends_what_has_expired() {
+        let lab = Lab::new();
+        let relay = lab.relay(Node::default());
+        let key = Signer::new(1).public();
+        relay.update(&key, |_, _| Ok(pass(&[HOST]))).unwrap();
+        let ended = relay.terminated(&key, HOST, None);
+        tokio::pin!(ended);
+        assert!(timeout(Duration::from_secs(3600), ended.as_mut()).await.is_err());
+        lab.world.now.fetch_add(86400, std::sync::atomic::Ordering::Relaxed);
+        let patience = relay.limits.maintenance_poll * 2;
+        assert_eq!(timeout(patience, ended).await, Ok(Refusal::Pass));
+    }
+}

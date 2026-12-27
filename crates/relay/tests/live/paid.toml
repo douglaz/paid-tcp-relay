@@ -1,0 +1,23 @@
+url = "wss://relay.example/"
+listen = "0.0.0.0:8443"
+tls_cert = "/run/relay/cert.pem"
+tls_key = "/run/relay/key.pem"
+
+[paid]
+operator = "Example operator"
+price_sat = 5000
+sales_enabled = true
+allowed_ports = [22]
+proxy_front_networks = ["192.0.2.0/24"]
+length_secs = 2592000
+state_dir = "/run/relay/state"
+inventory_file = "/run/relay/inventory.json"
+backup_dir = "/run/relay/copies"
+readiness_listen = "127.0.0.1:9080"
+lnd_host = "198.51.100.15"
+lnd_service_range = "198.51.100.0/24"
+lnd_tls_server_name = "relay.example"
+expected_node_pubkey = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+lnd_port = 10009
+certificate_file = "/run/relay/cert.pem"
+macaroon_file = "/run/relay/macaroon"
