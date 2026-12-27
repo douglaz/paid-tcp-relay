@@ -3,7 +3,7 @@
 # the two writable directories.
 [Unit]
 Description=Paid WebSocket-to-TCP relay
-Documentation=https://github.com/douglaz/paid-tcp-relay-spec
+Documentation=https://github.com/douglaz/paid-tcp-relay
 Wants=network-online.target
 After=network-online.target
 
