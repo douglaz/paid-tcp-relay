@@ -16,6 +16,7 @@ use crate::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::File,
     io::Read,
     net::SocketAddr,
@@ -191,6 +192,11 @@ impl InventoryStatus {
 pub struct Operations {
     tls_reload_failed: AtomicBool,
     backup_status: Mutex<Option<bool>>,
+    newest_status: Mutex<Option<bool>>,
+    /// The payment hashes of the open quotes that `newest.json` holds.
+    copied_quotes: Arc<Mutex<BTreeSet<String>>>,
+    /// Held by whoever writes `newest.json`.
+    newest_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 const READINESS_HEAD_LIMIT: usize = 1024;
@@ -252,10 +258,11 @@ impl<B: Invoices> Relay<B> {
             && interfaces
             && matches!(inventory, InventoryStatus::Current | InventoryStatus::Expiring)
             && !self.wrong_node();
-        let copies = match *held(&self.operations.backup_status) {
-            None => "pending",
-            Some(true) => "ok",
-            Some(false) => "failed",
+        let copies = [&self.operations.backup_status, &self.operations.newest_status].map(|s| *held(s));
+        let copies = match copies {
+            _ if copies.contains(&Some(false)) => "failed",
+            [Some(true), Some(true)] => "ok",
+            _ => "pending",
         };
         let sales = match (self.sales_open(), self.config.sales_enabled) {
             (true, _) => "open",
@@ -323,6 +330,61 @@ impl<B: Invoices> Relay<B> {
             }
             last = status;
             self.operations.tls_reload_failed.store(!tls.reload(), Relaxed);
+        }
+    }
+
+    /// Whether `newest.json` holds a quote. If it does not, this writes it and waits a little.
+    pub async fn quote_copied(&self, hash: &str) -> bool {
+        let copied = || held(&self.operations.copied_quotes).contains(hash);
+        copied() || {
+            let _ = timeout(self.limits.copy_timeout, self.write_newest(Some(hash))).await;
+            copied()
+        }
+    }
+
+    /// Writes the state as it is now to `newest.json`, unless somebody did while this waited to and `quote`
+    /// is in there. A write goes on when nobody waits for it any more. The next one waits for its end, so
+    /// that an older state never replaces a newer one.
+    async fn write_newest(&self, quote: Option<&str>) -> bool {
+        let turn = self.operations.newest_turn.clone().lock_owned().await;
+        let copied = self.operations.copied_quotes.clone();
+        if quote.is_some_and(|hash| held(&copied).contains(hash)) {
+            return true;
+        }
+        let newest = {
+            let state = held(&self.state);
+            if !state.durable {
+                return false;
+            }
+            ledger::Newest {
+                passes: state.book.clone(),
+                blocked: state.blocked.clone(),
+                removed: state.removed.clone(),
+                missing: state.missing.clone(),
+            }
+        };
+        let dir = self.config.backup_dir.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            newest.write(&dir)?;
+            let quotes = newest.passes.into_values().filter_map(|pass| pass.pending);
+            *held(&copied) = quotes.map(|quote| quote.hash).collect();
+            Ok::<_, ()>(())
+        });
+        written.await.is_ok_and(|result| result.is_ok())
+    }
+
+    /// Keeps `newest.json` at the last change. What fails is tried again.
+    pub async fn follow_changes(&self) {
+        let mut changes = held(&self.state).changes.subscribe();
+        loop {
+            changes.borrow_and_update();
+            let ok = timeout(self.limits.copy_timeout, self.write_newest(None)).await == Ok(true);
+            *held(&self.operations.newest_status) = Some(ok);
+            tokio::select! {
+                _ = changes.changed() => {}
+                _ = sleep(self.limits.maintenance_poll), if !ok => {}
+            }
         }
     }
 
@@ -426,6 +488,22 @@ mod tests {
         relay.reconcile_once().await.unwrap();
         let (code, report) = health();
         assert_eq!((code, &report["sales"], &report["copies"]), (200, &json!("open"), &json!("pending")));
+        // Both kinds of copies count.
+        let settled = async |status: &Mutex<Option<bool>>, wanted: bool| {
+            while *held(status) != Some(wanted) {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let (kept, newest) = (&relay.operations.backup_status, &relay.operations.newest_status);
+        tokio::select! { _ = relay.backup() => {}, _ = settled(kept, true) => {} }
+        assert_eq!(health().1["copies"], "pending");
+        tokio::select! { _ = relay.follow_changes() => {}, _ = settled(newest, true) => {} }
+        assert_eq!(health().1["copies"], "ok");
+        let blocker = lab.config.paid.backup_dir.join("newest.json.new");
+        std::fs::create_dir(&blocker).unwrap();
+        tokio::select! { _ = relay.follow_changes() => {}, _ = settled(newest, false) => {} }
+        assert_eq!(health().1["copies"], "failed");
+        std::fs::remove_dir(blocker).unwrap();
 
         let hash = "cd".repeat(32);
         held(&relay.state).missing.insert(hash.clone());
@@ -435,12 +513,7 @@ mod tests {
         let open = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         std::fs::set_permissions(&lab.config.paid.backup_dir, open).unwrap();
         lab.inventory(NOW + 86400);
-        let copied = async {
-            while held(&relay.operations.backup_status).is_none() {
-                tokio::task::yield_now().await;
-            }
-        };
-        tokio::select! { _ = relay.backup() => {}, _ = copied => {} }
+        tokio::select! { _ = relay.backup() => {}, _ = settled(kept, false) => {} }
         let (code, report) = health();
         let wanted = json!({
             "ready": true, "ledger": "ok", "copies": "failed", "inventory": "expires within 14 days",

@@ -1,14 +1,19 @@
 //! How a pass comes to be, and what stops it (`PAS-1` to `PAS-11`).
 
 use crate::{
+    admin::Admin,
+    ledger::{NEWEST, Newest, load},
     lnd::{InvoiceError, Invoices},
     relay::held,
-    testing::{HOST, Lab, NOW, Node, Signer, VISITOR, pass},
+    testing::{HOST, Lab, NOW, Node, Signer, VISITOR, pass, write_private},
     timing::timing,
 };
 use futures_util::FutureExt;
 use serde_json::json;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::{
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    time::Duration,
+};
 
 #[tokio::test]
 async fn a_pass_is_bought_used_revoked_and_never_comes_back() {
@@ -138,6 +143,77 @@ async fn a_commit_that_may_not_last_shows_no_invoice_and_stops_everything() {
     }
     let allowed = held(&relay.state).allowed(&holder.public(), HOST, NOW);
     assert_eq!(allowed, Err(crate::auth::Refusal::Pass));
+}
+
+#[tokio::test]
+async fn an_invoice_is_shown_only_once_the_copy_volume_holds_its_quote() {
+    let mut lab = Lab::new();
+    lab.config.limits.copy_timeout = Duration::from_millis(50);
+    let relay = lab.relay(Node::default());
+    relay.reconcile_once().await.unwrap();
+    let key = |n| Signer::new(n).public();
+    let ask = async |n, buy| relay.purchase(&key(n), buy, VISITOR).await.unwrap();
+    let copies = &lab.config.paid.backup_dir;
+    let shown = ask(1, true).await;
+    assert_eq!(shown.0, 402);
+    relay.update(&key(2), |_, _| Ok(pass(&[HOST]))).unwrap();
+
+    // A volume that hangs: opening this for writing waits until somebody reads.
+    let pipe = copies.join("newest.json.new");
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    for buy in [true, false] {
+        assert_eq!(ask(3, buy).await.1["reason"], "payment-unavailable");
+    }
+    // The quote stands, and nothing else waits: not the ledger, and not a quote that was copied before.
+    let quote = held(&relay.state).book[&key(3)].pending.clone().unwrap();
+    assert_eq!(ask(1, true).await, shown);
+    relay.revoke(&key(2)).unwrap();
+    tokio::task::spawn_blocking({
+        let pipe = pipe.clone();
+        move || std::fs::read(pipe)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    // The write that hung ends in a failure, because a pipe cannot be synced. The next one can be made.
+    std::fs::remove_file(&pipe).unwrap();
+    while ask(3, false).await.0 != 402 {}
+    assert_eq!(relay.invoices.issued.load(Relaxed), 2);
+
+    // The state is lost after the invoice was shown. What the copy volume has is enough to go on.
+    drop(relay);
+    let last: Newest = load(&copies.join(NEWEST)).unwrap().unwrap();
+    assert_eq!(last.passes[&key(3)].pending.as_ref(), Some(&quote));
+    assert!(last.passes[&key(2)].revoked);
+    write_private(&lab.state("passes.json"), serde_json::to_vec(&last.passes).unwrap());
+    let relay = lab.relay(Node::answering(Ok(Some(NOW))));
+    relay.reconcile_once().await.unwrap();
+    assert_eq!(relay.purchase(&key(3), false, VISITOR).await.unwrap().1["status"], "active");
+}
+
+#[tokio::test]
+async fn every_change_reaches_the_copy_volume() {
+    let lab = Lab::new();
+    let relay = lab.relay(Node::default());
+    let key = Signer::new(1).public();
+    let last = || load::<Newest>(&lab.config.paid.backup_dir.join(NEWEST)).unwrap();
+    let until = async |reached: &dyn Fn(&Newest) -> bool| {
+        while !last().is_some_and(|last| reached(&last)) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let changes = async {
+        until(&|last| last.passes.is_empty()).await;
+        relay.update(&key, |_, _| Ok(pass(&[HOST, "1.1.1.1"]))).unwrap();
+        until(&|last| last.passes.contains_key(&key)).await;
+        relay.administer(Admin::Block("1.1.1.1".into())).await.unwrap();
+        until(&|last| last.blocked.contains("1.1.1.1")).await;
+        relay.administer(Admin::Remove { pass: key.clone(), host: HOST.into() }).await.unwrap();
+        until(&|last| last.removed.contains_key(&key) && !last.passes[&key].hosts.contains(HOST)).await;
+        relay.revoke(&key).unwrap();
+        until(&|last| last.passes[&key].revoked).await;
+    };
+    tokio::select! { _ = relay.follow_changes() => {}, _ = changes => {} }
 }
 
 /// A node whose first call to `issue` never ends and whose second fails.

@@ -89,6 +89,8 @@ pub struct Limits {
     #[serde(deserialize_with = "duration")]
     pub inventory_warning: Duration,
     #[serde(deserialize_with = "duration")]
+    pub copy_timeout: Duration,
+    #[serde(deserialize_with = "duration")]
     pub backup_interval: Duration,
     pub backup_keep: usize,
 }

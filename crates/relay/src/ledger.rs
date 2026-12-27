@@ -2,7 +2,7 @@
 //!
 //! `passes.json`, `blocked.json`, `missing.json` and the copies called `ledger-…` have a fixed form,
 //! and their readers refuse a member they do not know. Anything new gets a file of its own, which an
-//! earlier version does not open: `removed.json`, and its copies.
+//! earlier version does not open: `removed.json` and its copies, and `newest.json` beside the copies.
 
 use crate::settings::Settings;
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,28 @@ pub struct Snapshot {
     pub blocked: BTreeSet<String>,
 }
 
+/// The file beside the numbered copies that holds the state after its last change.
+pub const NEWEST: &str = "newest.json";
+
+/// All that a relay cannot learn again from anyone. A buyer sees an invoice only once its quote is in here,
+/// so that a restored relay knows every invoice that can be paid (`PAS-11`).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Newest {
+    pub passes: Book,
+    pub blocked: BTreeSet<String>,
+    pub removed: Removed,
+    pub missing: BTreeSet<String>,
+}
+
+impl Newest {
+    pub fn write(&self, dir: &Path) -> Result<(), ()> {
+        private_dir(dir)?;
+        replace(dir, NEWEST, self)?;
+        File::open(dir).and_then(|dir| dir.sync_all()).map_err(|_| ())
+    }
+}
+
 pub fn private_dir(path: &Path) -> Result<(), ()> {
     let meta = fs::metadata(path).map_err(|_| ())?;
     if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
@@ -109,16 +131,29 @@ fn copies(dir: &Path, kind: &str) -> Result<Vec<(u64, PathBuf)>, ()> {
     Ok(copies)
 }
 
-/// Whether passes, blocks or removals are missing here that a kept copy holds or may hold. Starting
-/// would forget them, and the next copies would replace the good ones. The relay never takes back any
-/// of these records, so an empty file counts as missing.
+/// Whether records are missing here that a kept copy holds or may hold. Starting would forget them, and
+/// the next copies would replace the good ones. The relay never takes back any of these records, so an
+/// empty file counts as missing, and so does a single key that `newest.json` has.
 pub fn lost(config: &Settings) -> Result<bool, ()> {
     let (state, dir) = (&config.state_dir, &config.backup_dir);
-    let passes = load::<Book>(&state.join("passes.json"))?.is_none_or(|p| p.is_empty());
+    let book = load::<Book>(&state.join("passes.json"))?.unwrap_or_default();
+    let passes = book.is_empty();
     let blocked = load::<BTreeSet<String>>(&state.join("blocked.json"))?.is_none_or(|b| b.is_empty());
     let removed = load::<Removed>(&state.join("removed.json"))?.is_none_or(|r| r.is_empty());
-    if !(passes || blocked || removed) || !dir.try_exists().map_err(|_| ())? {
-        return Ok(false);
+    let missing = load::<BTreeSet<String>>(&state.join("missing.json"))?.is_none_or(|m| m.is_empty());
+    let incomplete = passes || blocked || removed;
+    let newest = match load::<Newest>(&dir.join(NEWEST)) {
+        Ok(None) => false,
+        Ok(Some(copy)) => {
+            copy.passes.keys().any(|key| !book.contains_key(key))
+                || blocked && !copy.blocked.is_empty()
+                || removed && !copy.removed.is_empty()
+                || missing && !copy.missing.is_empty()
+        }
+        Err(()) => incomplete,
+    };
+    if newest || !incomplete || !dir.try_exists().map_err(|_| ())? {
+        return Ok(newest);
     }
     let ledgers = (passes || blocked)
         && copies(dir, "ledger-")?.iter().any(|(_, path)| match load::<Snapshot>(path) {
@@ -179,7 +214,20 @@ mod tests {
         // Kept copies from old to new, the files in the state directory, and whether the relay starts.
         let (full, no_blocks, removed) = (ledger(&full), ledger(&no_blocks), removed.as_str());
         type Case<'a> = (&'a [(&'a str, &'a str)], [Option<&'a str>; 3], bool);
-        let cases: [Case; 15] = [
+        let newest = |passes: &str, blocked: &str, removed: &str, missing: &str| {
+            format!(r#"{{"passes":{passes},"blocked":{blocked},"removed":{removed},"missing":{missing}}}"#)
+        };
+        let other = passes.replace(&key, &Signer::new(2).public());
+        let last = [
+            newest(passes, "[]", "{}", "[]"),
+            newest("{}", blocks, "{}", "[]"),
+            newest("{}", "[]", removed, "[]"),
+            newest("{}", "[]", "{}", r#"["aa"]"#),
+            newest(&other, "[]", "{}", "[]"),
+        ];
+        let [last, last_blocks, last_removed, last_missing, last_other] =
+            last.each_ref().map(|text| ("newest", text.as_str()));
+        let cases: [Case; 24] = [
             (&[full], [None, None, None], false),
             (&[full, ledger(empty)], [None, None, None], false),
             (&[full], [Some(passes), None, None], false),
@@ -195,11 +243,22 @@ mod tests {
             (&[ledger(empty)], [Some("{}"), None, None], true),
             (&[full, ("removed", removed)], [Some(passes), Some(blocks), Some(removed)], true),
             (&[], [None, None, None], true),
+            (&[last], [None, None, None], false),
+            (&[last_blocks], [Some(passes), None, None], false),
+            (&[last_removed], [Some(passes), Some(blocks), None], false),
+            (&[last_missing], [Some(passes), Some(blocks), Some(removed)], false),
+            // One key that only the last copy has, as after the restore of an older one.
+            (&[last_other, full], [Some(passes), Some(blocks), Some(removed)], false),
+            (&[("newest", "{")], [Some(passes), Some(blocks), None], false),
+            (&[("newest", "{")], [Some(passes), Some(blocks), Some(removed)], true),
+            (&[last], [Some(passes), None, None], true),
+            (&[full, last], [Some(passes), Some(blocks), None], true),
         ];
         for (number, (kept, state, starts)) in cases.into_iter().enumerate() {
             let lab = Lab::new();
             for (n, (kind, text)) in kept.iter().enumerate() {
-                write_private(&lab.config.paid.backup_dir.join(format!("{kind}-{n:020}.json")), text);
+                let name = if *kind == "newest" { NEWEST.into() } else { format!("{kind}-{n:020}.json") };
+                write_private(&lab.config.paid.backup_dir.join(name), text);
             }
             for (name, text) in ["passes.json", "blocked.json", "removed.json"].iter().zip(state) {
                 if let Some(text) = text {

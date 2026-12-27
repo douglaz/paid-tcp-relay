@@ -120,6 +120,11 @@ impl<B: Invoices> Relay<B> {
             pass = updated;
         }
         if let Some(quote) = &pass.pending {
+            // A copy without the quote would make a relay that forgot this invoice.
+            let copied = self.quote_copied(&quote.hash).await;
+            if !copied || held(&self.state).book.get(key) != Some(&pass) {
+                return Ok(unavailable("payment-unavailable"));
+            }
             let terms = settings::terms(quote.length, &quote.operator, quote.sats);
             let body =
                 json!({"status": "pending", "id": quote.hash, "invoice": quote.invoice, "terms": terms});

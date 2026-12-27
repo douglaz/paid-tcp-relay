@@ -160,7 +160,7 @@ exists on the public listener.
 | `tls` | `ok` | the new pair is unusable, or the certificate has expired |
 | `lnd` | `verified` | the node does not answer, or is another one |
 | `sales` | `open`, or `off` as configured | `paused` until the parts above are good |
-| `copies` | `ok` | `backup_dir` could not be written |
+| `copies` | `ok` | `backup_dir` could not be written: until it can, no buyer is shown a new invoice |
 | `missing_invoices` | `0` | see [Payments that need a decision](#payments-that-need-a-decision) |
 
 The node and the copies do not make the relay unready, so watch those members as well.
@@ -215,25 +215,46 @@ The state directory holds these files:
 | `removed.json` | the destinations taken off single passes |
 | `missing.json` | the payment hashes of invoices the node did not know |
 
-The program writes copies to `backup_dir` at the interval and in the number `limits.toml` gives.
-`ledger-N.json` holds the passes and the blocks, and `removed-N.json` the removals, if there are any.
-`missing.json` is not copied. Keep the copies on another volume, and as private as the state. The holder has no
-copy of a pass: what is lost here is lost to its buyer.
+The program writes two kinds of copies to `backup_dir`:
+
+| File | Content | Written |
+|---|---|---|
+| `newest.json` | all four files, as its members `passes`, `blocked`, `removed` and `missing` | after every change |
+| `ledger-N.json`, `removed-N.json` | the passes and the blocks; the removals, if there are any | at the interval and in the number `limits.toml` gives |
+
+A buyer is shown an invoice only once `newest.json` holds its quote. So it knows every invoice that anyone can pay.
+Keep the copies on another volume, and as private as the state. The holder has no copy of a pass: what is lost here
+is lost to its buyer.
 
 To restore:
 
-1. Stop the relay and keep the old state directory.
-2. Take the `ledger-N.json` with the highest number that is valid JSON.
-3. In a new directory with mode 0700, write its `passes` object to `passes.json` and its `blocked` array to
-   `blocked.json`. Copy `removed-N.json` with the same number, if there is one, to `removed.json`, and the old
-   `missing.json` if you have it. Give each mode 0600.
-4. Set `sales_enabled = false`, point `state_dir` to the new directory and start the relay.
-5. Compare with what happened after the copy was made. Repeat known revocations, removals and blocks. A quote made
-   after the copy is not known any more: a payment for it has to be settled with its buyer.
-6. Open sales again.
+1. Stop the relay and set `sales_enabled = false`. Keep the old state directory, and a second copy of `backup_dir`.
+2. Make the new state directory from `newest.json`:
 
-The program refuses to start when the state lacks records that a copy holds. An empty volume therefore never
-replaces good copies. To begin again without the old records, move all the copies away first.
+   ```sh
+   umask 077
+   mkdir new-state
+   for part in passes blocked removed missing; do jq -e ".$part" newest.json > "new-state/$part.json"; done
+   ```
+3. Point `state_dir` to it and start the relay. Sales are still off.
+4. Wait until `--probe ready` shows `"lnd":"verified"`. The relay has then asked the node about every open quote.
+   If `missing_invoices` is not `0`, [decide those quotes](#payments-that-need-a-decision) first.
+5. Set `sales_enabled = true` and start the relay again.
+
+**If `newest.json` is missing or is not valid JSON**, the second choice is the `ledger-N.json` with the highest number
+that is valid. In step 2, write its `passes` and `blocked` to files of those names, copy `removed-N.json` of the same
+number to `removed.json`, if there is one, and take `missing.json` from the old state directory if you can. Move an
+unusable `newest.json` out of `backup_dir`. Such a copy lacks everything that happened after it was made:
+
+- **Quotes and passes.** The relay does not know an invoice made since, although it can be paid, and it would sell the
+  same key another one. Before step 5, wait until the time of every invoice made before the stop has passed. Then
+  look at the node for paid invoices that no pass or quote in the copy names, and settle those with their buyers.
+- **Records.** Holders have to record destinations again that they added since.
+- **Revocations, removals and blocks.** A pass revoked since is active again. Repeat the ones you know of.
+
+The program refuses to start when the state lacks records that a copy holds, a single pass in `newest.json` included.
+An empty volume, or an old one, therefore never replaces good copies. To begin again without the old records, move
+all the copies away first.
 
 ## Going back to the earlier version
 
@@ -255,5 +276,7 @@ Before going back:
    passes, but a holder can record one again there. Block a destination that must stay refused.
 3. Leave `removed.json` and the `removed-N.json` files where they are. When this program runs again, it takes those
    destinations off the passes once more.
+4. Move `newest.json` out of `backup_dir`. The earlier version leaves it alone and does not keep it up to date, so it
+   would not be the newest state for long. This program writes it anew when it starts.
 
 A quote decided by hand stays decided in both versions.

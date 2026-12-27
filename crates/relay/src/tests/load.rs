@@ -232,15 +232,16 @@ async fn a_connection_leaves_nothing_behind() {
         tcp.write_all(&header).await.unwrap();
         tcp
     };
+    let numbered = |path: &Path| path.file_name().unwrap().to_string_lossy().starts_with("ledger-");
     let copies = || {
         let mut all = files(&process.lab.config.paid.backup_dir);
         // Not the one being written, which gets its name when it is complete.
-        all.retain(|path, _| path.extension().is_some_and(|end| end == "json"));
+        all.retain(|path, _| numbered(path) && path.extension().is_some_and(|end| end == "json"));
         all
     };
     let steady = || {
         let mut all = files(&process.lab.dir.0);
-        all.retain(|path, _| !path.starts_with(&process.lab.config.paid.backup_dir));
+        all.retain(|path, _| !numbered(path));
         all
     };
     let (before, health, begun) = (steady(), process.ready().await, std::time::SystemTime::now());

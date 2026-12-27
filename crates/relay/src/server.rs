@@ -49,6 +49,7 @@ pub fn start(listener: TcpListener, config: &Config, machine: Machine) -> Result
                 _ = relay.refresh(&tls) => {}
                 _ = relay.usage.expire() => {}
                 _ = relay.backup() => {}
+                _ = relay.follow_changes() => {}
             }
         };
         tokio::select! {
