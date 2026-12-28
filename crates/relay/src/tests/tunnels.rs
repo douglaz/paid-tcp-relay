@@ -6,6 +6,7 @@ use crate::{
     auth::Refusal,
     limits::Usage,
     lnd::tests::{Fault, at, peer},
+    net::Io,
     operations::RotatingTls,
     relay::held,
     testing::{
@@ -19,13 +20,17 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
     time::{Instant, advance},
 };
-use tokio_tungstenite::tungstenite::{
-    Message,
-    protocol::frame::{
-        Frame,
-        coding::{Data, OpCode},
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        Message,
+        protocol::frame::{
+            Frame,
+            coding::{Data, OpCode},
+        },
     },
 };
 
@@ -679,4 +684,74 @@ async fn a_state_volume_that_hangs_holds_up_no_tunnel() {
         assert_eq!(relay.health_details(&tls).1["ledger"], "ok");
     };
     tokio::join!(relay.tunnel(server, HOST, "22", places(&relay)), client);
+}
+
+/// A tunnel through a relay on loopback, and the destination's end of it, which has little room for what it does
+/// not read.
+async fn through<'a>(lab: &'a Lab, holder: &Signer) -> (Served<'a>, WebSocketStream<Box<dyn Io>>, TcpStream) {
+    let (listener, outside) = destination().await;
+    socket2::SockRef::from(&listener).set_recv_buffer_size(4096).unwrap();
+    *lab.world.outside.lock().unwrap() = outside;
+    lab.relay(Node::default()).update(&holder.public(), |_, _| Ok(pass(&[HOST]))).await.unwrap();
+    let served = lab.serve().await;
+    // The ledger is that of a restart, so nothing is dialed for a window.
+    advance(timing().window + Duration::from_secs(1)).await;
+    let (ws, answer) = served.tunnel(holder, HOST, 22).await;
+    assert_eq!(answer, json!({"ok": true}));
+    (served, ws, listener.accept().await.unwrap().0)
+}
+
+fn numbered(bytes: usize) -> Vec<u8> {
+    (0..bytes).map(|n| (n % 251) as u8).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_came_before_a_close_reaches_a_destination_that_goes_on_reading() {
+    let (_clock, lab, holder, sent) = (StoppedClock::new(), Lab::new(), Signer::new(1), numbered(60_000));
+    let (_served, mut ws, mut tcp) = through(&lab, &holder).await;
+    tcp.write_all(b"unread").await.unwrap();
+    ws.send(Message::binary(sent.clone())).await.unwrap();
+    ws.close(None).await.unwrap();
+    while ws.next().await.is_some() {}
+    // The client has its answer and is gone. The destination takes its time, and talks.
+    drop(ws);
+    let (start, mut arrived, mut piece) = (Instant::now(), Vec::<u8>::new(), [0; 5000]);
+    loop {
+        match tcp.read(&mut piece).await.unwrap() {
+            0 => break,
+            read => arrived.extend(&piece[..read]),
+        }
+        tcp.write_all(b"more").await.unwrap();
+        advance(lab.config.limits.write_stall / 10).await;
+    }
+    assert!(arrived == sent, "{}", arrived.len());
+    assert!(start.elapsed() > lab.config.limits.write_stall, "{:?}", start.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_close_the_destination_holds_the_place_for_a_while_and_not_past_the_pass() {
+    let holder = Signer::new(1);
+    for revoked in [false, true] {
+        let (_clock, mut lab) = (StoppedClock::new(), Lab::new());
+        lab.config.limits.sessions_per_pass = 1;
+        let (served, mut ws, mut tcp) = through(&lab, &holder).await;
+        ws.send(Message::binary(numbered(60_000))).await.unwrap();
+        ws.close(None).await.unwrap();
+        while ws.next().await.is_some() {}
+        // Enough time for the next dial, so that only the place is missing.
+        advance(timing().min_spacing).await;
+        assert_eq!(served.tunnel(&holder, HOST, 22).await.1["reason"], "pace");
+        if revoked {
+            assert_eq!(served.post(&holder.control(&["revoke"])).await.1["status"], "revoked");
+        } else {
+            // It takes nothing.
+            advance(lab.config.limits.write_stall).await;
+            // There is a place for the next one, which finds no listener any more.
+            assert_eq!(served.tunnel(&holder, HOST, 22).await.1["reason"], "dial");
+        }
+        // Nobody is there any more to take this.
+        tcp.write_all(b"late").await.unwrap();
+        let reset = tcp.read_to_end(&mut Vec::new()).await.unwrap_err();
+        assert_eq!(reset.kind(), std::io::ErrorKind::ConnectionReset);
+    }
 }

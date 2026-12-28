@@ -7,42 +7,26 @@ use crate::{
     net::{self, Ending, Io, Ws, ended, poll_early},
     policy::canonical,
     relay::{Relay, State, held},
-    timing::{Limits, timing},
+    socket::transport,
+    timing::timing,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, future::maybe_done};
 use serde_json::json;
 use std::{
     future::poll_fn,
+    io::ErrorKind,
     net::{IpAddr, SocketAddr},
+    pin::{Pin, pin},
     sync::Mutex,
     task::{Context, Poll, ready},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::OwnedSemaphorePermit,
     time::{Instant, sleep, sleep_until, timeout},
 };
 use tokio_tungstenite::tungstenite::{Error, Message};
-
-/// A socket whose silent peer is noticed, whose stalled writes end it, and whose small writes go out at once.
-pub fn transport(tcp: TcpStream, limits: &Limits) -> std::io::Result<impl Io + use<>> {
-    let keepalive = socket2::TcpKeepalive::new()
-        .with_time(limits.keepalive_idle)
-        .with_interval(limits.keepalive_interval)
-        .with_retries(limits.keepalive_probes);
-    socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive)?;
-    tcp.set_nodelay(true)?;
-    Ok(limit_writes(tcp, limits.write_stall))
-}
-
-/// Below TLS, so that each short socket write resets the bound.
-fn limit_writes<T: Io>(io: T, stall: Duration) -> impl Io + use<T> {
-    let mut writer = tokio_io_timeout::TimeoutWriter::new(io);
-    writer.set_timeout(Some(stall));
-    Box::pin(writer)
-}
 
 /// Why a connection ends before OK.
 enum Stop {
@@ -117,7 +101,13 @@ async fn finish(ws: &mut Ws, ending: Ending, unsent: Option<u64>, flow: &Flow<'_
 
 /// Carries bytes both ways. A direction that waits, for its reader or for bandwidth, does not hold up the other;
 /// the first one that ends, ends both.
-async fn bridge(ws: &mut Ws, tcp: impl Io, flow: &Flow<'_>, unsent: &mut Option<u64>, most: usize) -> Ending {
+async fn bridge(
+    ws: &mut Ws,
+    tcp: &mut impl Io,
+    flow: &Flow<'_>,
+    unsent: &mut Option<u64>,
+    most: usize,
+) -> Ending {
     let (least, mut charged) = (ws.get_ref().least, ws.get_ref().cost);
     // Held only within one poll.
     let shared = Mutex::new((ws, unsent));
@@ -182,6 +172,34 @@ async fn bridge(ws: &mut Ws, tcp: impl Io, flow: &Flow<'_>, unsent: &mut Option<
         }
     };
     tokio::select! { ending = down => ending, ending = up => ending }
+}
+
+/// Lets the destination have all that was written to it, and then the end of the stream. What it still sends is
+/// read and dropped: a socket that is dropped with something unread, or that gets more later, resets the connection,
+/// and the destination loses what it has not read yet. While something is left to send, only `write_stall` beneath
+/// `tcp` bounds this. After that nothing tells whether the destination goes on reading, so it has `within`
+/// to end its own side.
+async fn deliver(tcp: &mut impl Io, flow: &Flow<'_>, least: usize, within: Duration) {
+    let (mut from, mut to) = tokio::io::split(tcp);
+    let rest = async {
+        let mut buf = [0; 16384];
+        while let Ok(read @ 1..) = from.read(&mut buf).await {
+            flow.transfer(read.max(least)).await;
+        }
+    };
+    let mut rest = pin!(maybe_done(rest));
+    let sent = poll_fn(|cx| {
+        let _ = rest.as_mut().poll(cx);
+        loop {
+            match ready!(Pin::new(&mut to).poll_shutdown(cx)) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                done => return Poll::Ready(done),
+            }
+        }
+    });
+    if sent.await.is_ok() {
+        let _ = timeout(within, rest).await;
+    }
 }
 
 /// Ready once the client closed or began a message before OK.
@@ -386,10 +404,10 @@ impl<B: Invoices> Relay<B> {
     }
 
     async fn forward(&self, mut ws: Ws, opened: Opened<'_, impl Io>) {
-        let Opened { tcp, session, claim } = opened;
+        let Opened { mut tcp, session, claim } = opened;
         let mut unsent = None;
         let ending = {
-            let bridge = bridge(&mut ws, tcp, &session.flow, &mut unsent, self.limits.message_max_bytes);
+            let bridge = bridge(&mut ws, &mut tcp, &session.flow, &mut unsent, self.limits.message_max_bytes);
             tokio::pin!(bridge);
             let forward = poll_fn(|cx| {
                 let state = held(&self.state);
@@ -403,12 +421,26 @@ impl<B: Invoices> Relay<B> {
                 ending = forward => ending,
             }
         };
-        finish(&mut ws, ending, unsent, &session.flow, self.limits.send_timeout).await;
+        if ending != Ending::ReplyToClose {
+            drop(tcp);
+            return finish(&mut ws, ending, unsent, &session.flow, self.limits.send_timeout).await;
+        }
+        // The answer waits for no destination, and the destination for no client.
+        let least = ws.get_ref().least;
+        let answer = async {
+            let _ = ws.flush().await;
+            drop(ws);
+        };
+        let ends =
+            async { tokio::join!(answer, deliver(&mut tcp, &session.flow, least, self.limits.write_stall)) };
+        tokio::select! { biased; _ = self.terminated(&claim) => {}, _ = ends => {} }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::socket::limit_writes;
     use crate::{
         admin::Admin,
         limits::Usage,
@@ -439,25 +471,16 @@ mod tests {
     }
 
     /// Carries one tunnel to its end and says what the end was.
-    async fn carry(lab: &Lab, mut server: Ws, tcp: impl Io) -> String {
+    async fn carry(lab: &Lab, mut server: Ws, mut tcp: impl Io) -> String {
         let usage = Usage::new(&lab.config.limits);
         let flow = usage.flow();
         let mut unsent = None;
-        let ending = bridge(&mut server, tcp, &flow, &mut unsent, lab.config.limits.message_max_bytes).await;
+        let ending =
+            bridge(&mut server, &mut tcp, &flow, &mut unsent, lab.config.limits.message_max_bytes).await;
+        drop(tcp);
         let said = format!("{ending:?}");
         finish(&mut server, ending, unsent, &flow, lab.config.limits.send_timeout).await;
         said
-    }
-
-    #[tokio::test]
-    async fn a_small_write_goes_out_at_once() {
-        // Both sockets of a tunnel pass through here.
-        let (listener, _) = crate::testing::destination().await;
-        let tcp = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap().into_std().unwrap();
-        let same = TcpStream::from_std(tcp.try_clone().unwrap()).unwrap();
-        assert!(!tcp.nodelay().unwrap());
-        let _transport = transport(same, &Lab::new().config.limits).unwrap();
-        assert!(tcp.nodelay().unwrap());
     }
 
     #[tokio::test(start_paused = true)]

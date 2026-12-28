@@ -227,9 +227,15 @@ before. Two things to keep when you change these figures:
 `session_bytes_per_second` is for one connection, both directions together, and `total_bytes_per_second` for all of
 them. A WebSocket frame smaller than `message_min_bytes`, such as a ping or an empty message, costs that much, and
 so does a smaller piece from a destination. The directions of a tunnel do not wait for each other, but a write that
-makes no progress for `write_stall` ends the tunnel. After a Close the relay waits up to `send_timeout` for the
-client's own, so that the client learns the reason. When the clock is set forward, the tunnels of a pass that has
-expired by it end within `clock_poll`.
+makes no progress for `write_stall` ends the tunnel.
+
+After a client's Close, the destination still gets everything that the client sent before it (`WIR-12`). The tunnel keeps
+its place among `total_connections` and `sessions_per_pass` until the destination has closed its side, too. A
+destination that takes nothing for `write_stall`, or that has been sent everything and leaves its side open for that
+long, is dropped. A slow one that takes 4 KiB or more in that time is not, however much is left.
+
+After its own Close the relay waits up to `send_timeout` for the client's, so that the client learns the reason. When
+the clock is set forward, the tunnels of a pass that has expired by it end within `clock_poll`.
 
 ## Watch it
 

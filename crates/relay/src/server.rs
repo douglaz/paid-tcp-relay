@@ -10,7 +10,7 @@ use crate::{
     net::{self, Io, Watched, Ws},
     operations::RotatingTls,
     relay::Relay,
-    tunnel::transport,
+    socket::transport,
 };
 use serde_json::json;
 use std::{

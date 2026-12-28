@@ -21,6 +21,7 @@ mod policy;
 mod relay;
 pub mod server;
 mod settings;
+mod socket;
 mod timing;
 mod tunnel;
 

@@ -152,6 +152,18 @@ with 1011 and an empty reason. A client needing write-EOF closes the WebSocket. 
 client Close is answered with its close code when present and an empty Close when absent;
 never transmit the reserved observed values 1005 or 1006.
 
+After OK, every application byte that the relay received before a client's Close MUST still be written to the
+TCP connection, followed by the end of the relay's own direction, so that the destination reads all of it and then
+EOF. Meanwhile the relay reads and discards what the destination still sends, because otherwise the
+TCP connection could be reset and the destination lose what it has not read. The relay MAY give the TCP connection up
+once the destination stops taking bytes, or does not end its own direction in reasonable time after the relay's
+EOF. The connection counts against every limit until then, and a policy termination ends it at once.
+
+The answer to the client's Close says that the relay has received everything before that Close. It does not say that the
+destination has received it, or done anything with it, and the relay does not wait for either before
+it answers. A client that has to know asks the destination within the stream, before it closes. A client whose transport
+ends without the answer cannot tell whether the relay received the Close or what came before it.
+
 `PAS-9` says "Under `/v2/`, revocation, retirement and reaching the recorded expiry
 MUST terminate all affected pending and live connections immediately under WIR-12".
 For that policy termination, mark each affected pending or live connection terminal,

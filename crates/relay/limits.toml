@@ -52,7 +52,8 @@ message_max_bytes = 65536           # one data message from a client
 message_min_bytes = 64              # what a smaller frame, such as a ping, costs of the two rates below
 session_bytes_per_second = 524288   # one connection, both directions together, published in the offer
 total_bytes_per_second = 8388608
-write_stall = "60s"                 # a write that makes no progress for this long ends the tunnel
+write_stall = "60s"                 # a write that makes no progress for this long ends the tunnel; how long a
+                                    # destination may leave its side open after a client's Close
 send_timeout = "10s"                # one handshake frame, refusal or answer of /pass; a Close and the client's
                                     # answer to it
 clock_poll = "2s"                   # how soon a clock that was set forward ends an expired pass
