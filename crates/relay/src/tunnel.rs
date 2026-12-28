@@ -103,11 +103,11 @@ async fn finish(ws: &mut Ws, ending: Ending, unsent: Option<u64>, flow: &Flow<'_
     net::close(ws, (code, reason), instead, flow, within).await;
 }
 
-/// What the destination has not taken yet of the last message, and what of its bandwidth is not charged yet.
+/// What the destination has not taken yet of the last message, and what it still owes for bandwidth.
 #[derive(Default)]
 struct Rest {
     data: Bytes,
-    owed: usize,
+    owed: [usize; 2],
 }
 
 /// Carries bytes both ways. A direction that waits, for its reader or for bandwidth, does not hold up the other;
@@ -181,11 +181,10 @@ async fn bridge(
             };
             // After a failure the client is still heard, and its data dropped.
             let data = if broken.load(Relaxed) { Bytes::new() } else { data };
-            *rest = Rest { data, owed: cost - charged };
+            *rest = Rest { data, owed: [cost - charged; 2] };
             let mut write = pin!(async {
                 let Rest { data, owed } = &mut *rest;
-                flow.transfer(*owed).await;
-                *owed = 0;
+                flow.settle(owed).await;
                 if let Err(e) = to.write_all_buf(data).await {
                     data.clear();
                     broken.store(true, Relaxed);
@@ -272,8 +271,8 @@ async fn part(
 /// still sends is read and dropped meanwhile, because it may take nothing until somebody reads that.
 async fn deliver(tcp: &mut impl Io, rest: Rest, flow: &Flow<'_>, least: usize, within: Duration) {
     let (mut from, mut to) = tokio::io::split(tcp);
-    let mut data = rest.data;
-    let mut paid = pin!(maybe_done(flow.transfer(rest.owed)));
+    let Rest { mut data, mut owed } = rest;
+    let mut paid = pin!(maybe_done(flow.settle(&mut owed)));
     let end = |cx: &mut Context<'_>| {
         ready!(paid.as_mut().poll(cx));
         while !data.is_empty() {

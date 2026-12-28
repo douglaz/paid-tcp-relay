@@ -85,9 +85,7 @@ async fn complete_posts_have_their_own_places_and_leave_room_for_a_handshake() {
     let (third, proceed) = tokio::sync::oneshot::channel();
     let check = async {
         dns.asked(4).await;
-        for address in ["192.0.2.1", "192.0.2.3"] {
-            assert_eq!(post(address, 4, HOST).await, None);
-        }
+        assert_eq!(post("192.0.2.3", 4, HOST).await, None);
         third.send(()).unwrap();
         dns.asked(6).await;
         assert_eq!(post("203.0.113.1", 4, HOST).await, None);
@@ -97,9 +95,14 @@ async fn complete_posts_have_their_own_places_and_leave_room_for_a_handshake() {
         assert!(next(&mut ws).await.unwrap()["challenge"].is_string());
         dns.permits.add_permits(6);
     };
+    let second = async {
+        dns.asked(2).await;
+        assert_eq!(post("192.0.2.1", 4, HOST).await, None);
+        start(2, "192.0.2.2").await;
+    };
     let last = async {
         proceed.await.unwrap();
         start(3, "198.51.100.1").await;
     };
-    tokio::join!(start(1, "192.0.2.1"), start(2, "192.0.2.2"), last, check);
+    tokio::join!(start(1, "192.0.2.1"), second, last, check);
 }

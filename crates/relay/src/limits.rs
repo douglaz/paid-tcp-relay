@@ -150,7 +150,7 @@ impl Usage {
 
     /// Waits until the node may be asked one more question. Whoever came first asks first.
     pub async fn question(&self) {
-        self.questions.lock().await.take(1).await;
+        self.questions.lock().await.take(&mut 1).await;
     }
 
     pub async fn expire(&self) {
@@ -399,10 +399,16 @@ pub struct Flow<'a> {
 impl Flow<'_> {
     /// Waits until so many bytes may pass, in either direction.
     pub async fn transfer(&self, bytes: usize) {
+        self.settle(&mut [bytes; 2]).await;
+    }
+
+    /// The same for what is `owed` to the connection's own bucket and to the shared one. Whoever stops waiting finds
+    /// there what is left.
+    pub async fn settle(&self, [own, shared]: &mut [usize; 2]) {
         // Wait for local capacity first, then join the FIFO for the shared bucket.
         // Only the head waits for shared capacity, including for a large frame.
-        self.bandwidth.lock().await.take(bytes).await;
-        self.usage.bandwidth.lock().await.take(bytes).await;
+        self.bandwidth.lock().await.take(own).await;
+        self.usage.bandwidth.lock().await.take(shared).await;
     }
 }
 
@@ -423,13 +429,13 @@ impl Bucket {
         Self { updated: Instant::now(), rate: rate as f64, available: rate as f64 }
     }
 
-    async fn take(&mut self, mut bytes: usize) {
-        while bytes > 0 {
-            let chunk = bytes.min(self.rate as usize);
+    async fn take(&mut self, bytes: &mut usize) {
+        while *bytes > 0 {
+            let chunk = (*bytes).min(self.rate as usize);
             let wait = self.wait(chunk, Instant::now());
             if wait.is_zero() {
                 self.available -= chunk as f64;
-                bytes -= chunk;
+                *bytes -= chunk;
             } else {
                 tokio::time::sleep(wait).await;
             }
@@ -647,6 +653,18 @@ mod tests {
             _ = &mut large => {}
         }
         small.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whoever_stops_waiting_for_bandwidth_owes_only_the_rest() {
+        let usage = usage();
+        let flow = usage.flow();
+        usage.bandwidth.lock().await.available = 0.0;
+        let mut owed = [1000; 2];
+        assert!(tokio::time::timeout(Duration::ZERO, flow.settle(&mut owed)).await.is_err());
+        assert_eq!(owed, [0, 1000]);
+        flow.settle(&mut owed).await;
+        assert_eq!(owed, [0, 0]);
     }
 
     #[tokio::test(start_paused = true)]
