@@ -258,6 +258,7 @@ answers. It says nothing about the relay's state, and not that a tunnel can be o
 | `copies` | `ok` | `backup_dir` could not be written: until it can, no buyer is shown a new invoice |
 | `missing_invoices` | `0` | see [Payments that need a decision](#payments-that-need-a-decision); it can stay above `0` for good |
 | `unanswered_quotes` | `0` | open quotes about which the node has said nothing conclusive since the start: see [Backup and restore](#backup-and-restore) |
+| `unreadable_quotes` | `0` | open quotes about which the relay could make nothing of the node's last answer; a count that stays is one to decide: see [Payments that need a decision](#payments-that-need-a-decision) |
 
 The node, the resolver, the copies and a slow ledger do not make the relay unready, so watch those members as well.
 
@@ -291,8 +292,9 @@ printf '%s\n' "$key" "$host" | paid-tcp-relay admin --config paid.toml --action 
 | `remove` | `--key`, `--destination` | takes one destination off one pass and ends its tunnels there (`PAS-9`); the pass cannot record it again |
 | `allow` | `--key`, `--destination` | lets that pass record that destination again |
 | `unknown` | | lists quotes whose invoice the node does not know |
-| `settle-paid` | `--hash`, `--paid-at` | decides such a quote: paid at that time |
-| `settle-unpaid` | `--hash` | decides such a quote: never paid |
+| `unreadable` | | lists quotes about which the relay could make nothing of the node's last answer |
+| `settle-paid` | `--hash`, `--paid-at` | decides a quote of either list: paid at that time |
+| `settle-unpaid` | `--hash` | decides a quote whose invoice the node does not know: never paid |
 
 A `--key` is the public half of a relay key and a `--hash` a payment hash, both as 64 lowercase hex digits. Times are in
 Unix seconds. `find` reads the passes. It cannot tell whether or when anyone connected.
@@ -345,6 +347,18 @@ The relay asks the node at that moment. It takes the decision only if the node a
 invoice. Otherwise nothing changes. Quotes that ended unpaid in this way are kept in `missing.json`, and
 `missing_invoices` goes on counting them.
 
+The node can also know the invoice and give an answer that the relay cannot use. It takes answers of up to 4 MiB about
+an invoice, which is room for a payment in 1300 parts with as many records as each can carry. The quote stays then,
+too, its buyer is answered `payment-unavailable`, and `unreadable_quotes` counts it. One such answer can be the end of a
+connection, and the next round takes the quote off the count. If it stays:
+
+1. `--action unreadable` lists the payment hash and the public key of each.
+2. Look the invoice up on the node, by `lncli lookupinvoice` for one. It is paid only if its `state` is `SETTLED`, and
+   `settle_date` says when.
+3. `--action settle-paid` with that time starts the pass. The relay asks the node again first and refuses with 9 unless
+   it can read in the answer that this invoice is settled for its full price. If it refuses although the node
+   shows the payment, something between the two changes the answers: look at `lnd_host` and what stands before it.
+
 ## Backup and restore
 
 The state directory holds these files:
@@ -392,8 +406,9 @@ To restore:
 3. Point `state_dir` to it and start the relay. Sales are still off.
 4. Wait until `--probe ready` shows `"lnd":"verified"` and `"unanswered_quotes":0`. The node has then said of every
    open quote whether it was paid, ended or can still be paid. While the count stays above `0`, the node does not
-   know some of them, and you [decide those](#payments-that-need-a-decision), or it gives no valid answer, and you
-   look at the node. `missing_invoices` does not matter here: it also counts what was decided by hand, for good.
+   know some of them, and you [decide those](#payments-that-need-a-decision), or it gives no valid answer, and
+   `unreadable_quotes` counts them. `missing_invoices` does not matter here: it also counts what was decided by
+   hand, for good.
 5. Set `sales_enabled = true` and start the relay again.
 
 **If `newest.json` is missing or is not valid JSON**, the second choice is the `ledger-N.json` with the highest number

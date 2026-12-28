@@ -53,6 +53,8 @@ pub struct State {
     pub issuing: BTreeSet<String>,
     /// Payment hashes of quotes the node has no record of, as of its last answer.
     pub unknown: BTreeSet<String>,
+    /// Payment hashes of open quotes about which the relay could make nothing of the node's last answer.
+    pub unreadable: BTreeSet<String>,
     /// Payment hashes of open quotes that the node said, since the start, can still be paid, and
     /// did not forget since. With each, when it said so last.
     pub answered: BTreeMap<String, Instant>,
@@ -85,11 +87,13 @@ impl State {
             Edit::Pass(_, Pass { pending: None, bound_invoice: Some(hash), .. }) => {
                 self.answered.remove(hash);
                 self.unknown.remove(hash);
+                self.unreadable.remove(hash);
             }
             Edit::Tidy(records) => {
                 for quote in records.iter().filter_map(|record| record.was.pending.as_ref()) {
                     self.answered.remove(&quote.hash);
                     self.unknown.remove(&quote.hash);
+                    self.unreadable.remove(&quote.hash);
                 }
             }
             Edit::Refuse { pass, host } => {
@@ -302,6 +306,7 @@ impl<B: Invoices> Relay<B> {
                 numbered: 0,
                 issuing: BTreeSet::new(),
                 unknown: BTreeSet::new(),
+                unreadable: BTreeSet::new(),
                 answered: BTreeMap::new(),
                 lengths: BTreeMap::new(),
                 closed: false,
@@ -435,7 +440,7 @@ impl<B: Invoices> Relay<B> {
             let node = match error {
                 InvoiceError::WrongNode => NodeState::WrongNode,
                 InvoiceError::Unavailable => NodeState::Unavailable,
-                InvoiceError::Invalid | InvoiceError::Missing => return,
+                InvoiceError::Invalid | InvoiceError::Unread | InvoiceError::Missing => return,
             };
             let _state = held(&self.state);
             let known = self.wrong_node();
@@ -457,7 +462,7 @@ impl<B: Invoices> Relay<B> {
         let mut state = held(&self.state);
         match issued {
             Ok(_) => state.no_invoices = false,
-            Err(InvoiceError::Invalid | InvoiceError::Missing) => {
+            Err(InvoiceError::Invalid | InvoiceError::Unread | InvoiceError::Missing) => {
                 state.no_invoices = true;
                 if !self.wrong_node() {
                     self.node.send_replace(NodeState::Unavailable);
@@ -628,15 +633,26 @@ impl<B: Invoices> Relay<B> {
         let node = within(until, self.asking()).await?;
         let question = async { node?.settlement(&invoice.hash, invoice.sats, &invoice.invoice).await };
         let result = question.await;
-        if result == Err(InvoiceError::Missing) {
+        {
             let mut state = held(&self.state);
-            if state.quoted(key, &invoice.hash) {
-                state.unknown.insert(invoice.hash.clone());
-                state.answered.remove(&invoice.hash);
+            let open = state.quoted(key, &invoice.hash);
+            match result {
+                Err(InvoiceError::Missing) if open => {
+                    state.unknown.insert(invoice.hash.clone());
+                    state.answered.remove(&invoice.hash);
+                    state.unreadable.remove(&invoice.hash);
+                }
+                Err(InvoiceError::Invalid | InvoiceError::Unread) if open => {
+                    state.unreadable.insert(invoice.hash.clone());
+                }
+                Ok(_) => {
+                    state.unknown.remove(&invoice.hash);
+                    state.unreadable.remove(&invoice.hash);
+                }
+                _ => {}
             }
         }
         let settlement = self.invoice_result(result)?;
-        held(&self.state).unknown.remove(&invoice.hash);
         if let Some(lapsed) = lapsed.filter(|_| settlement == Some(0)) {
             let was = held(&self.state).records.passes.get(key).cloned().ok_or(())?;
             if was.pending.as_ref().is_none_or(|quote| quote.hash != invoice.hash) {

@@ -270,10 +270,10 @@ impl<B: Invoices> Relay<B> {
 
     pub fn health_details(&self, tls: &RotatingTls) -> (u16, Value) {
         let inventory = self.inventory_status();
-        let (durable, no_invoices, missing, unanswered) = {
+        let (durable, no_invoices, missing, unanswered, unreadable) = {
             let state = held(&self.state);
             let missing = state.records.missing.union(&state.unknown).count();
-            (state.durable, state.no_invoices, missing, state.unanswered())
+            (state.durable, state.no_invoices, missing, state.unanswered(), state.unreadable.len())
         };
         let node = match *self.node.borrow() {
             NodeState::WrongNode => "wrong node",
@@ -323,6 +323,7 @@ impl<B: Invoices> Relay<B> {
             "lnd": node,
             "missing_invoices": missing,
             "unanswered_quotes": unanswered,
+            "unreadable_quotes": unreadable,
             "sales": sales,
             "tls": tls,
         });
@@ -469,7 +470,7 @@ impl<B: Invoices> Relay<B> {
             }
             match async { self.asking().await?.ended(hash).await }.await {
                 Ok(true) => old.push(Tidied { key: key.clone(), was: pass.clone(), left: None }),
-                Ok(false) | Err(InvoiceError::Missing | InvoiceError::Invalid) => {
+                Ok(false) | Err(InvoiceError::Missing | InvoiceError::Invalid | InvoiceError::Unread) => {
                     round.kept.insert(hash.clone());
                 }
                 error => {
@@ -661,7 +662,7 @@ mod tests {
         let wanted = json!({
             "ready": true, "ledger": "ok", "copies": "failed", "inventory": "expires within 14 days",
             "interfaces": "ok", "resolver": "pending", "lnd": "unavailable", "missing_invoices": 2,
-            "unanswered_quotes": 0, "sales": "paused", "tls": "ok",
+            "unanswered_quotes": 0, "unreadable_quotes": 0, "sales": "paused", "tls": "ok",
         });
         assert_eq!((code, &report), (200, &wanted));
 
@@ -738,31 +739,35 @@ mod tests {
         let relay = lab.relay(Node::default());
         let counts = || {
             let report = relay.health_details(&tls).1;
-            ["unanswered_quotes", "missing_invoices"].map(|name| report[name].as_u64().unwrap())
+            ["unanswered_quotes", "missing_invoices", "unreadable_quotes"]
+                .map(|name| report[name].as_u64().unwrap())
         };
-        assert_eq!(counts(), [2, 0]);
+        assert_eq!(counts(), [2, 0, 0]);
         // The sweep ends and the node is verified, whatever it says about a single quote.
-        for (answer, missing) in
-            [(Err(InvoiceError::Invalid), 0), (Ok(Some(NOW + 1)), 0), (Err(InvoiceError::Missing), 2)]
-        {
+        for (answer, missing, unreadable) in [
+            (Err(InvoiceError::Invalid), 0, 2),
+            (Ok(Some(NOW + 1)), 0, 0),
+            (Err(InvoiceError::Unread), 0, 2),
+            (Err(InvoiceError::Missing), 2, 0),
+        ] {
             relay.invoices.answers(answer);
             relay.reconcile_once().await.unwrap();
             assert_eq!(relay.health_details(&tls).1["lnd"], "verified");
-            assert_eq!(counts(), [2, missing], "{answer:?}");
+            assert_eq!(counts(), [2, missing, unreadable], "{answer:?}");
         }
         // The operator decides one, which stays on record for good, and the node knows the other again.
         lab.world.now.fetch_add(INVOICE_LIFETIME + 1, Relaxed);
         relay.administer(Admin::Settle { hash: format!("{:064x}", 1), paid_at: None }).await.unwrap();
-        assert_eq!(counts(), [1, 2]);
+        assert_eq!(counts(), [1, 2, 0]);
         relay.invoices.answers(Ok(None));
         relay.reconcile_once().await.unwrap();
-        assert_eq!(counts(), [0, 1]);
+        assert_eq!(counts(), [0, 1, 0]);
         relay.invoices.answers(Err(InvoiceError::Invalid));
         relay.reconcile_once().await.unwrap();
-        assert_eq!(counts(), [0, 1]);
+        assert_eq!(counts(), [0, 1, 1]);
         // A node that forgets the invoice after that takes its word back.
         relay.invoices.answers(Err(InvoiceError::Missing));
         relay.reconcile_once().await.unwrap();
-        assert_eq!(counts(), [1, 2]);
+        assert_eq!(counts(), [1, 2, 0]);
     }
 }

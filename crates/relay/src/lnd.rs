@@ -91,11 +91,19 @@ impl ServerCertVerifier for PinnedLnd {
 
 const MAX_MESSAGE: usize = 65536;
 
+/// The same for a looked-up invoice, which lists every part of its payment. A part brings up to 1300 bytes of the
+/// payer's records, and LND names them twice, so it takes 3.2 kB at most. This has room for 1300 such parts. LND's own
+/// limit is 483 for one channel, and it sends no more than 16 unless told to. It is also what a gRPC client in Go
+/// takes by default.
+const MAX_LOOKUP: usize = 4 << 20;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvoiceError {
     Unavailable,
     WrongNode,
     Invalid,
+    /// It says that this very invoice is settled, but not all of the answer can be used.
+    Unread,
     Missing,
 }
 use InvoiceError::{Unavailable, WrongNode};
@@ -255,6 +263,9 @@ impl Lnd {
             }
             let (sender, connection) = h2::client::Builder::new()
                 .max_header_list_size(MAX_MESSAGE as u32)
+                // Otherwise a long answer takes a round trip for each 64 KiB.
+                .initial_window_size(MAX_LOOKUP as u32)
+                .initial_connection_window_size(MAX_LOOKUP as u32)
                 .handshake(tls)
                 .await
                 .map_err(|_| Unavailable)?;
@@ -287,6 +298,18 @@ impl Lnd {
         method: &str,
         message: impl Message,
     ) -> Result<R, InvoiceError> {
+        let (reply, whole) = self.exchange(sender, method, message, MAX_MESSAGE).await?;
+        whole.then_some(reply).ok_or(Unavailable)
+    }
+
+    /// One call, and whether its reply is whole. Of one longer than `most` only the beginning is read.
+    async fn exchange<R: Message + Default>(
+        &self,
+        sender: h2::client::SendRequest<Bytes>,
+        method: &str,
+        message: impl Message,
+        most: usize,
+    ) -> Result<(R, bool), InvoiceError> {
         let request = http::Request::post(format!("https://{}/lnrpc.Lightning/{method}", self.authority))
             .version(http::Version::HTTP_2)
             .header("content-type", "application/grpc")
@@ -322,10 +345,13 @@ impl Lnd {
         let mut bytes = Vec::new();
         while let Some(chunk) = body.data().await {
             let chunk = chunk.map_err(|_| Unavailable)?;
-            if bytes.len() + chunk.len() > MAX_MESSAGE {
-                return Err(Unavailable);
-            }
             bytes.extend_from_slice(&chunk);
+            if bytes.len() > most {
+                let mut reply = R::default();
+                // An error, because the end is missing. The fields before it are there.
+                let _ = reply.merge(&bytes[5..]);
+                return Ok((reply, false));
+            }
             body.flow_control().release_capacity(chunk.len()).map_err(|_| Unavailable)?;
         }
         let status = if trailers_only {
@@ -357,23 +383,24 @@ impl Lnd {
         if u32::from_be_bytes([*a, *b, *c, *d]) as usize != message.len() {
             return Err(Unavailable);
         }
-        R::decode(message).map_err(|_| Unavailable)
+        R::decode(message).map(|reply| (reply, true)).map_err(|_| Unavailable)
     }
 
     async fn status(
         &self,
         sender: h2::client::SendRequest<Bytes>,
         hash: &[u8],
-    ) -> Result<InvoiceStatus, InvoiceError> {
+    ) -> Result<(InvoiceStatus, bool), InvoiceError> {
         let request = PaymentHash { r_hash: hash.to_vec() };
-        let status: InvoiceStatus = self.unary(sender, "LookupInvoice", request).await?;
+        let (status, whole): (InvoiceStatus, _) =
+            self.exchange(sender, "LookupInvoice", request, MAX_LOOKUP).await?;
         if status.r_hash != hash
             || (status.state == 2
                 && [status.settle_date, status.amt_paid, status.amt_paid_sat, status.amt_paid_msat] != [0; 4])
         {
             return Err(Unavailable);
         }
-        Ok(status)
+        Ok((status, whole))
     }
 
     async fn lookup(
@@ -383,9 +410,13 @@ impl Lnd {
         sats: u64,
         payment: &str,
     ) -> Result<InvoiceStatus, InvoiceError> {
-        let status = self.status(sender, hash).await?;
-        let ours = u64::try_from(status.value) == Ok(sats) && status.payment_request == payment;
-        ours.then_some(status).ok_or(Unavailable)
+        let (status, whole) = self.status(sender, hash).await?;
+        let paid = status.state == 1 && u64::try_from(status.amt_paid_sat).is_ok_and(|paid| paid >= sats);
+        match u64::try_from(status.value) == Ok(sats) && status.payment_request == payment {
+            true if paid && !(whole && status.settle_date > 0) => Err(InvoiceError::Unread),
+            true if whole && (paid || status.state != 1) => Ok(status),
+            _ => Err(Unavailable),
+        }
     }
 }
 
@@ -422,16 +453,18 @@ impl Invoices for Lnd {
         match v.state {
             0 | 3 => Ok(None),
             2 => Ok(Some(0)),
-            1 if u64::try_from(v.amt_paid_sat).is_ok_and(|paid| paid >= sats) => {
-                u64::try_from(v.settle_date).ok().filter(|t| *t > 0).map(Some).ok_or(InvoiceError::Invalid)
-            }
+            // `lookup` has seen that it is paid.
+            1 => Ok(u64::try_from(v.settle_date).ok()),
             _ => Err(InvoiceError::Invalid),
         }
     }
 
     async fn ended(&self, hash: &str) -> Result<bool, InvoiceError> {
         let r_hash = HEXLOWER.decode(hash.as_bytes()).map_err(|_| InvoiceError::Invalid)?;
-        Ok(self.checked(async |sender, _| self.status(sender, &r_hash).await).await?.state == 2)
+        match self.checked(async |sender, _| self.status(sender, &r_hash).await).await? {
+            (status, true) => Ok(status.state == 2),
+            _ => Err(InvoiceError::Invalid),
+        }
     }
 }
 
@@ -458,6 +491,10 @@ pub mod tests {
         OtherAmount,
         Unknown,
         Underpaid,
+        /// Settled, but it is not said when.
+        Undated,
+        /// Settled by a payment in so many parts, each as large as it can be.
+        Parts(usize),
         /// Cancelled, but with a trace of a payment.
         CancelledWithDate,
         CancelledWithAmount,
@@ -498,10 +535,15 @@ pub mod tests {
             "/lnrpc.Lightning/LookupInvoice" => {
                 let r_hash = PaymentHash::decode(&data[5..]).unwrap().r_hash;
                 let cancelled = matches!(fault, CancelledWithDate | CancelledWithAmount | Cancelled);
-                frame(InvoiceStatus {
+                let parts = if let Parts(count) = fault { count } else { 0 };
+                let status = InvoiceStatus {
                     value: if fault == OtherAmount { 4999 } else { 5000 },
                     payment_request: text(r_hash[0]) + if fault == OtherText { "x" } else { "" },
-                    settle_date: if cancelled { i64::from(fault == CancelledWithDate) } else { paid },
+                    settle_date: match fault {
+                        Undated => 0,
+                        _ if cancelled => i64::from(fault == CancelledWithDate),
+                        _ => paid,
+                    },
                     amt_paid_sat: if paid == 0 || cancelled {
                         0
                     } else {
@@ -511,7 +553,11 @@ pub mod tests {
                     amt_paid: 0,
                     state: if cancelled { 2 } else { i32::from(paid != 0) },
                     r_hash,
-                })
+                };
+                // LND's field 22, once for each part, after those above.
+                let part = [&[0xb2, 1, 0x80, 25][..], &[7; 3200]].concat();
+                let message = [status.encode_to_vec(), part.repeat(parts)].concat();
+                [&[0][..], &(message.len() as u32).to_be_bytes(), &message].concat().into()
             }
             _ => panic!("{method} is none of the three methods the credential allows"),
         }
@@ -634,6 +680,15 @@ pub mod tests {
         }
         fault(UppercaseIdentity);
         assert_eq!(client.settlement(&hash, 5000, &text).await, Ok(Some(NOW)));
+        // As many parts as two channels can hold at most, and more than there is room for.
+        for (parts, wanted) in [(966, Ok(Some(NOW))), (1400, Err(InvoiceError::Unread))] {
+            fault(Parts(parts));
+            assert_eq!(client.settlement(&hash, 5000, &text).await, wanted, "{parts}");
+            // What can be read of it has to be about this invoice.
+            assert_eq!(client.settlement(&hash, 5001, &text).await, Err(InvoiceError::Invalid));
+        }
+        fault(Undated);
+        assert_eq!(client.settlement(&hash, 5000, &text).await, Err(InvoiceError::Unread));
         for spoiled in [NoIdentity, BadIdentity] {
             fault(spoiled);
             assert_eq!(client.verify().await, Err(Unavailable), "{spoiled:?}");
