@@ -118,7 +118,10 @@ List every address of the workload, the node, the service and the public front i
 service pools, the control plane and shared services in `environment`. Neither may be empty. The program adds
 the addresses on its machine's own interfaces, which it lists again before each dial. Without a valid, current
 inventory it records and dials nothing. Replace the file by renaming a new one over it, before a change of
-addresses and before `valid_until`. The program reads it again without a restart.
+addresses and before `valid_until`. The program reads it again every `maintenance_poll`, without a restart, and judges
+each dial by the last one it read. If the file cannot be read for three times as long, 15 seconds by default, because
+its volume hangs, it records and dials nothing until it can: one round that is late is no reason to stop, and after the
+third nobody can tell what the file says by now. Open tunnels go on.
 
 Metadata endpoints of the platform go into `metadata_endpoints`. The usual ones are built in.
 
@@ -253,7 +256,7 @@ answers. It says nothing about the relay's state, and not that a tunnel can be o
 | Member | Good value | Otherwise |
 |---|---|---|
 | `ledger` | `ok` | `unavailable`: the state could not be written: free the disk and start the relay again. `slow`: a change has been on its way to `state_dir` for longer than `ledger_timeout`: look at the volume |
-| `inventory` | `current` | replace the inventory |
+| `inventory` | `current` | replace the inventory. `cannot be read in time`: look at the volume of `inventory_file` |
 | `interfaces` | `ok` | the machine's addresses cannot be listed: allow `AF_NETLINK` |
 | `resolver` | `ok` | the resolver does not answer, or cannot resolve: no name can be reached, only numeric destinations |
 | `tls` | `ok` | the new pair is unusable, or the certificate has expired |

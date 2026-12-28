@@ -93,7 +93,7 @@ impl Certificate {
         files: &Tls,
         name: &ServerName<'_>,
         verifier: &WebPkiServerVerifier,
-        previous: Option<&Self>,
+        previous: Option<[u8; 32]>,
     ) -> Result<Option<Self>, ()> {
         let files = pair_paths(files).map_err(|_| ())?;
         let pem = bounded(File::open(&files.cert).map_err(|_| ())?)?;
@@ -102,7 +102,7 @@ impl Certificate {
         digest.update(Sha256::digest(&pem));
         digest.update(Sha256::digest(&key));
         let fingerprint = digest.finalize().into();
-        if previous.is_some_and(|old| old.fingerprint == fingerprint) {
+        if previous == Some(fingerprint) {
             return Ok(None);
         }
         let chain = CertificateDer::pem_slice_iter(&pem).collect::<Result<Vec<_>, _>>().map_err(|_| ())?;
@@ -143,11 +143,14 @@ impl RotatingTls {
         Ok(Self { files: files.clone(), name, verifier, certificate: Mutex::new(certificate) })
     }
 
-    fn reload(&self) -> bool {
-        let mut certificate = held(&self.certificate);
-        match Certificate::read(&self.files, &self.name, &self.verifier, Some(&certificate)) {
+    /// Reads the files on another thread. Until a new pair is found usable, the old one serves.
+    async fn reload(&self) -> bool {
+        let (files, name, verifier) = (self.files.clone(), self.name.clone(), self.verifier.clone());
+        let previous = held(&self.certificate).fingerprint;
+        let read = move || Certificate::read(&files, &name, &verifier, Some(previous));
+        match tokio::task::spawn_blocking(read).await.unwrap_or(Err(())) {
             Ok(Some(new)) => {
-                *certificate = new;
+                *held(&self.certificate) = new;
                 true
             }
             Ok(None) => true,
@@ -165,16 +168,18 @@ impl RotatingTls {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum InventoryStatus {
+pub enum InventoryStatus {
     Current,
     Expiring,
     Expired,
     Invalid,
+    /// The file has not been read for `inventory_age`.
+    Unread,
 }
 impl InventoryStatus {
-    fn read(path: &Path, now: u64, warning: Duration) -> Self {
-        match Inventory::load(path) {
-            Err(_) => Self::Invalid,
+    fn of(inventory: Result<Arc<Inventory>, Self>, now: u64, warning: Duration) -> Self {
+        match inventory {
+            Err(status) => status,
             Ok(inventory) if inventory.valid_until <= now => Self::Expired,
             Ok(inventory) if inventory.valid_until - now <= warning.as_secs() => Self::Expiring,
             Ok(_) => Self::Current,
@@ -187,7 +192,22 @@ impl InventoryStatus {
             Self::Expiring => format!("expires within {} days", warning.as_secs().div_ceil(86400)),
             Self::Expired => "expired".into(),
             Self::Invalid => "invalid".into(),
+            Self::Unread => "cannot be read in time".into(),
         }
+    }
+}
+
+/// The last inventory that was read, if any was.
+#[derive(Clone, Default)]
+pub struct LastInventory(Arc<Mutex<Option<ReadInventory>>>);
+
+/// When the read began, and what came of it.
+type ReadInventory = (Instant, Option<Arc<Inventory>>);
+
+impl LastInventory {
+    /// `at` is when the read began, because what it returns can be from then.
+    pub fn keep(&self, at: Instant, read: Result<Inventory, ()>) {
+        *held(&self.0) = Some((at, read.ok().map(Arc::new)));
     }
 }
 
@@ -197,6 +217,7 @@ pub struct Operations {
     backup_status: watch::Sender<Option<bool>>,
     newest_status: watch::Sender<Option<bool>>,
     resolver_status: watch::Sender<Option<bool>>,
+    pub inventory: LastInventory,
     /// When the log last said that a socket could not be prepared.
     socket_failed: Mutex<Option<Instant>>,
     copied: Arc<Mutex<Copied>>,
@@ -287,8 +308,26 @@ impl<B: Invoices> Relay<B> {
         Ok((tcp, admin::listener(&self.config.state_dir)?))
     }
 
+    /// The last inventory that was read, unless that is too long ago. This reads nothing, so that a volume that hangs
+    /// holds up nobody.
+    pub fn inventory(&self) -> Result<Arc<Inventory>, InventoryStatus> {
+        match &*held(&self.operations.inventory.0) {
+            Some((at, read)) if at.elapsed() < self.limits.inventory_age() => {
+                read.clone().ok_or(InventoryStatus::Invalid)
+            }
+            _ => Err(InventoryStatus::Unread),
+        }
+    }
+
+    /// Reads the inventory on another thread.
+    pub async fn read_inventory(&self) {
+        let (at, path) = (Instant::now(), self.config.inventory_file.clone());
+        let read = tokio::task::spawn_blocking(move || Inventory::load(&path)).await;
+        self.operations.inventory.keep(at, read.unwrap_or(Err(())));
+    }
+
     fn inventory_status(&self) -> InventoryStatus {
-        InventoryStatus::read(&self.config.inventory_file, self.now(), self.limits.inventory_warning)
+        InventoryStatus::of(self.inventory(), self.now(), self.limits.inventory_warning)
     }
 
     pub fn health_details(&self, tls: &RotatingTls) -> (u16, Value) {
@@ -392,25 +431,46 @@ impl<B: Invoices> Relay<B> {
         }
     }
 
+    /// Reads again what the operator may have replaced. Each file has a round of its own, so that one on a volume that
+    /// hangs holds up neither the other nor the report about it.
     pub async fn refresh(&self, tls: &RotatingTls) {
-        let mut tick = interval(self.limits.maintenance_poll);
-        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut last = InventoryStatus::Current;
-        loop {
-            tick.tick().await;
-            held(&self.state).pace.prune(Instant::now());
-            let status = self.inventory_status();
-            if status != last && status != InventoryStatus::Current {
-                let message = status.message(self.limits.inventory_warning);
-                log(format_args!("destination inventory {message}"));
+        let round = || {
+            let mut tick = interval(self.limits.maintenance_poll);
+            tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            tick
+        };
+        let inventory = async {
+            let mut tick = round();
+            loop {
+                tick.tick().await;
+                self.read_inventory().await;
             }
-            last = status;
-            if self.operations.fails_now(!tls.reload()) {
-                log(format_args!(
-                    "tls_cert and tls_key cannot be used as they are now: the last usable pair stays"
-                ));
+        };
+        let certificate = async {
+            let mut tick = round();
+            loop {
+                tick.tick().await;
+                if self.operations.fails_now(!tls.reload().await) {
+                    log(format_args!(
+                        "tls_cert and tls_key cannot be used as they are now: the last usable pair stays"
+                    ));
+                }
             }
-        }
+        };
+        let report = async {
+            let (mut tick, mut last) = (round(), InventoryStatus::Current);
+            loop {
+                tick.tick().await;
+                held(&self.state).pace.prune(Instant::now());
+                let status = self.inventory_status();
+                if status != last && status != InventoryStatus::Current {
+                    let message = status.message(self.limits.inventory_warning);
+                    log(format_args!("destination inventory {message}"));
+                }
+                last = status;
+            }
+        };
+        tokio::join!(inventory, certificate, report);
     }
 
     /// Whether `newest.json` holds a quote. If it does not, this writes it and waits a little.
@@ -613,8 +673,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_new_pair_replaces_the_old_one_only_when_it_is_whole() {
+    #[tokio::test]
+    async fn a_new_pair_replaces_the_old_one_only_when_it_is_whole() {
         let params = |name: &str| {
             let mut params = CertificateParams::default();
             params.distinguished_name.push(DnType::CommonName, name);
@@ -641,11 +701,11 @@ mod tests {
         let original = print();
         // Another key than the certificate's, and a chain with a gap.
         store.publish("2", &whole(&second.0), &first.1);
-        assert!(!tls.reload() && print() == original);
+        assert!(!tls.reload().await && print() == original);
         store.publish("3", &second.0, &second.1);
-        assert!(!tls.reload() && print() == original);
+        assert!(!tls.reload().await && print() == original);
         store.publish("4", &whole(&second.0), &second.1);
-        assert!(tls.reload() && print() != original);
+        assert!(tls.reload().await && print() != original);
     }
 
     #[tokio::test]
@@ -680,6 +740,7 @@ mod tests {
         let open = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         std::fs::set_permissions(&lab.config.paid.backup_dir, open).unwrap();
         lab.inventory(NOW + 86400);
+        relay.read_inventory().await;
         tokio::select! { _ = relay.backup() => {}, _ = settled(kept, false) => {} }
         let (code, report) = health();
         let wanted = json!({
@@ -690,8 +751,10 @@ mod tests {
         assert_eq!((code, &report), (200, &wanted));
 
         lab.inventory(NOW);
+        relay.read_inventory().await;
         assert_eq!((health().0, &health().1["inventory"]), (503, &json!("expired")));
         lab.inventory(NOW + 86400);
+        relay.read_inventory().await;
         assert_eq!(health().0, 200);
         *lab.world.interfaces.lock().unwrap() = None;
         assert_eq!((health().0, &health().1["interfaces"]), (503, &json!("unavailable")));

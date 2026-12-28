@@ -293,6 +293,8 @@ impl<B: Invoices> Relay<B> {
             ledger::replace(dir, "passes.json", book)?;
             directory.sync_all().map_err(|_| ())?;
         }
+        let operations = Operations::default();
+        operations.inventory.keep(Instant::now(), Inventory::load(&config.inventory_file));
         Ok(Self {
             url: url.into(),
             config: config.clone(),
@@ -321,7 +323,7 @@ impl<B: Invoices> Relay<B> {
             stopping: watch::channel(false).0,
             turns: Mutex::default(),
             usage: Usage::new(limits),
-            operations: Operations::default(),
+            operations,
             directory: directory.into(),
         })
     }
@@ -566,7 +568,7 @@ impl<B: Invoices> Relay<B> {
 
     /// Whether what the relay knows of its addresses lets a new pass record and dial at all.
     pub fn deliverable(&self) -> bool {
-        Inventory::load(&self.config.inventory_file).is_ok_and(|inventory| inventory.valid_until > self.now())
+        self.inventory().is_ok_and(|inventory| inventory.valid_until > self.now())
             && (self.machine.interfaces)().is_some()
     }
 

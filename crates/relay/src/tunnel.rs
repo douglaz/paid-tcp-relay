@@ -418,7 +418,7 @@ impl<B: Invoices> Relay<B> {
             stop = self.terminated(&claim) => return Err(stop),
             checked = check => checked?,
         };
-        // One step (`DST-3`, `WIR-7`). The interfaces and the inventory are read first, and before the lock, because
+        // One step (`DST-3`, `WIR-7`). The interfaces are listed first, and before the lock, because
         // that can take a while: then come data that arrived too early (`WIR-8`), the pass and its expiry, the
         // address and the counts, and the dial starts, which it does when it is first polled. So each dial that is
         // counted has started, and each that has started is counted.
@@ -472,10 +472,13 @@ impl<B: Invoices> Relay<B> {
         }
     }
 
-    /// `DST-4` for a whole list of answers, by the inventory and the interfaces as they are now. Returns the address
-    /// to dial.
+    /// `DST-4` for a whole list of answers, by the last inventory that was read and the interfaces as they are now.
+    /// Returns the address to dial.
     fn admitted(&self, answers: &[SocketAddr]) -> Result<SocketAddr, Refusal> {
-        self.config.admit(answers, (self.machine.interfaces)(), self.now())
+        // First, because it can take a while, and the inventory can get too old meanwhile.
+        let interfaces = (self.machine.interfaces)();
+        let inventory = self.inventory().ok();
+        self.config.admit(answers, inventory.as_deref(), interfaces, self.now())
     }
 
     /// The same with the operator's blocks.

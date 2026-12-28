@@ -686,6 +686,69 @@ async fn a_state_volume_that_hangs_holds_up_no_tunnel() {
     tokio::join!(relay.tunnel(server, HOST, "22", places(&relay)), client);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_file_that_hangs_holds_up_no_tunnel_and_an_old_inventory_starts_no_dial() {
+    let holder = Signer::new(1);
+    for inventory_hangs in [true, false] {
+        let mut lab = Lab::new();
+        let poll = Duration::from_secs(5);
+        lab.config.limits.maintenance_poll = poll;
+        let tls = RotatingTls::new(&lab.config.tls, &lab.config.url, Some(&lab.world.trust)).unwrap();
+        *lab.world.outside.lock().unwrap() = crate::testing::echo().await;
+        let relay = lab.relay(Node::default());
+        relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).await.unwrap();
+        let shown = || relay.health_details(&tls).1["inventory"].take();
+        let reads = async |wanted: &str| {
+            while shown() != wanted {
+                tokio::task::yield_now().await;
+            }
+        };
+        let (server, mut client) = sockets(&lab.config, 4096).await;
+        let work = async {
+            authorize(&mut client, &holder, HOST, 22).await;
+            assert_eq!(next(&mut client).await, Ok(json!({"ok": true})));
+            // Opening this for reading waits until somebody writes.
+            let path = if inventory_hangs { &lab.config.paid.inventory_file } else { &lab.config.tls.cert };
+            std::fs::remove_file(path).unwrap();
+            nix::unistd::mkfifo(path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            let (release, released) = std::sync::mpsc::channel();
+            let pipe = path.clone();
+            let writer = std::thread::spawn(move || {
+                let _ = released.recv_timeout(Duration::from_secs(10));
+                // Whoever reads it now gets nothing, and the next one finds no file. Opened both ways, it waits for
+                // nobody.
+                let both = std::fs::File::options().read(true).write(true).open(&pipe);
+                std::fs::remove_file(pipe).unwrap();
+                drop(both.unwrap());
+            });
+            for _ in 0..3 {
+                advance(poll).await;
+                client.send(Message::binary(b"on".to_vec())).await.unwrap();
+                assert_eq!(client.next().await.unwrap().unwrap(), Message::binary(b"on".to_vec()));
+            }
+            assert!(!writer.is_finished(), "the relay waited for the file");
+            *lab.world.outside.lock().unwrap() = Outside::Refused;
+            reads(if inventory_hangs { "cannot be read in time" } else { "current" }).await;
+            let dial = attempt(&relay, &lab.config, &holder, HOST, 22).await;
+            assert_eq!(dial.0, if inventory_hangs { "address" } else { "dial" });
+            release.send(()).unwrap();
+            writer.join().unwrap();
+            // One that the operator puts there counts after the next round.
+            for (until, wanted) in [(NOW, "expired"), (NOW + 90 * 86400, "current")] {
+                lab.inventory(until);
+                advance(poll).await;
+                reads(wanted).await;
+            }
+            assert_eq!(attempt(&relay, &lab.config, &holder, HOST, 22).await.0, "dial");
+        };
+        tokio::select! {
+            _ = relay.refresh(&tls) => {}
+            _ = relay.tunnel(server, HOST, "22", places(&relay)) => panic!("the tunnel ended"),
+            _ = work => {}
+        }
+    }
+}
+
 type Client = WebSocketStream<Box<dyn Io>>;
 
 /// A tunnel through a relay on loopback, and the destination's end of it. Neither end has much room for what it does
