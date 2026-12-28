@@ -75,8 +75,10 @@ It puts no new question to the node meanwhile, so a request that needs one is an
 client asks again after the start.
 
 All of that has one deadline, `stop_timeout`, so whatever runs the program must wait longer than that before it kills
-it. The default has room for a node, a `state_dir` and a `backup_dir` that each take as long as they may. The exit code
-is 2, and a message says which, when by then
+it. The relay reserves `ledger_timeout` plus `copy_timeout` for the final ledger and copy. Set `stop_timeout` higher
+than their sum to give requests in hand time to finish. A value at or below the sum gives those requests zero grace.
+The default has room for a node, a `state_dir` and a `backup_dir` that each take as long as they may. The exit code is 2,
+and a message says which, when by then
 
 - `state_dir` did not take the last change,
 - `newest.json` does not hold the last change, or
