@@ -191,7 +191,12 @@ of complete AUTH. If that deadline expires, send the WIR-7 `auth` refusal JSON a
 on expiry send the WIR-7 `dial` refusal JSON and close with 1011 without OK. Cancel a pending
 dial and close a late successful connection without forwarding bytes. These bounds cover
 unauthenticated occupancy and accepted-AUTH pending connection resources respectively; the DNS
-deadline is `DST-5`'s, and there is no additional closing-handshake deadline.
+deadline is `DST-5`'s, and there is no additional closing-handshake deadline: this set gives no figure for how long
+the relay waits after its own Close. After a normal EOF, or a failure of the TCP connection, a client that goes on
+taking bytes MUST get those before the Close and the Close itself, however long it takes for them. The
+relay MAY end the transport when such a client takes nothing more, or has been sent everything and does not answer the
+Close in reasonable time. After any other Close it MAY do so sooner, whatever still waits. A policy termination
+ends each of these waits.
 The relay MUST NOT evict a connection merely for having no application payload; this profile
 adds no payload-idle deadline or periodic ping requirement.
 

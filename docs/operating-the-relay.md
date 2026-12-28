@@ -229,12 +229,14 @@ them. A WebSocket frame smaller than `message_min_bytes`, such as a ping or an e
 so does a smaller piece from a destination. The directions of a tunnel do not wait for each other, but a write that
 makes no progress for `write_stall` ends the tunnel.
 
-After a client's Close, the destination still gets everything that the client sent before it (`WIR-12`). The tunnel keeps
-its place among `total_connections` and `sessions_per_pass` until the destination has closed its side, too. A
-destination that takes nothing for `write_stall`, or that has been sent everything and leaves its side open for that
-long, is dropped. A slow one that takes 4 KiB or more in that time is not, however much is left.
+When one side ends a tunnel, the other one still gets everything that came before (`WIR-12`, `WIR-13`): the destination
+after a client's Close, and the client, with the Close at the end, after the destination's. Until that is done and the
+other side has ended too, the tunnel keeps its place among `total_connections` and `sessions_per_pass`. A side that
+takes nothing for `write_stall`, or that has been sent everything and does not end for that long, is
+dropped. A slow one that takes 4 KiB or more in that time is not, however much is left.
 
-After its own Close the relay waits up to `send_timeout` for the client's, so that the client learns the reason. When
+After a refusal, a violation of the protocol or the end of a pass, the relay waits up to `send_timeout` for the client's
+answer to its Close, so that the client learns the reason. When
 the clock is set forward, the tunnels of a pass that has expired by it end within `clock_poll`.
 
 ## Watch it

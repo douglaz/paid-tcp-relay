@@ -8,7 +8,7 @@ use crate::{
     policy::canonical,
     relay::{Relay, State, held},
     socket::transport,
-    timing::timing,
+    timing::{Limits, timing},
 };
 use futures_util::{SinkExt, StreamExt, future::maybe_done};
 use serde_json::json;
@@ -22,11 +22,11 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::OwnedSemaphorePermit,
     time::{Instant, sleep, sleep_until, timeout},
 };
-use tokio_tungstenite::tungstenite::{Error, Message};
+use tokio_tungstenite::tungstenite::{Error, Message, protocol::CloseFrame};
 
 /// Why a connection ends before OK.
 enum Stop {
@@ -174,24 +174,101 @@ async fn bridge(
     tokio::select! { ending = down => ending, ending = up => ending }
 }
 
+/// Ends both sides of an open tunnel.
+async fn part(
+    mut ws: Ws,
+    mut tcp: impl Io,
+    ending: Ending,
+    unsent: Option<u64>,
+    flow: &Flow<'_>,
+    limits: &Limits,
+) {
+    match ending {
+        Ending::ReplyToClose => {
+            let least = ws.get_ref().least;
+            // The answer waits for no destination, and the destination for no client.
+            let answer = async {
+                let _ = ws.flush().await;
+                drop(ws);
+            };
+            tokio::join!(answer, deliver(&mut tcp, flow, least, limits.write_stall));
+        }
+        // The destination's end, or its failure.
+        Ending::Close(code @ (1000 | 1011), _) => {
+            drop(tcp);
+            farewell(&mut ws, code, flow, limits.write_stall).await;
+        }
+        ending => {
+            drop(tcp);
+            finish(&mut ws, ending, unsent, flow, limits.send_timeout).await;
+        }
+    }
+}
+
 /// Lets the destination have all that was written to it, and then the end of the stream. What it still sends is
-/// read and dropped: a socket that is dropped with something unread, or that gets more later, resets the connection,
-/// and the destination loses what it has not read yet. While something is left to send, only `write_stall` beneath
-/// `tcp` bounds this. After that nothing tells whether the destination goes on reading, so it has `within`
-/// to end its own side.
+/// read and dropped.
 async fn deliver(tcp: &mut impl Io, flow: &Flow<'_>, least: usize, within: Duration) {
     let (mut from, mut to) = tokio::io::split(tcp);
-    let rest = async {
-        let mut buf = [0; 16384];
-        while let Ok(read @ 1..) = from.read(&mut buf).await {
-            flow.transfer(read.max(least)).await;
+    let read = |cx: &mut Context<'_>, buf: &mut ReadBuf<'_>| Pin::new(&mut from).poll_read(cx, buf);
+    outlast(|cx| Pin::new(&mut to).poll_shutdown(cx), discard(read, flow, least), within).await;
+}
+
+/// Lets the client have what waits for it and then this Close, which it may answer.
+async fn farewell(ws: &mut Ws, code: u16, flow: &Flow<'_>, within: Duration) {
+    let least = ws.get_ref().least;
+    // Held only within one poll.
+    let ws = Mutex::new(ws);
+    let mut close = Some(Message::Close(Some(CloseFrame { code: code.into(), reason: "".into() })));
+    let mut flushed = false;
+    let end = |cx: &mut Context<'_>| {
+        let ws = &mut *held(&ws);
+        if close.is_some() {
+            ready!(ws.poll_ready_unpin(cx)).map_err(std::io::Error::other)?;
         }
+        if let Some(close) = close.take() {
+            ws.start_send_unpin(close).map_err(std::io::Error::other)?;
+        }
+        // Only once, because a flush that is done begins the bound on writes anew.
+        if !flushed {
+            ready!(ws.poll_flush_unpin(cx)).map_err(std::io::Error::other)?;
+            flushed = true;
+        }
+        Pin::new(ws.get_mut()).poll_shutdown(cx)
     };
+    let read = |cx: &mut Context<'_>, buf: &mut ReadBuf<'_>| Pin::new(held(&ws).get_mut()).poll_read(cx, buf);
+    outlast(end, discard(read, flow, least), within).await;
+}
+
+/// Reads and drops what still comes, up to its end.
+async fn discard(
+    mut read: impl FnMut(&mut Context<'_>, &mut ReadBuf<'_>) -> Poll<std::io::Result<()>>,
+    flow: &Flow<'_>,
+    least: usize,
+) {
+    let mut bytes = [0; 16384];
+    loop {
+        let mut buf = ReadBuf::new(&mut bytes);
+        match poll_fn(|cx| read(cx, &mut buf)).await {
+            Ok(()) if !buf.filled().is_empty() => flow.transfer(buf.filled().len().max(least)).await,
+            _ => return,
+        }
+    }
+}
+
+/// Polls `end` until the socket has sent everything, while `rest` takes what the other side still sends: a socket
+/// that is dropped with something unread, or that gets more later, resets the connection, and the other side loses
+/// what it has not read yet. While something is left to send, only `write_stall` beneath `end` bounds this. After that
+/// nothing tells whether the other side goes on reading, so it has `within` to come to its own end.
+async fn outlast(
+    mut end: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<()>>,
+    rest: impl Future<Output = ()>,
+    within: Duration,
+) {
     let mut rest = pin!(maybe_done(rest));
     let sent = poll_fn(|cx| {
         let _ = rest.as_mut().poll(cx);
         loop {
-            match ready!(Pin::new(&mut to).poll_shutdown(cx)) {
+            match ready!(end(cx)) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 done => return Poll::Ready(done),
             }
@@ -369,7 +446,7 @@ impl<B: Invoices> Relay<B> {
             stop = self.terminated(&claim) => return Err(stop),
             _ = sleep_until(deadline) => return Err(Refusal::Dial.into()),
             dialed = dialed => {
-                dialed.and_then(|tcp| transport(tcp, &self.limits)).map_err(|_| Refusal::Dial)?
+                dialed.and_then(|tcp| transport(tcp, &self.limits, true)).map_err(|_| Refusal::Dial)?
             }
         };
         let mut begun = false;
@@ -421,19 +498,9 @@ impl<B: Invoices> Relay<B> {
                 ending = forward => ending,
             }
         };
-        if ending != Ending::ReplyToClose {
-            drop(tcp);
-            return finish(&mut ws, ending, unsent, &session.flow, self.limits.send_timeout).await;
-        }
-        // The answer waits for no destination, and the destination for no client.
-        let least = ws.get_ref().least;
-        let answer = async {
-            let _ = ws.flush().await;
-            drop(ws);
-        };
-        let ends =
-            async { tokio::join!(answer, deliver(&mut tcp, &session.flow, least, self.limits.write_stall)) };
-        tokio::select! { biased; _ = self.terminated(&claim) => {}, _ = ends => {} }
+        let normal = matches!(ending, Ending::ReplyToClose | Ending::Close(1000 | 1011, _));
+        let ends = part(ws, tcp, ending, unsent, &session.flow, &self.limits);
+        tokio::select! { biased; _ = self.terminated(&claim), if normal => {}, _ = ends => {} }
     }
 }
 
@@ -447,10 +514,7 @@ mod tests {
         testing::{HOST, Lab, Node, Signer, VISITOR, pass, relay_socket},
     };
     use tokio::io::{DuplexStream, duplex};
-    use tokio_tungstenite::{
-        WebSocketStream,
-        tungstenite::protocol::{CloseFrame, Role},
-    };
+    use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
 
     /// A relay's side of a WebSocket over memory with the write bound beneath it, a client's side, and the
     /// two ends of a destination's stream.
@@ -477,9 +541,8 @@ mod tests {
         let mut unsent = None;
         let ending =
             bridge(&mut server, &mut tcp, &flow, &mut unsent, lab.config.limits.message_max_bytes).await;
-        drop(tcp);
         let said = format!("{ending:?}");
-        finish(&mut server, ending, unsent, &flow, lab.config.limits.send_timeout).await;
+        part(server, tcp, ending, unsent, &flow, &lab.config.limits).await;
         said
     }
 

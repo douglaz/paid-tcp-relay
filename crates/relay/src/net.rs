@@ -90,7 +90,7 @@ impl<S> Watched<S> {
         self.most = limits.message_max_bytes;
     }
 
-    /// Whether the client's Close is here to its last byte. Nothing counts after it.
+    /// Whether the client's Close is here to its last byte.
     fn closed(&self) -> bool {
         self.closing && self.header.is_empty() && self.payload == 0
     }
@@ -137,6 +137,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        // Nothing counts after the client's Close, so for the relay the stream ends there.
+        if self.closed() {
+            return Poll::Ready(Ok(()));
+        }
         let before = buf.filled().len();
         ready!(Pin::new(&mut self.inner).poll_read(cx, buf))?;
         if self.watching {
@@ -250,11 +254,8 @@ pub async fn close(
             ws.send(Message::Close(Some(frame))).await?;
         }
         let mut rest = [0; 4096];
-        while !ws.get_ref().closed() {
-            match ws.get_mut().read(&mut rest).await? {
-                0 => break,
-                read => flow.transfer(read.max(ws.get_ref().least)).await,
-            }
+        while let read @ 1.. = ws.get_mut().read(&mut rest).await? {
+            flow.transfer(read.max(ws.get_ref().least)).await;
         }
         Ok::<_, Error>(())
     })

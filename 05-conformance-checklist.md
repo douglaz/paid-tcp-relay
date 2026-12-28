@@ -78,8 +78,9 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       Demonstrate normal TCP EOF and write-half-close draining already-read bytes before 1000;
       reset and read/write failures closing 1011; client Close with and without a code; and no
       half-open surviving stream. Close after an upload that the destination reads slowly, while it sends bytes that
-      nobody reads: it gets the whole upload and then EOF. Do not demand a sent reserved code or infer `wasClean` from
-      the code. Policy termination does not drain queued bytes. Bound AUTH and delayed dialing
+      nobody reads: it gets the whole upload and then EOF. Likewise end a TCP connection behind a client that reads
+      slowly and still sends: it gets every byte and then the 1000. One that reads nothing keeps no resources for
+      ever. Do not demand a sent reserved code or infer `wasClean` from the code. Policy termination does not drain queued bytes. Bound AUTH and delayed dialing
       with the named WIR-13 values, observing the corresponding JSON refusal, close and no OK;
       late dial success remains closed. A healthy payload-quiet connection is not idle-evicted.
       Stop the relay while one connection waits for its OK and another is open. `WIR-12` says "A relay that is

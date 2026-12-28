@@ -20,8 +20,11 @@ const UNSENT: u32 = 65536;
 /// So many bytes less to send are progress, at the end of a stream.
 const STEP: u32 = 4096;
 
-/// A socket whose silent peer is noticed, whose stalled writes end it, and whose small writes go out at once.
-pub fn transport(tcp: TcpStream, limits: &Limits) -> io::Result<impl Io + use<>> {
+/// A socket whose silent peer is noticed, whose stalled writes end it, and whose small writes go out at once. `eof`
+/// tells whether a shutdown lets the other side see the end of the stream at once. A client sees it only when the
+/// socket is dropped: it has the Close, and not everything between it and the relay carries bytes in one
+/// direction when the other one has ended.
+pub fn transport(tcp: TcpStream, limits: &Limits, eof: bool) -> io::Result<impl Io + use<>> {
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(limits.keepalive_idle)
         .with_interval(limits.keepalive_interval)
@@ -29,7 +32,7 @@ pub fn transport(tcp: TcpStream, limits: &Limits) -> io::Result<impl Io + use<>>
     socket2::SockRef::from(&tcp).set_tcp_keepalive(&keepalive)?;
     tcp.set_nodelay(true)?;
     hold_back(&tcp, UNSENT)?;
-    Ok(limit_writes(Socket { tcp, left: 2 * UNSENT / STEP }, limits.write_stall))
+    Ok(limit_writes(Socket { tcp, eof, left: 2 * UNSENT / STEP }, limits.write_stall))
 }
 
 /// Below TLS, so that each short socket write resets the bound.
@@ -39,11 +42,12 @@ pub fn limit_writes<T: Io>(io: T, stall: Duration) -> impl Io + use<T> {
     Box::pin(writer)
 }
 
-/// A TCP stream that ends its own side only when all that was written has been sent. So whoever waits for that
+/// A TCP stream whose shutdown is done only when all that was written has been sent. So whoever waits for that
 /// knows when the time of the other side begins. Each step on the way is an `Interrupted`, after which `poll_shutdown`
 /// goes on: that way the bound on writes is one for progress here, too.
 struct Socket {
     tcp: TcpStream,
+    eof: bool,
     /// Steps to the end.
     left: u32,
 }
@@ -104,7 +108,7 @@ impl AsyncWrite for Socket {
             self.left -= 1;
             return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
         }
-        Pin::new(&mut self.tcp).poll_shutdown(cx)
+        if self.eof { Pin::new(&mut self.tcp).poll_shutdown(cx) } else { Poll::Ready(Ok(())) }
     }
 }
 
@@ -119,7 +123,7 @@ mod tests {
         let tcp = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap().into_std().unwrap();
         let same = TcpStream::from_std(tcp.try_clone().unwrap()).unwrap();
         assert!(!tcp.nodelay().unwrap());
-        let _transport = transport(same, &crate::testing::Lab::new().config.limits).unwrap();
+        let _transport = transport(same, &crate::testing::Lab::new().config.limits, true).unwrap();
         assert!(tcp.nodelay().unwrap());
     }
 }
