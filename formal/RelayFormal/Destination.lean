@@ -731,8 +731,9 @@ theorem Cidr.has_of_inside (c r : Cidr) (n : Nat) (narrower : r.hostBits ≤ c.h
     omega
   rw [← inside, split, ← Nat.div_div_eq_div_mul, ← Nat.div_div_eq_div_mul, h]
 
-/-- `DST-6` says "The relay MUST refuse every listed prefix in either family, including rows marked globally
-reachable." This is the classification for both families, including IPv4 after NAT64 decoding. -/
+/-- `DST-6` says "The relay MUST refuse every address under a listed prefix, in either family and also where the
+row is marked globally reachable". A policy that decodes the well-known NAT64 prefix judges an address under
+that row by the IPv4 address inside, as the same rule says. -/
 theorem registry_rows_refused (n : Nat) :
     (∀ r ∈ registry4, r.prefix_.has n = true → global4 n = false) ∧
     (∀ r ∈ registry6, r.prefix_.has n = true → global6 n = false) := by

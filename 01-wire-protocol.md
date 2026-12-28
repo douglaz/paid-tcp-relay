@@ -109,11 +109,10 @@ Fragmentation does not change the application message type. The first frame of s
 waits for no more of it, and neither its size nor its encoding changes the code. Either side closing the WebSocket
 closes the TCP connection; WIR-12 owns the other termination outcomes.
 
-After OK under `/v2/`, the client MUST keep each binary message within `relay.data_max_bytes`
-bytes, counting the payload of all its fragments together. An operator MAY declare a different
-bound for its relay, which the client uses in place of the default. The relay discards a message
-over its bound and ends the connection with Close code 1009 and an empty reason, subject to the
-termination rules of `WIR-12`.
+After OK under `/v2/`, the relay MUST take a binary message of up to `relay.data_max_bytes` bytes,
+counting the payload of all its fragments together, and the client MUST keep each binary message within
+that figure. A relay MAY take larger ones. It discards a message over its own bound and ends the
+connection with close code 1009 and an empty reason, subject to the termination rules of `WIR-12`.
 
 **WIR-9** A replayed AUTH fails at `WIR-6` step 2, because its challenge is not this
 connection's. What the relay learns of a connection is `OPR-6`'s to state. Of the bytes it never

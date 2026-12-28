@@ -158,8 +158,8 @@ in either family. Four well-known IPv4 ones are refused under every policy.
 
 ### A-18. Registry rows marked globally reachable (`DST-6`)
 
-`DST-6` says "The relay MUST refuse every listed prefix in either family, including rows marked globally
-reachable." `Destination.registry_rows_refused` proves this for both registries, and
+`DST-6` says "The relay MUST refuse every address under a listed prefix, in either family and also where the
+row is marked globally reachable". `Destination.registry_rows_refused` proves this for both registries, and
 `Destination.refusal_fixture_refused` covers the listed AS112 examples in both families.
 
 ### A-12. DNS outcomes (`03-destination-policy.md:78`, `01-wire-protocol.md:152`)
@@ -245,8 +245,9 @@ fits. `WIR-2` and `WIR-3` now close with 1008 and send neither a challenge nor J
 
 ### A-19. Binary messages after OK (`WIR-8`)
 
-`WIR-8` says "the client MUST keep each binary message within `relay.data_max_bytes` bytes,
-counting the payload of all its fragments together." `CNF-3` exercises the limit and Close 1009
+`WIR-8` says "the relay MUST take a binary message of up to `relay.data_max_bytes` bytes,
+counting the payload of all its fragments together, and the client MUST keep each binary message within
+that figure". `CNF-3` exercises the limit and Close 1009
 on sockets. Message assembly and the data-phase size check are outside the model.
 
 ## Destination policy per profile

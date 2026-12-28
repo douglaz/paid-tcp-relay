@@ -272,8 +272,8 @@ so does a smaller piece from a destination. The directions of a tunnel do not wa
 makes no progress for `write_stall` ends the tunnel.
 
 `message_max_bytes` sets the maximum payload of one client binary message after OK, including every
-fragment. It defaults to `relay.data_max_bytes` in [the timing bundle](../bundle/timing.toml). Publish
-the bound to clients if you choose a different value.
+fragment. It defaults to `relay.data_max_bytes` in [the timing bundle](../bundle/timing.toml). A smaller value
+does not conform to `WIR-8`, because clients send messages up to that figure.
 
 While an upload waits for bandwidth or for the destination to take bytes, the relay reads ahead for the client's
 Close. The queue counts payload and entry storage against `upload_read_ahead_bytes`. The relay pauses reads after
