@@ -11,6 +11,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, Interest, ReadBuf},
     net::TcpStream,
 };
+use tokio_io_timeout::TimeoutWriter;
 
 /// How many bytes that are not sent yet a socket may hold and still take more. The kernel would keep megabytes for a
 /// slow reader, and `write_stall` would see late whether the reader goes on. At the rates of limits.toml this is still
@@ -24,7 +25,7 @@ const STEP: u32 = 4096;
 /// tells whether a shutdown lets the other side see the end of the stream at once. A client sees it only when the
 /// socket is dropped: it has the Close, and not everything between it and the relay carries bytes in one
 /// direction when the other one has ended.
-pub fn transport(tcp: TcpStream, limits: &Limits, eof: bool) -> io::Result<impl Io + use<>> {
+pub fn transport(tcp: TcpStream, limits: &Limits, eof: bool) -> io::Result<Limited<Socket>> {
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(limits.keepalive_idle)
         .with_interval(limits.keepalive_interval)
@@ -35,9 +36,11 @@ pub fn transport(tcp: TcpStream, limits: &Limits, eof: bool) -> io::Result<impl 
     Ok(limit_writes(Socket { tcp, eof, left: 2 * UNSENT / STEP }, limits.write_stall))
 }
 
+pub type Limited<T> = Pin<Box<TimeoutWriter<T>>>;
+
 /// Below TLS, so that each short socket write resets the bound.
-pub fn limit_writes<T: Io>(io: T, stall: Duration) -> impl Io + use<T> {
-    let mut writer = tokio_io_timeout::TimeoutWriter::new(io);
+pub fn limit_writes<T: Io>(io: T, stall: Duration) -> Limited<T> {
+    let mut writer = TimeoutWriter::new(io);
     writer.set_timeout(Some(stall));
     Box::pin(writer)
 }
@@ -45,7 +48,7 @@ pub fn limit_writes<T: Io>(io: T, stall: Duration) -> impl Io + use<T> {
 /// A TCP stream whose shutdown is done only when all that was written has been sent. So whoever waits for that
 /// knows when the time of the other side begins. Each step on the way is an `Interrupted`, after which `poll_shutdown`
 /// goes on: that way the bound on writes is one for progress here, too.
-struct Socket {
+pub struct Socket {
     tcp: TcpStream,
     eof: bool,
     /// Steps to the end.
@@ -123,7 +126,10 @@ mod tests {
         let tcp = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap().into_std().unwrap();
         let same = TcpStream::from_std(tcp.try_clone().unwrap()).unwrap();
         assert!(!tcp.nodelay().unwrap());
-        let _transport = transport(same, &crate::testing::Lab::new().config.limits, true).unwrap();
+        // With the most that can be configured, which the system has to take.
+        let limits = "keepalive_idle = \"32767s\"\nkeepalive_interval = \"32767s\"\nkeepalive_probes = 127";
+        let limits = Limits::with(toml::from_str(limits).unwrap()).unwrap();
+        let _transport = transport(same, &limits, true).unwrap();
         assert!(tcp.nodelay().unwrap());
     }
 }

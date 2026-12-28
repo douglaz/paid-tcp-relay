@@ -57,7 +57,8 @@ write_stall = "60s"                 # a write that makes no progress for this lo
 send_timeout = "10s"                # one handshake frame, refusal or answer of /pass; the Close of a refusal, of a
                                     # violation or of a pass that ends, and the client's answer to it
 clock_poll = "2s"                   # how soon a clock that was set forward ends an expired pass
-keepalive_idle = "90s"              # TCP keepalive on both sides of a tunnel
+keepalive_idle = "90s"              # TCP keepalive on both sides of a tunnel; the system takes at most 32767s here
+                                    # and for the interval, and 127 probes
 keepalive_interval = "15s"
 keepalive_probes = 6
 

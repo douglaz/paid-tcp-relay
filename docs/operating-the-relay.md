@@ -239,6 +239,10 @@ After a refusal, a violation of the protocol or the end of a pass, the relay wai
 answer to its Close, so that the client learns the reason. When
 the clock is set forward, the tunnels of a pass that has expired by it end within `clock_poll`.
 
+`check-config` and `serve` refuse a `keepalive_idle` or `keepalive_interval` above 32767 seconds and more than 127
+`keepalive_probes`, because the system takes no more. Should the system refuse to prepare the socket of a connection
+all the same, the relay drops the connection and says so in its log, once an hour at most and without an address.
+
 ## Watch it
 
 `paid-tcp-relay health --config paid.toml --probe live` succeeds while the process answers, and `--probe ready`

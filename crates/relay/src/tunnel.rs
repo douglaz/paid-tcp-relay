@@ -7,7 +7,6 @@ use crate::{
     net::{self, Ending, Io, Ws, ended, poll_early},
     policy::canonical,
     relay::{Relay, State, held},
-    socket::transport,
     timing::{Limits, timing},
 };
 use futures_util::{SinkExt, StreamExt, future::maybe_done};
@@ -446,7 +445,7 @@ impl<B: Invoices> Relay<B> {
             stop = self.terminated(&claim) => return Err(stop),
             _ = sleep_until(deadline) => return Err(Refusal::Dial.into()),
             dialed = dialed => {
-                dialed.and_then(|tcp| transport(tcp, &self.limits, true)).map_err(|_| Refusal::Dial)?
+                dialed.and_then(|tcp| self.transport(tcp, true)).map_err(|_| Refusal::Dial)?
             }
         };
         let mut begun = false;
