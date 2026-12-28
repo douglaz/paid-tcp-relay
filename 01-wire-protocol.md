@@ -105,7 +105,8 @@ For `/v2/`, after OK application data in both directions MUST be binary WebSocke
 containing raw TCP. Control frames remain permitted and are not TCP payload. A receiver MUST
 discard text data after OK or binary data before OK and terminate the connection. The relay
 and a client whose API permits it use code 1002; a browser application client uses 4002.
-Fragmentation does not change the application message type. Either side closing the WebSocket
+Fragmentation does not change the application message type. The first frame of such a message decides: the relay
+waits for no more of it, and neither its size nor its encoding changes the code. Either side closing the WebSocket
 closes the TCP connection; WIR-12 owns the other termination outcomes.
 
 **WIR-9** A replayed AUTH fails at `WIR-6` step 2, because its challenge is not this

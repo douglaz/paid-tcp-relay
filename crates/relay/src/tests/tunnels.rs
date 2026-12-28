@@ -848,3 +848,28 @@ async fn all_bytes_arrive_both_ways_after_every_buffer_on_the_way_was_full() {
     };
     tokio::join!(from_client, from_destination, readers);
 }
+
+#[tokio::test(start_paused = true)]
+async fn text_in_an_open_tunnel_ends_it_from_its_first_frame_on() {
+    let whole =
+        |first: u8, payload: &[u8]| [&[first, 0x80 | payload.len() as u8, 0, 0, 0, 0], payload].concat();
+    for (name, text) in [
+        ("short", whole(0x81, b"text")),
+        ("empty", whole(0x81, b"")),
+        ("no UTF-8", whole(0x81, &[0xff; 4])),
+        ("only its first fragment", whole(0x01, b"text")),
+        ("in the middle of a binary message", [whole(0x02, b"part"), whole(0x81, b"text")].concat()),
+        ("longer than any limit", huge(1).to_vec()),
+        ("only its first byte", vec![0x81]),
+        ("with a Close behind it", [whole(0x81, b"text"), whole(0x88, b"")].concat()),
+    ] {
+        let (lab, holder) = (Lab::new(), Signer::new(1));
+        let (_served, mut ws, mut tcp) = through(&lab, &holder).await;
+        // Both in one piece, so that the relay reads them at once.
+        ws.get_mut().write_all(&[whole(0x82, b"before"), text].concat()).await.unwrap();
+        assert_eq!(next(&mut ws).await, Err((1002, String::new())), "{name}");
+        let mut arrived = Vec::new();
+        tcp.read_to_end(&mut arrived).await.unwrap();
+        assert_eq!(arrived, b"before", "{name}");
+    }
+}

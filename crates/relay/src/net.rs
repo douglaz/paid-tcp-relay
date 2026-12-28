@@ -57,6 +57,11 @@ pub struct Watched<S> {
     pub binary: bool,
     /// Whether a Close has begun.
     closing: bool,
+    /// Whether the library gets nothing from the first byte of a text message on. In an open tunnel that byte ends
+    /// it, and the library would have its own word for a message that is too long, no UTF-8 or not complete.
+    pub no_text: bool,
+    /// Whether such a byte is here.
+    pub text: bool,
     /// What a smaller frame costs of the bandwidth.
     pub least: usize,
     /// The most that a frame costs, however long its header says it is. A longer one ends the connection.
@@ -77,6 +82,8 @@ impl<S> Watched<S> {
             messages: 0,
             binary: false,
             closing: false,
+            no_text: false,
+            text: false,
             least: 0,
             most: 0,
             cost: 0,
@@ -95,7 +102,9 @@ impl<S> Watched<S> {
         self.closing && self.header.is_empty() && self.payload == 0
     }
 
-    fn follow(&mut self, mut bytes: &[u8]) {
+    /// Follows the frames, and returns how many of the bytes the library may have.
+    fn follow(&mut self, all: &[u8]) -> usize {
+        let (mut bytes, mut passed) = (all, all.len());
         while !bytes.is_empty() && !self.closed() {
             if self.payload > 0 {
                 let skipped = self.payload.min(bytes.len() as u64);
@@ -103,7 +112,11 @@ impl<S> Watched<S> {
                 bytes = &bytes[skipped as usize..];
                 continue;
             }
-            let [first, rest @ ..] = bytes else { return };
+            let [first, rest @ ..] = bytes else { break };
+            if self.no_text && !self.text && self.header.is_empty() && first & 15 == 1 {
+                self.text = true;
+                passed = all.len() - bytes.len();
+            }
             bytes = rest;
             // The first byte already says that a text (1) or binary (2) message begins here.
             if self.header.is_empty() && matches!(first & 15, 1 | 2) {
@@ -128,6 +141,7 @@ impl<S> Watched<S> {
                 self.cost = self.cost.saturating_add((self.payload as usize).min(self.most).max(self.least));
             }
         }
+        passed
     }
 }
 
@@ -137,14 +151,22 @@ impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        // Whoever polls looks at `text` then.
+        if self.no_text && self.text {
+            return Poll::Pending;
+        }
         // Nothing counts after the client's Close, so for the relay the stream ends there.
         if self.closed() {
             return Poll::Ready(Ok(()));
         }
         let before = buf.filled().len();
         ready!(Pin::new(&mut self.inner).poll_read(cx, buf))?;
-        if self.watching {
-            self.follow(&buf.filled()[before..]);
+        if self.watching && buf.filled().len() > before {
+            let passed = self.follow(&buf.filled()[before..]);
+            buf.set_filled(before + passed);
+            if passed == 0 {
+                return Poll::Pending;
+            }
         }
         Poll::Ready(Ok(()))
     }
@@ -244,6 +266,7 @@ pub async fn close(
     within: Duration,
 ) {
     let frame = CloseFrame { code: code.into(), reason: reason.into() };
+    ws.get_mut().no_text = false;
     let _ = tokio::time::timeout(within, async {
         if instead {
             let mut bytes = Vec::new();
@@ -331,7 +354,7 @@ mod tests {
         let stream = parts.concat();
         for step in [1, 2, 3, 7, 4096, stream.len()] {
             let mut watched = Watched::new(());
-            stream.chunks(step).for_each(|bytes| watched.follow(bytes));
+            stream.chunks(step).for_each(|bytes| assert_eq!(watched.follow(bytes), bytes.len()));
             assert_eq!((watched.messages, watched.payload), (3, 0), "{step}");
         }
         let mut watched = Watched::new(());

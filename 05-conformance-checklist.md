@@ -69,7 +69,8 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       "A receiver MUST discard text data after OK or binary data before OK and terminate the
       connection" and "The relay and a client whose API permits it use code 1002; a browser
       application client uses 4002". Demonstrate each direction and confirm discarded data
-      never reaches the stream consumer.
+      never reaches the stream consumer. After OK, include text that is longer than any limit, that is no UTF-8, and
+      of which only the first fragment comes.
       Control frames and fragmented binary messages remain usable. Send extra client text and
       binary data during a delayed accepted-AUTH dial: no OK or bytes, 1002, dial cancellation
       and late-success closure (WIR-12). Exercise both an unstarted cancellation and a started

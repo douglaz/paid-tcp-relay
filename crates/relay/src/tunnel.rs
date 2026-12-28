@@ -4,7 +4,7 @@ use crate::{
     auth::{self, Refusal},
     limits::{Flow, Guest, Session},
     lnd::Invoices,
-    net::{self, Ending, Io, Ws, ended, poll_early},
+    net::{self, Ending, Io, Watched, Ws, ended, poll_early},
     policy::canonical,
     relay::{Relay, State, held},
     timing::{Limits, timing},
@@ -108,6 +108,7 @@ async fn bridge(
     most: usize,
 ) -> Ending {
     let (least, mut charged) = (ws.get_ref().least, ws.get_ref().cost);
+    ws.get_mut().no_text = true;
     // Held only within one poll.
     let shared = Mutex::new((ws, unsent));
     let (mut from, mut to) = tokio::io::split(tcp);
@@ -144,11 +145,12 @@ async fn bridge(
     let up = async {
         loop {
             // The library says nothing of a fragment, so the cost can grow without a message.
-            let (frame, cost) = poll_fn(|cx| {
+            let (frame, cost, text) = poll_fn(|cx| {
                 let (ws, _) = &mut *held(&shared);
                 let frame = ws.poll_next_unpin(cx);
-                let cost = ws.get_ref().cost;
-                if frame.is_pending() && cost == charged { Poll::Pending } else { Poll::Ready((frame, cost)) }
+                let Watched { cost, text, .. } = *ws.get_ref();
+                let waits = frame.is_pending() && cost == charged && !text;
+                if waits { Poll::Pending } else { Poll::Ready((frame, cost, text)) }
             })
             .await;
             let data = match frame {
@@ -157,6 +159,8 @@ async fn bridge(
                     return Ending::Close(1009, "");
                 }
                 Poll::Ready(Some(Ok(Message::Binary(data)))) => data,
+                // Everything before the text has gone on.
+                Poll::Pending if text => return Ending::Close(1002, ""),
                 Poll::Pending
                 | Poll::Ready(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)))) => {
                     Default::default()
@@ -215,6 +219,7 @@ async fn deliver(tcp: &mut impl Io, flow: &Flow<'_>, least: usize, within: Durat
 /// Lets the client have what waits for it and then this Close, which it may answer.
 async fn farewell(ws: &mut Ws, code: u16, flow: &Flow<'_>, within: Duration) {
     let least = ws.get_ref().least;
+    ws.get_mut().no_text = false;
     // Held only within one poll.
     let ws = Mutex::new(ws);
     let mut close = Some(Message::Close(Some(CloseFrame { code: code.into(), reason: "".into() })));
@@ -565,23 +570,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn text_and_oversized_messages_end_a_tunnel() {
+    async fn an_oversized_message_ends_a_tunnel() {
         let mut lab = Lab::new();
         // One limit above what an AUTH may take, and one below.
         for most in [2 * timing().auth_max_bytes, 1000] {
             lab.config.limits.message_max_bytes = most;
-            for (message, code) in [(Message::text("x"), 1002), (Message::binary(vec![0; most + 1]), 1009)] {
-                let (server, mut client, tcp, mut destination) = ends(&lab, 4 * most, 2 * most).await;
-                let peer = async {
-                    client.send(Message::binary(vec![1; most])).await.unwrap();
-                    client.send(message).await.unwrap();
-                    assert_eq!(crate::testing::next(&mut client).await, Err((code, String::new())));
-                };
-                tokio::join!(carry(&lab, server, tcp), peer);
-                let mut arrived = Vec::new();
-                destination.read_to_end(&mut arrived).await.unwrap();
-                assert_eq!(arrived, vec![1; most]);
-            }
+            let (server, mut client, tcp, mut destination) = ends(&lab, 4 * most, 2 * most).await;
+            let peer = async {
+                client.send(Message::binary(vec![1; most])).await.unwrap();
+                client.send(Message::binary(vec![0; most + 1])).await.unwrap();
+                assert_eq!(crate::testing::next(&mut client).await, Err((1009, String::new())));
+            };
+            tokio::join!(carry(&lab, server, tcp), peer);
+            let mut arrived = Vec::new();
+            destination.read_to_end(&mut arrived).await.unwrap();
+            assert_eq!(arrived, vec![1; most]);
         }
     }
 
@@ -782,7 +785,8 @@ mod tests {
             let peer = async {
                 destination.write_all(b"queued payload").await.unwrap();
                 assert_eq!(client.read_u8().await.unwrap(), 0x82);
-                client.write_all(frame).await.unwrap();
+                // Of the text the relay takes only the first byte.
+                assert!(client.write_all(frame).await.is_ok() || code == 1002);
                 // A read makes room for one byte more, which can go before the relay has the whole frame.
                 let mut rest = Vec::new();
                 client.read_to_end(&mut rest).await.unwrap();
