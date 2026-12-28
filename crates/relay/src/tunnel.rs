@@ -406,9 +406,13 @@ impl<B: Invoices> Relay<B> {
 
     /// Ready once a pending or live connection may no longer stand (`PAS-9`), or the relay ends.
     async fn terminated(&self, claim: &Claim) -> Stop {
-        match self.unless_stopped(self.refused(claim)).await {
-            Some(reason) => reason.into(),
-            None => STOPPED.into(),
+        if let Some(reason) = self.unless_stopped(self.refused(claim)).await {
+            return reason.into();
+        }
+        // The policy watcher may still be between clock checks when stopping wakes the tunnel.
+        match self.standing(&held(&self.state), claim) {
+            Ok(_) => STOPPED.into(),
+            Err(reason) => reason.into(),
         }
     }
 
@@ -701,6 +705,30 @@ mod tests {
             assert_eq!(crate::testing::next(&mut client).await, Err((1008, "pass".into())));
         };
         tokio::join!(relay.forward(ws, opened), client);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expiring_tunnel_keeps_its_policy_reason_at_stop() {
+        let _clock = crate::testing::StoppedClock::new();
+        let lab = Lab::new();
+        let relay = lab.relay(Node::default());
+        let key = Signer::new(1).public();
+        relay.update(&key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
+        let (ws, mut client) = loopback_websocket(&lab).await;
+        let (tcp, mut destination) = loopback_pair().await;
+        let session = relay.usage.session(&key, []).unwrap();
+        let mut forward = pin!(relay.forward(ws, Opened { tcp, session, claim: claim(&key, None) }));
+        let exchange = async {
+            client.send(Message::binary(vec![7])).await.unwrap();
+            assert_eq!(destination.read_u8().await.unwrap(), 7);
+        };
+        tokio::select! { _ = &mut forward => panic!("tunnel ended"), _ = exchange => {} }
+        relay.stopping.send_replace(true);
+        lab.world.now.fetch_add(86400, Relaxed);
+        let client = async {
+            assert_eq!(crate::testing::next(&mut client).await, Err((1008, "pass".into())));
+        };
+        tokio::join!(forward, client);
     }
 
     /// Carries one tunnel to its end and says what the end was.

@@ -67,8 +67,10 @@ capability, and runs on a read-only root:
 7. When `paid-tcp-relay health --config paid.toml --probe ready` succeeds and shows `"lnd":"verified"`, set
    `sales_enabled = true` and start it again.
 
-SIGTERM and SIGINT stop the program. It accepts nothing new, closes each tunnel with code 1001 (`WIR-12`), answers the
+SIGTERM and SIGINT stop the program. It accepts nothing new, closes tunnels under `WIR-12`, answers the
 requests to `/pass` and the operator's command it has in hand, finishes the ledger and its newest copy, and exits with 0.
+An affected tunnel uses the policy Close if its pass or destination ends with the stop. A tunnel that still stands
+uses 1001.
 It puts no new question to the node meanwhile, so a request that needs one is answered `payment-unavailable`, and its
 client asks again after the start.
 
