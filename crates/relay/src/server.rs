@@ -10,6 +10,7 @@ use crate::{
     net::{self, Io, Watched, Ws},
     operations::RotatingTls,
     relay::Relay,
+    socket::transport,
 };
 use serde_json::json;
 use std::{
@@ -114,7 +115,7 @@ impl<B: Invoices> Relay<B> {
     ) {
         let visitor = self.unless_stopped(self.visitor(&mut tcp, peer, accepted)).await;
         let Some((visitor, guest)) = visitor.flatten() else { return };
-        let Ok(tcp) = self.transport(tcp, false) else { return };
+        let Ok(tcp) = transport(tcp, &self.limits, false) else { return };
         let handshake = timeout(self.limits.handshake_timeout, acceptor.accept(tcp));
         let Some(Ok(Ok(tls))) = self.unless_stopped(handshake).await else { return };
         let until = Instant::now() + self.limits.request_timeout;

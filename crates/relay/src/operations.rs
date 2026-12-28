@@ -12,7 +12,6 @@ use crate::{
     net::{self, provider},
     policy::Inventory,
     relay::{NodeState, Relay, held},
-    socket::{Limited, Socket, transport},
     timing::Limits,
 };
 use serde_json::{Value, json};
@@ -218,8 +217,6 @@ pub struct Operations {
     newest_status: watch::Sender<Option<bool>>,
     resolver_status: watch::Sender<Option<bool>>,
     pub inventory: LastInventory,
-    /// When the log last said that a socket could not be prepared.
-    socket_failed: Mutex<Option<Instant>>,
     copied: Arc<Mutex<Copied>>,
     /// Held by whoever writes `newest.json`.
     pub newest_turn: Arc<tokio::sync::Mutex<()>>,
@@ -250,16 +247,6 @@ impl Operations {
     fn fails_now(&self, failed: bool) -> bool {
         !self.tls_reload_failed.swap(failed, Relaxed) && failed
     }
-
-    /// Whether it is time to log a socket that could not be prepared: once an hour, because it can be every one.
-    fn socket_fails(&self) -> bool {
-        let (mut last, now) = (held(&self.socket_failed), Instant::now());
-        let news = last.is_none_or(|last| now - last >= Duration::from_secs(3600));
-        if news {
-            *last = Some(now);
-        }
-        news
-    }
 }
 
 const READINESS_HEAD_LIMIT: usize = 1024;
@@ -288,16 +275,6 @@ pub async fn probe(listen: SocketAddr, check: &str, limits: &Limits) -> Result<(
 }
 
 impl<B: Invoices> Relay<B> {
-    /// Prepares the socket of a client or, with `eof`, of a destination. A failure ends the connection, and the log
-    /// says so without saying whose it was (`OPR-5`).
-    pub fn transport(&self, tcp: TcpStream, eof: bool) -> std::io::Result<Limited<Socket>> {
-        transport(tcp, &self.limits, eof).inspect_err(|e| {
-            if self.operations.socket_fails() {
-                log(format_args!("a connection was dropped, because its socket could not be prepared ({e})"));
-            }
-        })
-    }
-
     pub fn local_listeners(&self) -> Result<(TcpListener, UnixListener), String> {
         let tcp = std::net::TcpListener::bind(self.config.readiness_listen)
             .and_then(|listener| {
@@ -821,19 +798,6 @@ mod tests {
         let operations = Operations::default();
         let news = [false, true, true, false, true].map(|failed| operations.fails_now(failed));
         assert_eq!(news, [false, true, false, false, true]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn sockets_that_cannot_be_prepared_are_logged_once_in_a_while() {
-        let mut lab = Lab::new();
-        lab.config.limits.keepalive_probes = 128;
-        let relay = lab.relay(Node::default());
-        let (listener, _) = crate::testing::destination().await;
-        let tcp = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-        assert!(relay.transport(tcp, true).is_err());
-        assert!(!relay.operations.socket_fails());
-        tokio::time::advance(Duration::from_secs(3600)).await;
-        assert_eq!([(); 2].map(|()| relay.operations.socket_fails()), [true, false]);
     }
 
     #[tokio::test]

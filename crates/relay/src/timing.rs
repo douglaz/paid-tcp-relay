@@ -60,6 +60,7 @@ pub struct Limits {
     pub lapse_interval: Duration,
     #[serde(deserialize_with = "duration")]
     pub answer_reuse: Duration,
+    pub lookup_max_bytes: usize,
     pub total_connections: usize,
     pub unauthenticated_connections: usize,
     pub unauthenticated_per_visitor: usize,
@@ -161,11 +162,12 @@ impl Limits {
                         and that below total_connections"
                 .into());
         }
-        // Linux refuses more, and no connection could be served then.
+        // Linux refuses more, and no connection could be served then. The last is the largest window of HTTP/2.
         for (name, chosen, most, unit) in [
             ("keepalive_idle", limits.keepalive_idle.as_secs(), 32767, "s"),
             ("keepalive_interval", limits.keepalive_interval.as_secs(), 32767, "s"),
             ("keepalive_probes", limits.keepalive_probes.into(), 127, ""),
+            ("lookup_max_bytes", limits.lookup_max_bytes as u64, 2_147_483_647, ""),
         ] {
             if chosen > most {
                 return Err(format!("limits.{name} must be at most {most}{unit}"));
@@ -287,6 +289,7 @@ mod tests {
             ("keepalive_idle = \"32768s\"", "limits.keepalive_idle must be at most 32767s"),
             ("keepalive_interval = \"10h\"", "limits.keepalive_interval must be at most 32767s"),
             ("keepalive_probes = 128", "limits.keepalive_probes must be at most 127"),
+            ("lookup_max_bytes = 2147483648", "limits.lookup_max_bytes must be at most 2147483647"),
         ] {
             let error = with(text).err().unwrap();
             assert!(error.contains(wanted), "{text}: {error}");

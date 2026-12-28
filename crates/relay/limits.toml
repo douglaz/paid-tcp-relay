@@ -17,6 +17,8 @@ node_questions = 25                 # exchanges with it per second, for whatever
 node_at_once = 4                    # how many quotes a round asks about at a time
 lapse_interval = "1s"               # quotes that a round finds ended unpaid are stored together, this often
 answer_reuse = "1s"                 # how long its word that an invoice is still open is not asked for again
+lookup_max_bytes = 4194304          # its answer about one invoice, which lists each part of the payment with the
+                                    # payer's records; LND sends 16 parts at most unless told otherwise
 
 # Connections
 total_connections = 160             # tunnels get what the next limit leaves of these

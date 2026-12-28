@@ -91,10 +91,6 @@ impl ServerCertVerifier for PinnedLnd {
 
 const MAX_MESSAGE: usize = 65536;
 
-/// The same for a looked-up invoice, which lists every part of its payment with the payer's records. LND sends a
-/// payment in at most 16 parts unless told otherwise. A gRPC client in Go takes as much by default.
-const MAX_LOOKUP: usize = 4 << 20;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvoiceError {
     Unavailable,
@@ -188,6 +184,7 @@ pub struct Lnd {
     /// One exchange, with everything it takes.
     patience: Duration,
     invoice_lifetime: Duration,
+    longest_lookup: usize,
 }
 
 impl Lnd {
@@ -228,6 +225,7 @@ impl Lnd {
             macaroon,
             patience: limits.node_timeout,
             invoice_lifetime: limits.invoice_lifetime,
+            longest_lookup: limits.lookup_max_bytes,
         })
     }
 
@@ -260,8 +258,8 @@ impl Lnd {
             let (sender, connection) = h2::client::Builder::new()
                 .max_header_list_size(MAX_MESSAGE as u32)
                 // Otherwise a long answer takes a round trip for each 64 KiB.
-                .initial_window_size(MAX_LOOKUP as u32)
-                .initial_connection_window_size(MAX_LOOKUP as u32)
+                .initial_window_size(self.longest_lookup as u32)
+                .initial_connection_window_size(self.longest_lookup as u32)
                 .handshake(tls)
                 .await
                 .map_err(|_| Unavailable)?;
@@ -326,7 +324,7 @@ impl Lnd {
         if !trailers_only && (headers.contains_key("grpc-status") || headers.contains_key("grpc-message")) {
             return Err(Unavailable);
         }
-        let most = if method == "LookupInvoice" { MAX_LOOKUP } else { MAX_MESSAGE };
+        let most = if method == "LookupInvoice" { self.longest_lookup } else { MAX_MESSAGE };
         let mut bytes = Vec::new();
         while let Some(chunk) = body.data().await {
             let chunk = chunk.map_err(|_| Unavailable)?;

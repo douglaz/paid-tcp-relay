@@ -252,8 +252,7 @@ byte, whether the network has or not, and no Close can follow then (`WIR-12`). `
 the clock is set forward, the tunnels of a pass that has expired by it end within `clock_poll`.
 
 `check-config` and `serve` refuse a `keepalive_idle` or `keepalive_interval` above 32767 seconds and more than 127
-`keepalive_probes`, because the system takes no more. Should the system refuse to prepare the socket of a connection
-all the same, the relay drops the connection and says so in its log, once an hour at most and without an address.
+`keepalive_probes`, because the system takes no more.
 
 ## Watch it
 
@@ -364,15 +363,16 @@ The relay asks the node at that moment. It takes the decision only if the node a
 invoice. Otherwise nothing changes. Quotes that ended unpaid in this way are kept in `missing.json`, and
 `missing_invoices` goes on counting them.
 
-The node can also know the invoice and give an answer that the relay cannot use. It takes answers of up to 4 MiB about
-an invoice. The quote stays then, too, its buyer is answered `payment-unavailable`, and `unreadable_quotes` counts it.
-One such answer can be the end of a connection, and the next round takes the quote off the count. If it stays:
+The node can also know the invoice and give an answer that the relay cannot use. It takes answers of up to
+`lookup_max_bytes` about an invoice, 4 MiB by default. The quote stays then, too, its buyer is answered
+`payment-unavailable`, and `unreadable_quotes` counts it. One such answer can be the end of a connection, and the next
+round takes the quote off the count. If it stays:
 
 1. `--action unreadable` lists the payment hash and the public key of each.
 2. Look the invoice up on the node, by `lncli lookupinvoice` for one.
 3. Look for what makes the answer unusable: a changed `lnd_host`, something between the two, or an answer longer than
-   that. The relay settles the quote by itself as soon as it gets an answer that it can use, and nothing else settles
-   it, because no part of such an answer proves a payment.
+   that, for which you raise the limit. The relay settles the quote by itself as soon as it gets an answer that it can
+   use, and nothing else settles it, because no part of such an answer proves a payment.
 
 ## Backup and restore
 

@@ -27,9 +27,12 @@ use tokio_tungstenite::{
     WebSocketStream, client_async,
     tungstenite::{
         Message,
-        protocol::frame::{
-            Frame,
-            coding::{Data, OpCode},
+        protocol::{
+            CloseFrame,
+            frame::{
+                Frame,
+                coding::{Data, OpCode},
+            },
         },
     },
 };
@@ -833,7 +836,11 @@ async fn what_came_before_the_end_of_a_destination_reaches_a_client_that_goes_on
             advance(lab.config.limits.send_timeout).await;
             match ws.next().await.unwrap().unwrap() {
                 Message::Binary(data) => arrived.extend(data),
-                close => break assert!(arrived == sent, "{} {close:?}", arrived.len()),
+                close => {
+                    let done = CloseFrame { code: 1000.into(), reason: "".into() };
+                    assert_eq!((close, arrived.len()), (Message::Close(Some(done)), sent.len()));
+                    break assert!(arrived == sent);
+                }
             }
             // It is in no hurry, and still talks.
             let _ = ws.send(Message::binary(b"more".to_vec())).await;
