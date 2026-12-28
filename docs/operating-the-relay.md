@@ -273,11 +273,12 @@ makes no progress for `write_stall` ends the tunnel.
 fragment. It defaults to `relay.data_max_bytes` in [the timing bundle](../bundle/timing.toml). Publish
 the bound to clients if you choose a different value.
 
-While an upload waits for bandwidth or for the destination to take bytes, the relay listens for the client's
-end with room to read one message ahead. An abrupt end releases the tunnel when detected. If sending to the
-client fails, the relay keeps listening for its Close for up to `send_timeout` and discards output from the
-destination meanwhile. A WebSocket Close still lets the preceding upload finish, while what the destination
-sends is read and dropped. Backpressure resumes when the message read ahead is waiting for its turn.
+While an upload waits for bandwidth or for the destination to take bytes, the relay reads ahead for the client's
+Close. The queue counts payload and entry storage against `upload_read_ahead_bytes`. The relay pauses reads after
+the last whole message reaches or crosses that threshold. An abrupt end releases the tunnel when detected.
+If sending to the client fails, the relay keeps listening for its Close for up to `send_timeout` and discards
+destination output meanwhile. A WebSocket Close still lets the preceding upload finish while the relay reads
+and discards any remaining destination output.
 
 When one side ends a tunnel, the other one still gets everything that came before (`WIR-12`, `WIR-13`): the destination
 after a client's Close, and the client, with the Close at the end, after the destination's. Until that is done and the

@@ -95,6 +95,7 @@ pub struct Limits {
     pub paced_destinations: usize,
     pub message_max_bytes: usize,
     pub message_min_bytes: usize,
+    pub upload_read_ahead_bytes: usize,
     pub session_bytes_per_second: usize,
     pub total_bytes_per_second: usize,
     #[serde(deserialize_with = "duration")]

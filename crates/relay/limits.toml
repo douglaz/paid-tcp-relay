@@ -61,6 +61,7 @@ paced_destinations = 16384          # pass budgets kept at once (DST-3)
 # Tunnels
 # message_max_bytes defaults to relay.data_max_bytes in bundle/timing.toml
 message_min_bytes = 64              # what a smaller frame, such as a ping, costs of the two rates below
+upload_read_ahead_bytes = 262144    # per tunnel, queued upload bytes and entries before reading one more message
 session_bytes_per_second = 524288   # one connection, both directions together, published in the offer
 total_bytes_per_second = 8388608
 write_stall = "60s"                 # a write that makes no progress for this long ends the tunnel; also how
