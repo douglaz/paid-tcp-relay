@@ -276,8 +276,9 @@ impl<B: Invoices> Relay<B> {
             }
             if let Ok(body) = self.post_body(stream, head, until).await
                 && let Some(event) = auth::event(&body)
-                && let Some(_place) = self.usage.control(visitor)
             {
+                // A refusal would say that this was decided. Without an answer the client asks again (`WIR-18`).
+                let Some(_place) = self.usage.control(visitor) else { return };
                 let answering = self.usage.answer();
                 release();
                 let answer = self.action(&event, visitor).await;

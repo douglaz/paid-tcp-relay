@@ -392,8 +392,9 @@ impl<B: Invoices> Relay<B> {
         timeout_at(writer.until, written).await.map_err(|_| ())?.map_err(|_| ())?
     }
 
-    /// Checks whether an uncertain write can be made durable. The worker keeps the ledger to itself
-    /// even if the caller stops waiting for the volume.
+    /// Makes the ledger durable after a write that may not be, if the disk still holds the same: a sync that failed
+    /// is not made good by a later one, so every file is written anew. The worker keeps the ledger to itself even if
+    /// the caller stops waiting for the volume.
     pub async fn recover_ledger_once(&self) {
         let Ok(turn) = self.writing.clone().try_lock_owned() else { return };
         let (mut records, stored_starts, starts) = {
@@ -407,10 +408,6 @@ impl<B: Invoices> Relay<B> {
             (self.config.state_dir.clone(), self.directory.clone(), self.state.clone());
         let _ = tokio::task::spawn_blocking(move || {
             let _turn = turn;
-            let probe = ".ledger-probe";
-            ledger::replace(&dir, probe, &true)?;
-            std::fs::remove_file(dir.join(probe)).map_err(|_| ())?;
-            directory.sync_all().map_err(|_| ())?;
             let mut on_disk = Records::read(&dir).map_err(|_| ())?;
             records.exclude_removed();
             on_disk.exclude_removed();
@@ -421,6 +418,7 @@ impl<B: Invoices> Relay<B> {
                 ));
                 return Err(());
             }
+            records.store(&dir)?;
             write_number(&state, &dir, &directory, starts)?;
             let mut state = held(&state);
             state.durable = true;

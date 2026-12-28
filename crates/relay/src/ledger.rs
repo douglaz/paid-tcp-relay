@@ -117,6 +117,21 @@ impl Records {
         }
     }
 
+    /// Writes every file of the ledger anew that holds something.
+    pub fn store(&self, dir: &Path) -> Result<(), ()> {
+        replace(dir, "passes.json", &self.passes)?;
+        if !self.blocked.is_empty() {
+            replace(dir, "blocked.json", &self.blocked)?;
+        }
+        if !self.removed.is_empty() {
+            replace(dir, "removed.json", &self.removed)?;
+        }
+        if !self.missing.is_empty() {
+            replace(dir, "missing.json", &self.missing)?;
+        }
+        Ok(())
+    }
+
     /// Reads the files of the ledger, and names what is wrong with them.
     pub fn read(dir: &Path) -> Result<Self, String> {
         fn part<T: serde::de::DeserializeOwned + Default>(dir: &Path, name: &str) -> Result<T, String> {

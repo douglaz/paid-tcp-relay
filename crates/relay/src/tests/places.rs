@@ -75,22 +75,22 @@ async fn complete_posts_have_their_own_places_and_leave_room_for_a_handshake() {
         );
         tls.write_all(request.as_bytes()).await.unwrap();
         let mut reply = String::new();
-        tls.read_to_string(&mut reply).await.unwrap();
-        reply.split_once("\r\n\r\n").unwrap().1.to_owned()
+        let _ = tls.read_to_string(&mut reply).await;
+        reply.split_once("\r\n\r\n").map(|(_, body)| body.to_owned())
     };
     let start = async |n, address| {
         dns.asked(2 * (usize::from(n) - 1)).await;
-        assert_eq!(post(address, n, "slow.example").await, r#"{"status":"recorded"}"#);
+        assert_eq!(post(address, n, "slow.example").await.unwrap(), r#"{"status":"recorded"}"#);
     };
     let (third, proceed) = tokio::sync::oneshot::channel();
     let check = async {
         dns.asked(4).await;
         for address in ["192.0.2.1", "192.0.2.3"] {
-            assert_eq!(post(address, 4, HOST).await, r#"{"status":"refused"}"#);
+            assert_eq!(post(address, 4, HOST).await, None);
         }
         third.send(()).unwrap();
         dns.asked(6).await;
-        assert_eq!(post("203.0.113.1", 4, HOST).await, r#"{"status":"refused"}"#);
+        assert_eq!(post("203.0.113.1", 4, HOST).await, None);
         let stream = at(&served, "192.0.2.1").await.unwrap();
         let (mut ws, _) =
             tokio_tungstenite::client_async(format!("{URL}v2/tcp/{HOST}/22"), stream).await.unwrap();

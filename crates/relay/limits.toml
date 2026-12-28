@@ -34,8 +34,8 @@ sessions_per_pass = 8               # connections one pass holds at once, publis
 first_tunnels = 16                  # free tunnels left to passes that hold none, on top of one for each active
                                     # pass without one
 control_connections = 32            # complete /pass POST requests being answered
-control_per_visitor = 4
-control_per_network = 12
+control_per_visitor = 8
+control_per_network = 16
 proxy_timeout = "2s"                # accept to the first TLS byte, a PROXY header included
 handshake_timeout = "5s"            # the TLS handshake; also one exchange on a local socket
 request_timeout = "10s"             # the HTTP request, up to the end of its body or the upgrade; and

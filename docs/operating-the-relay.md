@@ -206,8 +206,8 @@ default reserve takes at most a quarter of it.
 
 A complete `POST /pass` moves to its own places while the relay answers it, including waits for the node,
 the resolver and the ledger. `control_connections`, `control_per_visitor` and `control_per_network` bound
-those requests at 32, 4 and 12 by default. The visitor limit fits within the network limit, which fits
-within the total. A full share gives the client HTTP 403 with `{"status":"refused"}`. The relay waits for
+those requests at 32, 8 and 16 by default. The visitor limit fits within the network limit, which fits
+within the total. A request beyond a share is closed without an answer, so the client asks again. The relay waits for
 requests in hand on stop. Include the control places when budgeting sockets for the relay.
 
 Each active pass can try to add destinations `record_attempts_per_pass` times per `record_window`, 32 times
@@ -266,7 +266,7 @@ makes no progress for `write_stall` ends the tunnel.
 
 While an upload waits for bandwidth or for the destination to take bytes, the relay listens for the client's
 end with room to read one message ahead. An abrupt end releases the tunnel when detected. A WebSocket Close
-still lets the preceding upload finish. Backpressure resumes when the message read ahead is waiting for its turn.
+still lets the preceding upload finish, while what the destination sends is read and dropped. Backpressure resumes when the message read ahead is waiting for its turn.
 
 When one side ends a tunnel, the other one still gets everything that came before (`WIR-12`, `WIR-13`): the destination
 after a client's Close, and the client, with the Close at the end, after the destination's. Until that is done and the
@@ -308,9 +308,9 @@ answers. It says nothing about the relay's state, and not that a tunnel can be o
 | `unreadable_quotes` | `0` | open quotes about which the relay could make nothing of the node's last answer; a count that stays needs a look: see [Payments that need a decision](#payments-that-need-a-decision) |
 
 The node, the resolver, the copies and a slow ledger do not make the relay unready, so watch those members as well.
-After a state write of uncertain durability, the relay checks the volume every `maintenance_poll`. It writes and
-syncs a probe in `state_dir`, checks the records and starts on disk against memory, and syncs the ledger's change
-number before it becomes ready and can resume sales. A difference keeps it unready with sales paused.
+After a state write of uncertain durability, the relay looks at the volume every `maintenance_poll`. It checks the
+records and starts on disk against memory, writes and syncs the files of the ledger anew, and then its change number.
+Only after that it becomes ready and can resume sales. A difference keeps it unready with sales paused.
 
 A slow volume under `state_dir` holds up no tunnel. Only what needs a change waits for it: a purchase, a record, a
 revocation and the operator's commands. Each waits for `ledger_timeout` and is then refused, while the change goes on

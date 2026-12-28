@@ -673,7 +673,7 @@ mod tests {
         assert_eq!(health().0, 503);
         drop(writer);
 
-        let probe = lab.state(".ledger-probe.new");
+        let probe = lab.state("passes.json.new");
         std::fs::create_dir(&probe).unwrap();
         relay.recover_ledger_once().await;
         assert_eq!(health().1["sales"], "paused");

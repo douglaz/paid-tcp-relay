@@ -198,7 +198,9 @@ impl Limits {
         if limits.unauthenticated_per_visitor > limits.unauthenticated_per_network
             || limits.unauthenticated_per_network > limits.unauthenticated_connections
         {
-            return Err("limits: unauthenticated_per_visitor must be at most unauthenticated_per_network, +                        and that at most unauthenticated_connections".into());
+            return Err("limits: unauthenticated_per_visitor must be at most unauthenticated_per_network, \
+                        and that at most unauthenticated_connections"
+                .into());
         }
         if !control_network_chosen {
             limits.control_per_network = limits.control_per_network.min(limits.control_connections);
@@ -209,7 +211,9 @@ impl Limits {
         if limits.control_per_visitor > limits.control_per_network
             || limits.control_per_network > limits.control_connections
         {
-            return Err("limits: control_per_visitor must be at most control_per_network, +                        and that at most control_connections".into());
+            return Err("limits: control_per_visitor must be at most control_per_network, \
+                        and that at most control_connections"
+                .into());
         }
         // Linux refuses more, and no connection could be served then. The last is the largest window of HTTP/2.
         for (name, chosen, most, unit) in [
@@ -332,9 +336,12 @@ mod tests {
             ("max_pending = [\"private\"]", "limits.max_pending must be a whole number"),
             ("max_pending = -6012345", "limits.max_pending must be from 1"),
             ("unauthenticated_reserve = 64", "unauthenticated_reserve must be below"),
-            ("unauthenticated_per_network = 65", "at most unauthenticated_connections"),
+            (
+                "unauthenticated_per_network = 65",
+                "unauthenticated_per_network, and that at most unauthenticated_connections",
+            ),
             ("unauthenticated_per_visitor = 25", "at most unauthenticated_per_network"),
-            ("control_per_visitor = 13", "at most control_per_network"),
+            ("control_per_visitor = 17", "control_per_network, and that at most control_connections"),
             ("total_connections = 32", "and that below total_connections"),
             ("active_passes = 129", "limits.active_passes must be at most 128"),
             ("total_connections = 40\nfirst_tunnels = 8", "limits.first_tunnels must be below 8"),
