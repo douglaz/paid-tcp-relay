@@ -70,6 +70,8 @@ pub struct Watched<S> {
     pub cost: usize,
     /// How many bytes the stream has taken from the library to send.
     pub taken: u64,
+    /// After an output error the library can still read, including past pings that would queue a reply.
+    pub discard_output: bool,
 }
 
 impl<S> Watched<S> {
@@ -88,6 +90,7 @@ impl<S> Watched<S> {
             most: 0,
             cost: 0,
             taken: 0,
+            discard_output: false,
         }
     }
 
@@ -178,12 +181,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        if self.discard_output {
+            return Poll::Ready(Ok(bytes.len()));
+        }
         let taken = ready!(Pin::new(&mut self.inner).poll_write(cx, bytes))?;
         self.taken += taken as u64;
         Poll::Ready(Ok(taken))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.discard_output {
+            return Poll::Ready(Ok(()));
+        }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 

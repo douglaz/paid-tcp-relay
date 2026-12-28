@@ -66,7 +66,8 @@ total_bytes_per_second = 8388608
 write_stall = "60s"                 # a write that makes no progress for this long ends the tunnel; also how
                                     # long one side may stay when the other has ended and it has been sent everything
 send_timeout = "10s"                # one handshake frame, refusal or answer of /pass; the Close of a refusal, of a
-                                    # violation or of a pass that ends, and the client's answer to it
+                                    # violation or of a pass that ends, and the client's answer to it; time to
+                                    # receive the client's Close after output to it fails
 clock_poll = "2s"                   # how soon a clock that was set forward ends an expired pass
 keepalive_idle = "90s"              # TCP keepalive on both sides of a tunnel; the system takes at most 32767s here
                                     # and for the interval, and 127 probes
