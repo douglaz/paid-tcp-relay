@@ -42,6 +42,10 @@ capability, and runs on a read-only root:
 - Mount a volume each for `state_dir` and `backup_dir`, owned by that user and with mode 0700.
 - Let it share its network with the resolver, which it asks on its own loopback address. The health answers are on
   that address too: `docker exec NAME /bin/paid-tcp-relay health --config paid.toml --probe ready`.
+- Relative paths in `paid.toml` count from `/etc/paid-tcp-relay`, the directory the program starts in. The volumes are
+  elsewhere, so give `state_dir` and `backup_dir` as absolute paths.
+- When the resolver starts together with the relay, `resolver` in the health answer can say `unavailable` for the first
+  minute. The relay asks again every `resolver_poll`, and a name that is needed is asked for all the same.
 - Listen on a port above 1023.
 - Give it longer than `stop_timeout` to stop, as in `docker stop --time 20`. The 10 seconds that Docker gives by itself
   are too short.
@@ -79,7 +83,8 @@ is 2, and a message says which, when by then
 A client that is idle, or does not take its answer, is no failure.
 
 Every change of `paid.toml` takes a restart. A restart ends the open tunnels, and for one whole pacing window
-afterwards no tunnel starts, because the program does not store what it dialed before (`DST-3`).
+afterwards no tunnel starts, because the program does not store what it dialed before (`DST-3`). The member `dials` of
+the [health answer](#watch-it) says until when.
 
 ### The Lightning node
 
@@ -239,7 +244,9 @@ takes nothing for `write_stall`, or that has been sent everything and does not e
 dropped. A slow one that takes 4 KiB or more in that time is not, however much is left.
 
 After a refusal, a violation of the protocol or the end of a pass, the relay waits up to `send_timeout` for the client's
-answer to its Close, so that the client learns the reason. When
+answer to its Close, so that the client learns the reason. When a pass ends in the middle of a busy download, the client
+often sees the connection end without the 1008: a message counts as sent in part once the encryption has taken its first
+byte, whether the network has or not, and no Close can follow then (`WIR-12`). `status` tells the holder why. When
 the clock is set forward, the tunnels of a pass that has expired by it end within `clock_poll`.
 
 `check-config` and `serve` refuse a `keepalive_idle` or `keepalive_interval` above 32767 seconds and more than 127
@@ -262,6 +269,7 @@ answers. It says nothing about the relay's state, and not that a tunnel can be o
 | `tls` | `ok` | the new pair is unusable, or the certificate has expired |
 | `lnd` | `verified` | the node does not answer, or is another one. `makes no invoices`: it answers, but made none when a buyer last asked. Each such failure pauses the sales for up to `settlement_poll`, and the next invoice that it makes clears this |
 | `sales` | `open`, or `off` as configured | `paused` until the parts above are good; `full` while there is no room for another pass: see [Configuration](#configuration) |
+| `dials` | `ok` | `waiting until` a Unix time: the relay has started with a ledger, and nothing is dialed for one pacing window (`DST-3`). It is ready and sells meanwhile, and tunnels are refused with `pace` |
 | `copies` | `ok` | `backup_dir` could not be written: until it can, no buyer is shown a new invoice |
 | `missing_invoices` | `0` | see [Payments that need a decision](#payments-that-need-a-decision); it can stay above `0` for good |
 | `unanswered_quotes` | `0` | open quotes about which the node has said nothing conclusive since the start: see [Backup and restore](#backup-and-restore) |
@@ -460,9 +468,12 @@ Before going back:
 3. Leave `removed.json`, `starts.json` and the `removed-N.json` and `daily-N.json` files where they are. When this program
    runs again, it takes those destinations off the passes once more.
 4. Move `newest.json` out of `backup_dir`. The earlier version leaves it alone and does not keep it up to date, so it
-   would not be the newest state for long. This program writes it anew when it starts.
+   would not be the newest state for long. This program writes it anew when it starts. This step guards a later restore
+   against an outdated copy. No start needs it, so it can be left out where there is no shell to do it with, as in the
+   container: the earlier version does not read the file, and this program finds that the state follows from it.
 
-When you come back to this program, make sure that no `newest.json` from before is in `backup_dir`. It lacks what the
-earlier version sold, and the earlier version does not count its changes, so this program could not notice.
+Once the earlier version has run, restore nothing from a `newest.json` of before, neither for it nor when you come back
+to this program. The copy lacks what the earlier version sold, and that version does not count its changes, so this
+program could not notice. A start on the state directory as the earlier version left it replaces the copy.
 
 A quote decided by hand stays decided in both versions.

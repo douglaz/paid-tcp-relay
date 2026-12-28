@@ -6,6 +6,7 @@ use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
+    time::Duration,
 };
 use tokio::time::Instant;
 
@@ -176,6 +177,10 @@ impl Pace {
         }
         Self { ready, most, budgets: HashMap::new(), addresses: HashMap::new() }
     }
+    /// How long nothing starts yet, whatever is asked for.
+    pub fn waits(&self) -> Duration {
+        self.ready.saturating_duration_since(Instant::now())
+    }
     pub fn prune(&mut self, now: Instant) {
         let old = |at: Instant| now.duration_since(at) >= timing().window;
         self.budgets.retain(|_, dials| {
@@ -218,7 +223,6 @@ impl Pace {
 mod tests {
     use super::*;
     use crate::testing::{Lab, NOW};
-    use std::time::Duration;
 
     #[test]
     fn a_forbidden_address_is_refused_alone_and_beside_an_eligible_one() {

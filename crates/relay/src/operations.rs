@@ -332,10 +332,17 @@ impl<B: Invoices> Relay<B> {
 
     pub fn health_details(&self, tls: &RotatingTls) -> (u16, Value) {
         let inventory = self.inventory_status();
-        let (durable, no_invoices, missing, unanswered, unreadable) = {
+        let (durable, no_invoices, missing, unanswered, unreadable, wait) = {
             let state = held(&self.state);
             let missing = state.records.missing.union(&state.unknown).count();
-            (state.durable, state.no_invoices, missing, state.unanswered(), state.unreadable.len())
+            (
+                state.durable,
+                state.no_invoices,
+                missing,
+                state.unanswered(),
+                state.unreadable.len(),
+                state.pace.waits(),
+            )
         };
         let node = match *self.node.borrow() {
             NodeState::WrongNode => "wrong node",
@@ -375,6 +382,11 @@ impl<B: Invoices> Relay<B> {
                 _ => "ok",
             },
             "copies": copies,
+            "dials": match wait {
+                Duration::ZERO => "ok".into(),
+                // Rounded up, so that a dial at that second is not refused for this.
+                _ => format!("waiting until {}", self.now() + wait.as_secs() + 2),
+            },
             "inventory": inventory.message(self.limits.inventory_warning),
             "interfaces": if interfaces { "ok" } else { "unavailable" },
             "resolver": match *self.operations.resolver_status.borrow() {
@@ -746,7 +758,7 @@ mod tests {
         let wanted = json!({
             "ready": true, "ledger": "ok", "copies": "failed", "inventory": "expires within 14 days",
             "interfaces": "ok", "resolver": "pending", "lnd": "unavailable", "missing_invoices": 2,
-            "unanswered_quotes": 0, "unreadable_quotes": 0, "sales": "paused", "tls": "ok",
+            "dials": "ok", "unanswered_quotes": 0, "unreadable_quotes": 0, "sales": "paused", "tls": "ok",
         });
         assert_eq!((code, &report), (200, &wanted));
 
@@ -777,6 +789,21 @@ mod tests {
             let (code, report) = relay.health_details(&tls);
             assert_eq!((code, &report["resolver"]), (200, &json!(wanted)));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_start_with_a_ledger_the_report_says_until_when_dials_wait() {
+        let lab = Lab::new();
+        let tls = RotatingTls::new(&lab.config.tls, &lab.config.url, Some(&lab.world.trust)).unwrap();
+        drop(lab.relay(Node::default()));
+        let relay = lab.relay(Node::default());
+        let window = crate::timing::timing().window;
+        let (code, report) = relay.health_details(&tls);
+        let (_, until) = report["dials"].as_str().unwrap().split_once("waiting until ").unwrap();
+        let late = until.parse::<u64>().unwrap() - (NOW + window.as_secs());
+        assert!(code == 200 && (1..=2).contains(&late), "{report}");
+        tokio::time::advance(window).await;
+        assert_eq!(relay.health_details(&tls).1["dials"], "ok");
     }
 
     #[test]

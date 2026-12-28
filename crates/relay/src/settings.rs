@@ -49,7 +49,8 @@ fn pass_expiry() -> u64 {
 
 impl Settings {
     pub fn check(&self, limits: &Limits) -> Result<(), String> {
-        // `serve` goes on without the copies and reports them, because they may come back.
+        // `serve` makes this check too, and does not start without the directory. A copy that fails after that is
+        // reported, and the relay goes on.
         ledger::private_dir(&self.backup_dir).map_err(|()| "backup_dir must be an owner-only directory")?;
         self.invoice_client(limits).map(drop)
     }
