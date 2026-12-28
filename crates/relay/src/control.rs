@@ -167,14 +167,15 @@ impl<B: Invoices> Relay<B> {
             let state = held(&self.state);
             let pass =
                 state.records.passes.get(key).filter(|p| state.durable && p.active(self.now())).ok_or(())?;
-            if state.is_removed(key, host) {
+            let (removed, blocked) = (state.is_removed(key, host), state.records.blocked.contains(host));
+            if !removed && !blocked && pass.hosts.contains(host) {
+                return recorded;
+            }
+            if !self.usage.record(key) || removed {
                 return Err(());
             }
-            if state.records.blocked.contains(host) {
+            if blocked {
                 return refuse(Refusal::Address);
-            }
-            if pass.hosts.contains(host) {
-                return recorded;
             }
             if pass.hosts.len() >= timing().max_destinations {
                 return Err(());

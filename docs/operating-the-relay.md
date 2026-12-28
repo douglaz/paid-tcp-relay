@@ -210,6 +210,12 @@ those requests at 32, 4 and 12 by default. The visitor limit fits within the net
 within the total. A full share gives the client HTTP 403 with `{"status":"refused"}`. The relay waits for
 requests in hand on stop. Include the control places when budgeting sockets for the relay.
 
+Each active pass can try to add destinations `record_attempts_per_pass` times per `record_window`, 32 times
+per minute by default. The relay counts attempts before it knows their result. An already recorded host
+can be confirmed without using a place in the window. When the window is full, the relay answers further
+attempts with HTTP 403 and `{"status":"refused"}`. The count stays in memory for that pass's current
+window and carries no visitor address or destination.
+
 Two rules keep a tunnel for each active pass. Both count paid passes only: an unpaid quote holds no place.
 
 - **At `active_passes` the sales pause.** A new key is answered `sales-paused` then, and also while no tunnel is left

@@ -22,6 +22,7 @@ pub struct Usage {
     pub answering: watch::Sender<usize>,
     visitors: Mutex<Counts>,
     purchases: Mutex<Counts>,
+    records: Mutex<Windows<String>>,
     window_opened: Notify,
     guests: Arc<Mutex<Places>>,
     requests: Arc<Mutex<Places>>,
@@ -45,6 +46,7 @@ impl Usage {
             answering: watch::channel(0).0,
             visitors: counts(limits.visitor_window, limits.visitor_connections),
             purchases: counts(limits.purchase_window, limits.visitor_purchases),
+            records: Mutex::new(Windows::new(limits.record_window, usize::MAX)),
             window_opened: Notify::new(),
             guests: Arc::default(),
             requests: Arc::default(),
@@ -120,6 +122,21 @@ impl Usage {
         self.charge(&self.purchases, address, Some(share))
     }
 
+    /// Counts an attempt by an active pass before its result is known.
+    pub fn record(&self, key: &str) -> bool {
+        let mut records = held(&self.records);
+        let (key, now, before) = (key.to_owned(), Instant::now(), records.deadline());
+        let share = Share { most: self.limits.record_attempts_per_pass, others: 0 };
+        if !records.room(key.clone(), share, now) {
+            return false;
+        }
+        records.count(key, now);
+        if before != records.deadline() {
+            self.window_opened.notify_one();
+        }
+        true
+    }
+
     fn charge(&self, counts: &Mutex<Counts>, address: IpAddr, of_network: Option<Share>) -> bool {
         let mut counts = held(counts);
         let before = counts.deadline();
@@ -138,6 +155,11 @@ impl Usage {
     pub async fn expire(&self) {
         loop {
             let now = Instant::now();
+            let record_deadline = {
+                let mut records = held(&self.records);
+                records.prune(now);
+                records.deadline()
+            };
             let next = [&self.visitors, &self.purchases]
                 .into_iter()
                 .filter_map(|counts| {
@@ -146,6 +168,7 @@ impl Usage {
                     counts.networks.prune(now);
                     counts.deadline()
                 })
+                .chain(record_deadline)
                 .min();
             if let Some(deadline) = next {
                 tokio::select! {
@@ -326,7 +349,7 @@ struct Windows<K> {
     counts: HashMap<Option<K>, usize>,
     expires: VecDeque<(Instant, Option<K>)>,
 }
-impl<K: Copy + Eq + Hash> Windows<K> {
+impl<K: Clone + Eq + Hash> Windows<K> {
     fn new(length: Duration, entries: usize) -> Self {
         Self { length, entries, counts: HashMap::new(), expires: VecDeque::new() }
     }
@@ -342,7 +365,7 @@ impl<K: Copy + Eq + Hash> Windows<K> {
     }
 
     fn place(&self, key: K) -> Option<K> {
-        let own = self.counts.contains_key(&Some(key)) || self.counts.len() < self.entries;
+        let own = self.counts.len() < self.entries || self.counts.contains_key(&Some(key.clone()));
         own.then_some(key)
     }
 
@@ -356,7 +379,7 @@ impl<K: Copy + Eq + Hash> Windows<K> {
 
     fn count(&mut self, key: K, now: Instant) {
         let place = self.place(key);
-        *self.counts.entry(place).or_insert_with(|| {
+        *self.counts.entry(place.clone()).or_insert_with(|| {
             self.expires.push_back((now + self.length, place));
             0
         }) += 1;

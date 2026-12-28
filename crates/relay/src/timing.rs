@@ -88,6 +88,9 @@ pub struct Limits {
     pub purchase_window: Duration,
     pub visitor_entries: usize,
     pub lookups_per_pass: usize,
+    pub record_attempts_per_pass: usize,
+    #[serde(deserialize_with = "duration")]
+    pub record_window: Duration,
     pub paced_destinations: usize,
     pub message_max_bytes: usize,
     pub message_min_bytes: usize,
