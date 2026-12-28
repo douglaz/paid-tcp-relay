@@ -64,7 +64,7 @@ pub type Book = HashMap<String, Pass>;
 pub type Removed = BTreeMap<String, BTreeSet<String>>;
 
 /// What the files of the ledger hold. Each part is shared with whoever writes it or a copy of it.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Records {
     pub passes: Arc<Book>,
     /// What the operator refuses to every pass.
@@ -107,6 +107,16 @@ pub struct Tidied {
 }
 
 impl Records {
+    /// A stored removal wins even when the pass still lists the host.
+    pub fn exclude_removed(&mut self) {
+        let book = Arc::make_mut(&mut self.passes);
+        for (key, hosts) in self.removed.iter() {
+            if let Some(pass) = book.get_mut(key) {
+                pass.hosts.retain(|host| !hosts.contains(host));
+            }
+        }
+    }
+
     /// Reads the files of the ledger, and names what is wrong with them.
     pub fn read(dir: &Path) -> Result<Self, String> {
         fn part<T: serde::de::DeserializeOwned + Default>(dir: &Path, name: &str) -> Result<T, String> {
@@ -372,7 +382,8 @@ pub fn check(config: &Settings) -> Result<(), String> {
 }
 
 pub const LOST: &str = "the state directory is not the one that newest.json was made from, or is older, or lacks \
-                        records that a copy may still hold: restore the copy";
+                        records that a copy may still hold: see Backup and restore in docs/operating-the-relay.md \
+                        for newest.json and the numbered and daily copies";
 
 /// Whether the state does not follow from `newest.json`, or records are missing here that a kept copy holds or
 /// may hold. Starting would forget them, and the next copies would replace the good ones. The relay never takes
@@ -535,6 +546,9 @@ mod tests {
                 }
             }
             assert_eq!(lost(&lab.config.paid), Ok(!starts), "case {number}");
+            if number == 0 {
+                assert!(check(&lab.config.paid).unwrap_err().contains("numbered and daily copies"));
+            }
             let crate::config::Config { url, paid, limits, .. } = &lab.config;
             let relay = crate::relay::Relay::load(url, paid, limits, lab.world.machine(), Node::default());
             assert_eq!(relay.is_ok(), starts, "case {number}");

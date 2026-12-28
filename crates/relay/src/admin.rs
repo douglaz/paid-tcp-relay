@@ -162,9 +162,10 @@ impl<B: Invoices> Relay<B> {
     /// What to say of a change that did not get onto the disk.
     fn unstored(&self) -> Failed {
         let state = held(&self.state);
-        let message = match (state.durable, state.writing) {
-            (false, _) => "the ledger is unavailable until a restart",
-            (_, Some(_)) => SLOW,
+        let message = match (state.durable, state.ledger_mismatch, state.writing) {
+            (_, true, _) => "the ledger on disk differs from memory: check state_dir before restarting",
+            (false, _, _) => "the ledger is unavailable: check state_dir",
+            (_, _, Some(_)) => SLOW,
             _ => FAILED,
         };
         failed(Why::Unstored, message)

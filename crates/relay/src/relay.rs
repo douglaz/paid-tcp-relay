@@ -44,11 +44,15 @@ pub struct State {
     pub records: Records,
     /// Cleared when a write may not survive a crash. Nothing is served from a ledger in doubt.
     pub durable: bool,
+    /// A recovery comparison found different records or starts on disk.
+    pub ledger_mismatch: bool,
     /// The starts behind this state. The last one is this process, with the number of the last change.
     pub starts: Vec<ledger::Start>,
     /// The number that `starts.json` holds. It is behind only after a change whose number could not be written,
     /// and until it is, no copy is made.
     pub numbered: u64,
+    /// The starts last read from disk or written there by this process.
+    stored_starts: Vec<ledger::Start>,
     /// Keys a new invoice is being made for.
     pub issuing: BTreeSet<String>,
     /// Payment hashes of quotes the node has no record of, as of its last answer.
@@ -238,18 +242,28 @@ fn write(state: &Mutex<State>, dir: &Path, directory: &File, edit: Edit, trim: b
 
 /// Makes `starts.json` say how far the stored state is.
 fn store_number(state: &Mutex<State>, dir: &Path, directory: &File) -> Result<(), ()> {
-    let (starts, number) = {
+    let starts = {
         let state = held(state);
         if !state.durable || state.numbered == state.number() {
             return state.durable.then_some(()).ok_or(());
         }
-        (state.starts.clone(), state.number())
+        state.starts.clone()
     };
+    write_number(state, dir, directory, starts)
+}
+
+fn write_number(
+    state: &Mutex<State>,
+    dir: &Path,
+    directory: &File,
+    starts: Vec<ledger::Start>,
+) -> Result<(), ()> {
     ledger::replace(dir, ledger::STARTS, &starts)?;
     let durable = directory.sync_all().is_ok();
     let mut state = held(state);
     state.durable &= durable;
-    state.numbered = number;
+    state.numbered = starts.last().map_or(0, |start| start.number);
+    state.stored_starts = starts;
     durable.then_some(()).ok_or(())
 }
 
@@ -303,18 +317,14 @@ impl<B: Invoices> Relay<B> {
         }
         let restart = dir.join("passes.json").try_exists().map_err(|_| ())?;
         let mut records = Records::read(dir).map_err(|_| ())?;
-        let mut starts = ledger::starts(dir)?;
+        let stored_starts = ledger::starts(dir)?;
+        let mut starts = stored_starts.clone();
         ledger::start(&mut starts)?;
         // A removal stands even if the pass still lists the host, as it does after a stop between the
         // two writes.
-        let book = Arc::make_mut(&mut records.passes);
-        for (key, hosts) in records.removed.iter() {
-            if let Some(pass) = book.get_mut(key) {
-                pass.hosts.retain(|host| !hosts.contains(host));
-            }
-        }
+        records.exclude_removed();
         if !restart {
-            ledger::replace(dir, "passes.json", book)?;
+            ledger::replace(dir, "passes.json", &records.passes)?;
             directory.sync_all().map_err(|_| ())?;
         }
         let operations = Operations::default();
@@ -328,8 +338,10 @@ impl<B: Invoices> Relay<B> {
             state: Arc::new(Mutex::new(State {
                 records,
                 durable: true,
+                ledger_mismatch: false,
                 starts,
                 numbered: 0,
+                stored_starts,
                 issuing: BTreeSet::new(),
                 unknown: BTreeSet::new(),
                 unreadable: BTreeSet::new(),
@@ -378,6 +390,44 @@ impl<B: Invoices> Relay<B> {
             result
         });
         timeout_at(writer.until, written).await.map_err(|_| ())?.map_err(|_| ())?
+    }
+
+    /// Checks whether an uncertain write can be made durable. The worker keeps the ledger to itself
+    /// even if the caller stops waiting for the volume.
+    pub async fn recover_ledger_once(&self) {
+        let Ok(turn) = self.writing.clone().try_lock_owned() else { return };
+        let (mut records, stored_starts, starts) = {
+            let state = held(&self.state);
+            if state.durable || state.ledger_mismatch || state.closed {
+                return;
+            }
+            (state.records.clone(), state.stored_starts.clone(), state.starts.clone())
+        };
+        let (dir, directory, state) =
+            (self.config.state_dir.clone(), self.directory.clone(), self.state.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            let probe = ".ledger-probe";
+            ledger::replace(&dir, probe, &true)?;
+            std::fs::remove_file(dir.join(probe)).map_err(|_| ())?;
+            directory.sync_all().map_err(|_| ())?;
+            let mut on_disk = Records::read(&dir).map_err(|_| ())?;
+            records.exclude_removed();
+            on_disk.exclude_removed();
+            if records != on_disk || stored_starts != ledger::starts(&dir)? {
+                held(&state).ledger_mismatch = true;
+                log(format_args!(
+                    "the ledger on disk differs from memory: check state_dir before restarting"
+                ));
+                return Err(());
+            }
+            write_number(&state, &dir, &directory, starts)?;
+            let mut state = held(&state);
+            state.durable = true;
+            state.changes.send_replace(());
+            Ok(())
+        })
+        .await;
     }
 
     /// Ready once the relay ends.

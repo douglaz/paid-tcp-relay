@@ -294,7 +294,7 @@ answers. It says nothing about the relay's state, and not that a tunnel can be o
 
 | Member | Good value | Otherwise |
 |---|---|---|
-| `ledger` | `ok` | `unavailable`: the state could not be written: free the disk and start the relay again. `slow`: a change has been on its way to `state_dir` for longer than `ledger_timeout`: look at the volume |
+| `ledger` | `ok` | `unavailable`: the state may have an unsynced change. Check the volume. `differs from disk`: inspect the ledger and use [Backup and restore](#backup-and-restore) before restarting. `slow`: a change has been on its way to `state_dir` for longer than `ledger_timeout` |
 | `inventory` | `current` | replace the inventory. `cannot be read in time`: look at the volume of `inventory_file` |
 | `interfaces` | `ok` | the machine's addresses cannot be listed: allow `AF_NETLINK` |
 | `resolver` | `ok` | the resolver does not answer, or cannot resolve: no name can be reached, only numeric destinations |
@@ -308,6 +308,9 @@ answers. It says nothing about the relay's state, and not that a tunnel can be o
 | `unreadable_quotes` | `0` | open quotes about which the relay could make nothing of the node's last answer; a count that stays needs a look: see [Payments that need a decision](#payments-that-need-a-decision) |
 
 The node, the resolver, the copies and a slow ledger do not make the relay unready, so watch those members as well.
+After a state write of uncertain durability, the relay checks the volume every `maintenance_poll`. It writes and
+syncs a probe in `state_dir`, checks the records and starts on disk against memory, and syncs the ledger's change
+number before it becomes ready and can resume sales. A difference keeps it unready with sales paused.
 
 A slow volume under `state_dir` holds up no tunnel. Only what needs a change waits for it: a purchase, a record, a
 revocation and the operator's commands. Each waits for `ledger_timeout` and is then refused, while the change goes on
