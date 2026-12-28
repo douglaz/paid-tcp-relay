@@ -184,6 +184,7 @@ pub struct Lnd {
     /// One exchange, with everything it takes.
     patience: Duration,
     invoice_lifetime: Duration,
+    longest_lookup: usize,
 }
 
 impl Lnd {
@@ -224,6 +225,7 @@ impl Lnd {
             macaroon,
             patience: limits.node_timeout,
             invoice_lifetime: limits.invoice_lifetime,
+            longest_lookup: limits.lookup_max_bytes,
         })
     }
 
@@ -255,6 +257,9 @@ impl Lnd {
             }
             let (sender, connection) = h2::client::Builder::new()
                 .max_header_list_size(MAX_MESSAGE as u32)
+                // Otherwise a long answer takes a round trip for each 64 KiB.
+                .initial_window_size(self.longest_lookup as u32)
+                .initial_connection_window_size(self.longest_lookup as u32)
                 .handshake(tls)
                 .await
                 .map_err(|_| Unavailable)?;
@@ -319,10 +324,11 @@ impl Lnd {
         if !trailers_only && (headers.contains_key("grpc-status") || headers.contains_key("grpc-message")) {
             return Err(Unavailable);
         }
+        let most = if method == "LookupInvoice" { self.longest_lookup } else { MAX_MESSAGE };
         let mut bytes = Vec::new();
         while let Some(chunk) = body.data().await {
             let chunk = chunk.map_err(|_| Unavailable)?;
-            if bytes.len() + chunk.len() > MAX_MESSAGE {
+            if bytes.len() + chunk.len() > most {
                 return Err(Unavailable);
             }
             bytes.extend_from_slice(&chunk);
@@ -458,6 +464,8 @@ pub mod tests {
         OtherAmount,
         Unknown,
         Underpaid,
+        /// Settled by a payment in so many parts, each with this many bytes of records.
+        Parts(usize),
         /// Cancelled, but with a trace of a payment.
         CancelledWithDate,
         CancelledWithAmount,
@@ -498,7 +506,8 @@ pub mod tests {
             "/lnrpc.Lightning/LookupInvoice" => {
                 let r_hash = PaymentHash::decode(&data[5..]).unwrap().r_hash;
                 let cancelled = matches!(fault, CancelledWithDate | CancelledWithAmount | Cancelled);
-                frame(InvoiceStatus {
+                let parts = if let Parts(count) = fault { count } else { 0 };
+                let status = InvoiceStatus {
                     value: if fault == OtherAmount { 4999 } else { 5000 },
                     payment_request: text(r_hash[0]) + if fault == OtherText { "x" } else { "" },
                     settle_date: if cancelled { i64::from(fault == CancelledWithDate) } else { paid },
@@ -511,7 +520,11 @@ pub mod tests {
                     amt_paid: 0,
                     state: if cancelled { 2 } else { i32::from(paid != 0) },
                     r_hash,
-                })
+                };
+                // LND's field 22, once for each part.
+                let part = [&[0xb2, 1, 0x80, 25][..], &[7; 3200]].concat();
+                let message = [status.encode_to_vec(), part.repeat(parts)].concat();
+                [&[0][..], &(message.len() as u32).to_be_bytes(), &message].concat().into()
             }
             _ => panic!("{method} is none of the three methods the credential allows"),
         }
@@ -634,6 +647,11 @@ pub mod tests {
         }
         fault(UppercaseIdentity);
         assert_eq!(client.settlement(&hash, 5000, &text).await, Ok(Some(NOW)));
+        // Far more parts than a payer uses, and more than there is room for.
+        for (parts, wanted) in [(966, Ok(Some(NOW))), (1400, Err(InvoiceError::Invalid))] {
+            fault(Parts(parts));
+            assert_eq!(client.settlement(&hash, 5000, &text).await, wanted, "{parts}");
+        }
         for spoiled in [NoIdentity, BadIdentity] {
             fault(spoiled);
             assert_eq!(client.verify().await, Err(Unavailable), "{spoiled:?}");

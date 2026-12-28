@@ -105,7 +105,8 @@ For `/v2/`, after OK application data in both directions MUST be binary WebSocke
 containing raw TCP. Control frames remain permitted and are not TCP payload. A receiver MUST
 discard text data after OK or binary data before OK and terminate the connection. The relay
 and a client whose API permits it use code 1002; a browser application client uses 4002.
-Fragmentation does not change the application message type. Either side closing the WebSocket
+Fragmentation does not change the application message type. The first frame of such a message decides: the relay
+waits for no more of it, and neither its size nor its encoding changes the code. Either side closing the WebSocket
 closes the TCP connection; WIR-12 owns the other termination outcomes.
 
 **WIR-9** A replayed AUTH fails at `WIR-6` step 2, because its challenge is not this
@@ -152,6 +153,18 @@ with 1011 and an empty reason. A client needing write-EOF closes the WebSocket. 
 client Close is answered with its close code when present and an empty Close when absent;
 never transmit the reserved observed values 1005 or 1006.
 
+After OK, every application byte that the relay received before a client's Close MUST still be written to the
+TCP connection, followed by the end of the relay's own direction, so that the destination reads all of it and then
+EOF. Meanwhile the relay reads and discards what the destination still sends, because otherwise the
+TCP connection could be reset and the destination lose what it has not read. The relay MAY give the TCP connection up
+once the destination takes hardly any bytes, or does not end its own direction in reasonable time after the relay's
+EOF. The connection counts against every limit until then, and a policy termination ends it at once.
+
+The answer to the client's Close says that the relay has received everything before that Close. It does not say that the
+destination has received it, or done anything with it, and the relay does not wait for either before
+it answers. A client that has to know asks the destination within the stream, before it closes. A client whose transport
+ends without the answer cannot tell whether the relay received the Close or what came before it.
+
 `PAS-9` says "Under `/v2/`, revocation, retirement and reaching the recorded expiry
 MUST terminate all affected pending and live connections immediately under WIR-12".
 For that policy termination, mark each affected pending or live connection terminal,
@@ -179,7 +192,12 @@ of complete AUTH. If that deadline expires, send the WIR-7 `auth` refusal JSON a
 on expiry send the WIR-7 `dial` refusal JSON and close with 1011 without OK. Cancel a pending
 dial and close a late successful connection without forwarding bytes. These bounds cover
 unauthenticated occupancy and accepted-AUTH pending connection resources respectively; the DNS
-deadline is `DST-5`'s, and there is no additional closing-handshake deadline.
+deadline is `DST-5`'s, and there is no additional closing-handshake deadline: this set gives no figure for how long
+the relay waits after its own Close. After a normal EOF, or a failure of the TCP connection, a client that goes on
+taking bytes MUST get those before the Close and the Close itself, even if that takes long. The relay MAY end the
+transport when such a client takes hardly any bytes for a time, or has been sent everything and does not answer the
+Close in reasonable time. After any other Close it MAY do so sooner, whatever still waits. A policy termination
+ends each of these waits.
 The relay MUST NOT evict a connection merely for having no application payload; this profile
 adds no payload-idle deadline or periodic ping requirement.
 

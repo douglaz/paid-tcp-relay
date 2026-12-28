@@ -94,8 +94,10 @@ async fn sales_stop_without_touching_what_was_bought() {
         ),
     ] {
         stop();
+        relay.read_inventory().await;
         assert_eq!(reason(relay.purchase(&keys[1], true, VISITOR).await), "sales-paused");
         start();
+        relay.read_inventory().await;
     }
     relay.invoice_result::<()>(Err(InvoiceError::Unavailable)).unwrap_err();
     assert_eq!(reason(relay.purchase(&keys[1], true, VISITOR).await), "sales-paused");

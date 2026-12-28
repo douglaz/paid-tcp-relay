@@ -5,7 +5,8 @@
 use crate::{
     auth::{self, Refusal, event_id, public_key},
     ledger::Pass,
-    policy::{Cidr, Pace, REFUSED_V4, REFUSED_V6},
+    operations::LastInventory,
+    policy::{Cidr, Inventory, Pace, REFUSED_V4, REFUSED_V6},
     relay::{Relay, State, held},
     settings::Settings,
     testing::{
@@ -310,7 +311,10 @@ fn addresses() {
     let mut judge = |site: &Site, settings: &Settings, port: u16, answers: &[IpAddr]| {
         let sockets: Vec<_> = answers.iter().map(|ip| SocketAddr::new(*ip, port)).collect();
         let decided = match settings.covers(port) {
-            true => settings.admit(&sockets, site.interfaces.clone(), NOW).map(|to| to.ip()),
+            true => {
+                let inventory = Inventory::load(&settings.inventory_file).ok();
+                settings.admit(&sockets, inventory.as_ref(), site.interfaces.clone(), NOW).map(|to| to.ip())
+            }
             false => Err(Refusal::Port),
         };
         // Every refusal is `address` on a connection.
@@ -846,8 +850,9 @@ impl Scene {
     }
 
     /// Makes it so in a running relay.
-    fn set(&self, state: &Mutex<State>, settings: &Settings) {
+    fn set(&self, state: &Mutex<State>, settings: &Settings, inventory: &LastInventory) {
         self.site.write(settings);
+        inventory.keep(Instant::now(), Inventory::load(&settings.inventory_file));
         let mut state = held(state);
         let hosts = self.hosts.iter().map(|host| host.to_string()).collect();
         let pass = Pass { expires: self.expires, revoked: self.revoked, hosts, ..Pass::default() };
@@ -914,14 +919,15 @@ const FAULTS: [Fault; 34] = [
 /// Runs one connection over memory, and says what the client and the destination saw.
 async fn connect(lab: &Lab, relay: &mut Relay<Node>, scene: &Scene, up: Outside) -> String {
     let (before, after, looks) = (scene.site.interfaces.clone(), scene.afterwards(), AtomicUsize::new(0));
-    scene.set(&relay.state, &relay.config);
     let (state, settings, late) = (relay.state.clone(), relay.config.clone(), scene.late.is_some());
+    let inventory = relay.operations.inventory.clone();
+    scene.set(&state, &settings, &inventory);
     // The relay looks at its interfaces for check 5 and again right before the dial.
     relay.machine.interfaces = Box::new(move || match looks.fetch_add(1, Relaxed) {
         0 => before.clone(),
         _ => {
             if late {
-                after.set(&state, &settings);
+                after.set(&state, &settings, &inventory);
             }
             after.site.interfaces.clone()
         }

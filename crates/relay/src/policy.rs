@@ -6,6 +6,7 @@ use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
+    time::Duration,
 };
 use tokio::time::Instant;
 
@@ -100,13 +101,12 @@ pub fn canonical(host: &str) -> bool {
 }
 
 impl Inventory {
-    pub fn load(path: &Path) -> Result<Self, Refusal> {
-        let inv: Self =
-            std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or(Refusal::Address)?;
-        if inv.own.is_empty() || inv.environment.is_empty() {
-            return Err(Refusal::Address);
-        }
-        Ok(inv)
+    /// An error if the file cannot be read or is not complete.
+    pub fn load(path: &Path) -> Result<Self, ()> {
+        let bytes = std::fs::read(path).map_err(|_| ())?;
+        let inventory: Self = serde_json::from_slice(&bytes).map_err(|_| ())?;
+        let complete = !inventory.own.is_empty() && !inventory.environment.is_empty();
+        complete.then_some(inventory).ok_or(())
     }
 
     /// Whether this is an address of the relay's own or of the environment it runs in.
@@ -129,15 +129,16 @@ const METADATA_ENDPOINTS: [IpAddr; 6] = [
 
 impl Settings {
     /// The address to dial out of a destination's answers (`DST-4`, `DST-5`): the first IPv4 one, if not
-    /// one of them all is forbidden. `interfaces` are the addresses on this machine now, and without them
-    /// nothing is dialed.
+    /// one of them all is forbidden. `interfaces` are the addresses on this machine now. Without them, or without an
+    /// inventory, nothing is dialed.
     pub fn admit(
         &self,
         answers: &[SocketAddr],
+        inventory: Option<&Inventory>,
         interfaces: Option<Vec<IpAddr>>,
         now: u64,
     ) -> Result<SocketAddr, Refusal> {
-        let inventory = Inventory::load(&self.inventory_file)?;
+        let inventory = inventory.ok_or(Refusal::Address)?;
         let interfaces = interfaces.ok_or(Refusal::Address)?;
         let node = |ip| ip == IpAddr::V4(self.lnd_host) || self.lnd_service_range.contains(ip);
         let metadata = |ip| {
@@ -175,6 +176,10 @@ impl Pace {
             ready += timing().window.max(timing().min_spacing)
         }
         Self { ready, most, budgets: HashMap::new(), addresses: HashMap::new() }
+    }
+    /// How long nothing starts yet, whatever is asked for.
+    pub fn waits(&self) -> Duration {
+        self.ready.saturating_duration_since(Instant::now())
     }
     pub fn prune(&mut self, now: Instant) {
         let old = |at: Instant| now.duration_since(at) >= timing().window;
@@ -218,7 +223,6 @@ impl Pace {
 mod tests {
     use super::*;
     use crate::testing::{Lab, NOW};
-    use std::time::Duration;
 
     #[test]
     fn a_forbidden_address_is_refused_alone_and_beside_an_eligible_one() {
@@ -232,7 +236,10 @@ mod tests {
         let settings = &lab.config.paid;
         let at = |ip: &str| SocketAddr::new(ip.parse().unwrap(), 22);
         let interfaces: Vec<IpAddr> = ["11.96.0.1", "::ffff:11.96.0.2"].map(|ip| ip.parse().unwrap()).into();
-        let admit = |answers: &[SocketAddr]| settings.admit(answers, Some(interfaces.clone()), NOW);
+        let inventory = || Inventory::load(&settings.inventory_file).ok();
+        let admit = |answers: &[SocketAddr]| {
+            settings.admit(answers, inventory().as_ref(), Some(interfaces.clone()), NOW)
+        };
 
         let (eligible, eligible_v6) = (at("11.93.74.8"), at("2001:4860::1"));
         assert_eq!(admit(&[eligible]), Ok(eligible));
@@ -255,8 +262,10 @@ mod tests {
         assert_eq!(admit(&[eligible_v6]), Err(Refusal::Family));
         assert_eq!(admit(&[]), Err(Refusal::Address));
         // Nothing is known to be safe without the machine's own addresses or a current inventory.
-        assert_eq!(settings.admit(&[eligible], None, NOW), Err(Refusal::Address));
-        assert_eq!(settings.admit(&[eligible], Some(vec![]), 1_900_000_000), Err(Refusal::Address));
+        let current = inventory();
+        assert_eq!(settings.admit(&[eligible], current.as_ref(), None, NOW), Err(Refusal::Address));
+        let late = settings.admit(&[eligible], current.as_ref(), Some(vec![]), 1_900_000_000);
+        assert_eq!(late, Err(Refusal::Address));
         for text in [r#"{"valid_until": 1900000000, "own": [], "environment": ["9.9.9.0/24"]}"#, "{"] {
             std::fs::write(&settings.inventory_file, text).unwrap();
             assert_eq!(admit(&[eligible]), Err(Refusal::Address), "{text}");

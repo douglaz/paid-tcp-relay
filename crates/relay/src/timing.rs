@@ -60,6 +60,7 @@ pub struct Limits {
     pub lapse_interval: Duration,
     #[serde(deserialize_with = "duration")]
     pub answer_reuse: Duration,
+    pub lookup_max_bytes: usize,
     pub total_connections: usize,
     pub unauthenticated_connections: usize,
     pub unauthenticated_per_visitor: usize,
@@ -161,6 +162,17 @@ impl Limits {
                         and that below total_connections"
                 .into());
         }
+        // Linux refuses more, and no connection could be served then. The last is the largest window of HTTP/2.
+        for (name, chosen, most, unit) in [
+            ("keepalive_idle", limits.keepalive_idle.as_secs(), 32767, "s"),
+            ("keepalive_interval", limits.keepalive_interval.as_secs(), 32767, "s"),
+            ("keepalive_probes", limits.keepalive_probes.into(), 127, ""),
+            ("lookup_max_bytes", limits.lookup_max_bytes as u64, 2_147_483_647, ""),
+        ] {
+            if chosen > most {
+                return Err(format!("limits.{name} must be at most {most}{unit}"));
+            }
+        }
         // A default gives way to what the operator chose, and a choice does not.
         if limits.pending_reserve >= limits.max_pending {
             if reserve_chosen {
@@ -188,6 +200,12 @@ impl Limits {
             ));
         }
         Ok(limits)
+    }
+
+    /// How old the last inventory that was read may be. One round that is late is no reason to stop the sales. After
+    /// the third the relay cannot know any more what the operator has put there. A dial reads it anew.
+    pub fn inventory_age(&self) -> Duration {
+        3 * self.maintenance_poll
     }
 
     /// How many tunnels can be open at once. The rest of the connections is for those that have not reached OK,
@@ -268,6 +286,10 @@ mod tests {
             ("active_passes = 129", "limits.active_passes must be at most 128"),
             ("total_connections = 40\nfirst_tunnels = 8", "limits.first_tunnels must be below 8"),
             ("max_pending = 256\npending_reserve = 256", "limits.pending_reserve must be below"),
+            ("keepalive_idle = \"32768s\"", "limits.keepalive_idle must be at most 32767s"),
+            ("keepalive_interval = \"10h\"", "limits.keepalive_interval must be at most 32767s"),
+            ("keepalive_probes = 128", "limits.keepalive_probes must be at most 127"),
+            ("lookup_max_bytes = 2147483648", "limits.lookup_max_bytes must be at most 2147483647"),
         ] {
             let error = with(text).err().unwrap();
             assert!(error.contains(wanted), "{text}: {error}");

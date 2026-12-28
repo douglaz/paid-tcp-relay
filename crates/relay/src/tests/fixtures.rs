@@ -170,12 +170,13 @@ async fn opened(ok: Value, failed: Value) {
 async fn addresses(fixture: &Value) {
     let lab = Lab::new();
     let settings = &lab.config.paid;
+    let inventory = crate::policy::Inventory::load(&settings.inventory_file).unwrap();
     assert_eq!(fixture["reason"], Refusal::Address.reason());
     for address in fixture["addresses"].as_array().unwrap() {
         let address = (address.as_str().unwrap().parse::<std::net::IpAddr>().unwrap(), 22).into();
         let eligible = "8.8.8.8:22".parse().unwrap();
         for answers in [vec![address], vec![eligible, address]] {
-            let admitted = settings.admit(&answers, Some(vec![]), crate::testing::NOW);
+            let admitted = settings.admit(&answers, Some(&inventory), Some(vec![]), crate::testing::NOW);
             assert_eq!(admitted, Err(Refusal::Address), "{address}");
         }
     }

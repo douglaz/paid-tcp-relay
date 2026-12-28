@@ -17,6 +17,8 @@ node_questions = 25                 # exchanges with it per second, for whatever
 node_at_once = 4                    # how many quotes a round asks about at a time
 lapse_interval = "1s"               # quotes that a round finds ended unpaid are stored together, this often
 answer_reuse = "1s"                 # how long its word that an invoice is still open is not asked for again
+lookup_max_bytes = 4194304          # its answer about one invoice, which lists each part of the payment with the
+                                    # payer's records; LND sends 16 parts at most unless told otherwise
 
 # Connections
 total_connections = 160             # tunnels get what the next limit leaves of these
@@ -52,17 +54,20 @@ message_max_bytes = 65536           # one data message from a client
 message_min_bytes = 64              # what a smaller frame, such as a ping, costs of the two rates below
 session_bytes_per_second = 524288   # one connection, both directions together, published in the offer
 total_bytes_per_second = 8388608
-write_stall = "60s"                 # a write that makes no progress for this long ends the tunnel
-send_timeout = "10s"                # one handshake frame, refusal or answer of /pass; a Close and the client's
-                                    # answer to it
+write_stall = "60s"                 # a write that makes no progress for this long ends the tunnel; also how
+                                    # long one side may stay when the other has ended and it has been sent everything
+send_timeout = "10s"                # one handshake frame, refusal or answer of /pass; the Close of a refusal, of a
+                                    # violation or of a pass that ends, and the client's answer to it
 clock_poll = "2s"                   # how soon a clock that was set forward ends an expired pass
-keepalive_idle = "90s"              # TCP keepalive on both sides of a tunnel
+keepalive_idle = "90s"              # TCP keepalive on both sides of a tunnel; the system takes at most 32767s here
+                                    # and for the interval, and 127 probes
 keepalive_interval = "15s"
 keepalive_probes = 6
 
 # Upkeep
 resolver_poll = "1m"                # how often readiness asks whether the resolver answers
-maintenance_poll = "5s"             # how often the certificate and the inventory are read again
+maintenance_poll = "5s"             # how often the certificate and the inventory are read again; an inventory
+                                    # that was read three times as long ago counts as none
 tidy_interval = "10m"               # how often old records are looked through
 ended_hosts = "7d"                  # how long after its expiry a pass that ended keeps its destinations; the
                                     # newest block of the Lightning node has to be that late, too

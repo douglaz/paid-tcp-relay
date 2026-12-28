@@ -201,6 +201,8 @@ impl Lab {
         config.paid.readiness_listen = (Ipv4Addr::LOCALHOST, 0).into();
         // A test changes the node's answer and asks again at once.
         config.limits.answer_reuse = Duration::ZERO;
+        // Many a test moves the clock past everything, and nobody reads the inventory again meanwhile.
+        config.limits.maintenance_poll = Duration::from_secs(86400);
         let world = World {
             now: Arc::new(NOW.into()),
             interfaces: Arc::new(Mutex::new(Some(vec!["8.8.4.4".parse().unwrap()]))),

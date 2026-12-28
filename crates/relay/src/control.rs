@@ -182,7 +182,7 @@ impl<B: Invoices> Relay<B> {
         }
         let checked = async {
             let answers = self.lookup(key, host, 1).await?;
-            self.eligible(&answers).map(|_| answers)
+            self.eligible(&answers).await.map(|_| answers)
         };
         let answers = match checked.await {
             Ok(answers) => answers,

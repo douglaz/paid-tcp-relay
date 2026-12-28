@@ -6,6 +6,7 @@ use crate::{
     auth::Refusal,
     limits::Usage,
     lnd::tests::{Fault, at, peer},
+    net::Io,
     operations::RotatingTls,
     relay::held,
     testing::{
@@ -16,16 +17,23 @@ use crate::{
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{cell::Cell, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpSocket, TcpStream},
     time::{Instant, advance},
 };
-use tokio_tungstenite::tungstenite::{
-    Message,
-    protocol::frame::{
-        Frame,
-        coding::{Data, OpCode},
+use tokio_tungstenite::{
+    WebSocketStream, client_async,
+    tungstenite::{
+        Message,
+        protocol::{
+            CloseFrame,
+            frame::{
+                Frame,
+                coding::{Data, OpCode},
+            },
+        },
     },
 };
 
@@ -679,4 +687,275 @@ async fn a_state_volume_that_hangs_holds_up_no_tunnel() {
         assert_eq!(relay.health_details(&tls).1["ledger"], "ok");
     };
     tokio::join!(relay.tunnel(server, HOST, "22", places(&relay)), client);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_that_hangs_holds_up_no_tunnel_and_an_old_inventory_starts_no_dial() {
+    let holder = Signer::new(1);
+    for inventory_hangs in [true, false] {
+        let mut lab = Lab::new();
+        let poll = Duration::from_secs(5);
+        lab.config.limits.maintenance_poll = poll;
+        let tls = RotatingTls::new(&lab.config.tls, &lab.config.url, Some(&lab.world.trust)).unwrap();
+        *lab.world.outside.lock().unwrap() = crate::testing::echo().await;
+        let relay = lab.relay(Node::default());
+        relay.update(&holder.public(), |_, _| Ok(pass(&[HOST]))).await.unwrap();
+        let shown = || relay.health_details(&tls).1["inventory"].take();
+        let reads = async |wanted: &str| {
+            while shown() != wanted {
+                tokio::task::yield_now().await;
+            }
+        };
+        let (server, mut client) = sockets(&lab.config, 4096).await;
+        let work = async {
+            authorize(&mut client, &holder, HOST, 22).await;
+            assert_eq!(next(&mut client).await, Ok(json!({"ok": true})));
+            // Opening this for reading waits until somebody writes.
+            let path = if inventory_hangs { &lab.config.paid.inventory_file } else { &lab.config.tls.cert };
+            std::fs::remove_file(path).unwrap();
+            nix::unistd::mkfifo(path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            let (release, released) = std::sync::mpsc::channel();
+            let pipe = path.clone();
+            let writer = std::thread::spawn(move || {
+                let _ = released.recv_timeout(Duration::from_secs(10));
+                // Whoever reads it now gets nothing, and the next one finds no file. Opened both ways, it waits for
+                // nobody.
+                let both = std::fs::File::options().read(true).write(true).open(&pipe);
+                std::fs::remove_file(pipe).unwrap();
+                drop(both.unwrap());
+            });
+            for _ in 0..3 {
+                advance(poll).await;
+                client.send(Message::binary(b"on".to_vec())).await.unwrap();
+                assert_eq!(client.next().await.unwrap().unwrap(), Message::binary(b"on".to_vec()));
+            }
+            assert!(!writer.is_finished(), "the relay waited for the file");
+            *lab.world.outside.lock().unwrap() = Outside::Refused;
+            reads(if inventory_hangs { "cannot be read in time" } else { "current" }).await;
+            // The clock stands still while a thread waits for the file.
+            let clock = async {
+                loop {
+                    for _ in 0..100 {
+                        tokio::task::yield_now().await;
+                    }
+                    advance(timing().dns_timeout / 10).await;
+                }
+            };
+            let dial = tokio::select! {
+                dial = attempt(&relay, &lab.config, &holder, HOST, 22) => dial,
+                () = clock, if inventory_hangs => unreachable!(),
+            };
+            assert_eq!(dial.0, if inventory_hangs { "address" } else { "dial" });
+            release.send(()).unwrap();
+            writer.join().unwrap();
+            // One that the operator puts there counts after the next round.
+            for (until, wanted) in [(NOW, "expired"), (NOW + 90 * 86400, "current")] {
+                lab.inventory(until);
+                advance(poll).await;
+                reads(wanted).await;
+            }
+            assert_eq!(attempt(&relay, &lab.config, &holder, HOST, 22).await.0, "dial");
+            // A dial waits for no round.
+            advance(timing().min_spacing).await;
+            lab.inventory(NOW);
+            assert_eq!(attempt(&relay, &lab.config, &holder, HOST, 22).await.0, "address");
+        };
+        tokio::select! {
+            _ = relay.refresh(&tls) => {}
+            _ = relay.tunnel(server, HOST, "22", places(&relay)) => panic!("the tunnel ended"),
+            _ = work => {}
+        }
+    }
+}
+
+type Client = WebSocketStream<Box<dyn Io>>;
+
+/// A tunnel through a relay on loopback, and the destination's end of it. Neither end has much room for what it does
+/// not read.
+async fn through<'a>(lab: &'a Lab, holder: &Signer) -> (Served<'a>, Client, TcpStream) {
+    let (listener, outside) = destination().await;
+    socket2::SockRef::from(&listener).set_recv_buffer_size(4096).unwrap();
+    *lab.world.outside.lock().unwrap() = outside;
+    lab.relay(Node::default()).update(&holder.public(), |_, _| Ok(pass(&[HOST]))).await.unwrap();
+    let served = lab.serve().await;
+    // The ledger is that of a restart, so nothing is dialed for a window.
+    advance(timing().window + Duration::from_secs(1)).await;
+    let near = TcpSocket::new_v4().unwrap();
+    near.set_recv_buffer_size(4096).unwrap();
+    let tls = served.tls_over(near.connect(served.address).await.unwrap()).await;
+    let mut ws = client_async(format!("{URL}v2/tcp/{HOST}/22"), tls).await.unwrap().0;
+    authorize(&mut ws, holder, HOST, 22).await;
+    assert_eq!(next(&mut ws).await, Ok(json!({"ok": true})));
+    (served, ws, listener.accept().await.unwrap().0)
+}
+
+fn numbered(bytes: usize) -> Vec<u8> {
+    (0..bytes).map(|n| (n % 251) as u8).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_came_before_a_close_reaches_a_destination_that_goes_on_reading() {
+    let (_clock, lab, holder, sent) = (StoppedClock::new(), Lab::new(), Signer::new(1), numbered(60_000));
+    let (_served, mut ws, mut tcp) = through(&lab, &holder).await;
+    tcp.write_all(b"unread").await.unwrap();
+    ws.send(Message::binary(sent.clone())).await.unwrap();
+    ws.close(None).await.unwrap();
+    while ws.next().await.is_some() {}
+    // The client has its answer and is gone. The destination takes its time, and talks.
+    drop(ws);
+    let (start, mut arrived, mut piece) = (Instant::now(), Vec::<u8>::new(), [0; 5000]);
+    loop {
+        match tcp.read(&mut piece).await.unwrap() {
+            0 => break,
+            read => arrived.extend(&piece[..read]),
+        }
+        tcp.write_all(b"more").await.unwrap();
+        advance(lab.config.limits.write_stall / 10).await;
+    }
+    assert!(arrived == sent, "{}", arrived.len());
+    assert!(start.elapsed() > lab.config.limits.write_stall, "{:?}", start.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_came_before_the_end_of_a_destination_reaches_a_client_that_goes_on_reading() {
+    let (_clock, lab, holder, sent) = (StoppedClock::new(), Lab::new(), Signer::new(1), numbered(200_000));
+    let (_served, mut ws, mut tcp) = through(&lab, &holder).await;
+    let far = async {
+        let (mut from, mut to) = tcp.split();
+        let write = async {
+            to.write_all(&sent).await.unwrap();
+            to.shutdown().await.unwrap();
+        };
+        let mut late = Vec::new();
+        tokio::join!(write, from.read_to_end(&mut late)).1.unwrap();
+        Instant::now()
+    };
+    let near = async {
+        let mut arrived = Vec::new();
+        loop {
+            advance(lab.config.limits.send_timeout).await;
+            match ws.next().await.unwrap().unwrap() {
+                Message::Binary(data) => arrived.extend(data),
+                close => {
+                    let done = CloseFrame { code: 1000.into(), reason: "".into() };
+                    assert_eq!((close, arrived.len()), (Message::Close(Some(done)), sent.len()));
+                    break assert!(arrived == sent);
+                }
+            }
+            // It is in no hurry, and still talks.
+            let _ = ws.send(Message::binary(b"more".to_vec())).await;
+        }
+        Instant::now()
+    };
+    let (ended, read) = tokio::join!(far, near);
+    assert!(read - ended > 2 * lab.config.limits.send_timeout, "{:?}", read - ended);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_bytes_keep_a_place_for_a_while_and_not_past_the_pass() {
+    let holder = Signer::new(1);
+    for (client_ends, revoked) in [(true, false), (true, true), (false, false)] {
+        let (_clock, mut lab) = (StoppedClock::new(), Lab::new());
+        lab.config.limits.sessions_per_pass = 1;
+        let (served, mut ws, mut tcp) = through(&lab, &holder).await;
+        if client_ends {
+            ws.send(Message::binary(numbered(60_000))).await.unwrap();
+            ws.close(None).await.unwrap();
+            while ws.next().await.is_some() {}
+        } else {
+            tcp.write_all(&numbered(60_000)).await.unwrap();
+            tcp.shutdown().await.unwrap();
+            // The relay has read it all and let go.
+            assert_eq!(tcp.read(&mut [0]).await.unwrap(), 0);
+        }
+        // Enough time for the next dial, so that only the place is missing.
+        advance(timing().min_spacing).await;
+        assert_eq!(served.tunnel(&holder, HOST, 22).await.1["reason"], "pace");
+        if revoked {
+            assert_eq!(served.post(&holder.control(&["revoke"])).await.1["status"], "revoked");
+        } else {
+            // Nobody takes anything.
+            advance(lab.config.limits.write_stall + timing().min_spacing).await;
+            // There is a place for the next one, which finds no listener any more.
+            assert_eq!(served.tunnel(&holder, HOST, 22).await.1["reason"], "dial");
+        }
+        if client_ends {
+            // Nobody is there any more to take this.
+            tcp.write_all(b"late").await.unwrap();
+            let reset = tcp.read_to_end(&mut Vec::new()).await.unwrap_err();
+            assert_eq!(reset.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn all_bytes_arrive_both_ways_after_every_buffer_on_the_way_was_full() {
+    let (lab, holder) = (Lab::new(), Signer::new(1));
+    let (_served, ws, tcp) = through(&lab, &holder).await;
+    let ((mut sink, mut stream), (mut from, mut to)) = (ws.split(), tcp.into_split());
+    // How much each side has sent, and whether it still sends.
+    let (up, down) = (Cell::new((0, true)), Cell::new((0, true)));
+    let full = Cell::new(false);
+    let piece = |at: usize| (at..at + 10_000).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+    let from_client = async {
+        while up.get().1 {
+            sink.send(Message::binary(piece(up.get().0))).await.unwrap();
+            up.set((up.get().0 + 10_000, !full.get()));
+        }
+    };
+    let from_destination = async {
+        while down.get().1 {
+            to.write_all(&piece(down.get().0)).await.unwrap();
+            down.set((down.get().0 + 10_000, !full.get()));
+        }
+    };
+    let readers = async {
+        let mut before = None;
+        while before.replace((up.get(), down.get())) != Some((up.get(), down.get())) {
+            tokio::time::sleep(lab.config.limits.write_stall / 4).await;
+        }
+        full.set(true);
+        let at_client = async {
+            let mut arrived = Vec::new();
+            while down.get().1 || arrived.len() < down.get().0 {
+                arrived.extend(stream.next().await.unwrap().unwrap().into_data());
+            }
+            assert!(arrived == numbered(down.get().0));
+        };
+        let at_destination = async {
+            let (mut arrived, mut bytes) = (Vec::<u8>::new(), [0; 16384]);
+            while up.get().1 || arrived.len() < up.get().0 {
+                let read = from.read(&mut bytes).await.unwrap();
+                arrived.extend(&bytes[..read]);
+            }
+            assert!(arrived == numbered(up.get().0));
+        };
+        tokio::join!(at_client, at_destination)
+    };
+    tokio::join!(from_client, from_destination, readers);
+}
+
+#[tokio::test(start_paused = true)]
+async fn text_in_an_open_tunnel_ends_it_from_its_first_frame_on() {
+    let whole =
+        |first: u8, payload: &[u8]| [&[first, 0x80 | payload.len() as u8, 0, 0, 0, 0], payload].concat();
+    for (name, text) in [
+        ("short", whole(0x81, b"text")),
+        ("empty", whole(0x81, b"")),
+        ("no UTF-8", whole(0x81, &[0xff; 4])),
+        ("only its first fragment", whole(0x01, b"text")),
+        ("in the middle of a binary message", [whole(0x02, b"part"), whole(0x81, b"text")].concat()),
+        ("longer than any limit", huge(1).to_vec()),
+        ("only its first byte", vec![0x81]),
+        ("with a Close behind it", [whole(0x81, b"text"), whole(0x88, b"")].concat()),
+    ] {
+        let (lab, holder) = (Lab::new(), Signer::new(1));
+        let (_served, mut ws, mut tcp) = through(&lab, &holder).await;
+        // Both in one piece, so that the relay reads them at once.
+        ws.get_mut().write_all(&[whole(0x82, b"before"), text].concat()).await.unwrap();
+        assert_eq!(next(&mut ws).await, Err((1002, String::new())), "{name}");
+        let mut arrived = Vec::new();
+        tcp.read_to_end(&mut arrived).await.unwrap();
+        assert_eq!(arrived, b"before", "{name}");
+    }
 }

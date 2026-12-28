@@ -42,6 +42,10 @@ capability, and runs on a read-only root:
 - Mount a volume each for `state_dir` and `backup_dir`, owned by that user and with mode 0700.
 - Let it share its network with the resolver, which it asks on its own loopback address. The health answers are on
   that address too: `docker exec NAME /bin/paid-tcp-relay health --config paid.toml --probe ready`.
+- Relative paths in `paid.toml` count from `/etc/paid-tcp-relay`, the directory the program starts in. The volumes are
+  elsewhere, so give `state_dir` and `backup_dir` as absolute paths.
+- When the resolver starts together with the relay, `resolver` in the health answer can say `unavailable` for the first
+  minute. The relay asks again every `resolver_poll`, and a name that is needed is asked for all the same.
 - Listen on a port above 1023.
 - Give it longer than `stop_timeout` to stop, as in `docker stop --time 20`. The 10 seconds that Docker gives by itself
   are too short.
@@ -79,7 +83,8 @@ is 2, and a message says which, when by then
 A client that is idle, or does not take its answer, is no failure.
 
 Every change of `paid.toml` takes a restart. A restart ends the open tunnels, and for one whole pacing window
-afterwards no tunnel starts, because the program does not store what it dialed before (`DST-3`).
+afterwards no tunnel starts, because the program does not store what it dialed before (`DST-3`). The member `dials` of
+the [health answer](#watch-it) says until when.
 
 ### The Lightning node
 
@@ -118,7 +123,10 @@ List every address of the workload, the node, the service and the public front i
 service pools, the control plane and shared services in `environment`. Neither may be empty. The program adds
 the addresses on its machine's own interfaces, which it lists again before each dial. Without a valid, current
 inventory it records and dials nothing. Replace the file by renaming a new one over it, before a change of
-addresses and before `valid_until`. The program reads it again without a restart.
+addresses and before `valid_until`. The program reads it again without a restart: before each dial and each record, and
+every `maintenance_poll` for the health answer and the sales. If its volume hangs, a dial or a record waits as long as
+for a name, `relay.dns_timeout`, and is then refused with `address`. After three times `maintenance_poll` without a
+read, 15 seconds by default, the health answer is not ready and the sales pause. Open tunnels go on.
 
 Metadata endpoints of the platform go into `metadata_endpoints`. The usual ones are built in.
 
@@ -227,9 +235,24 @@ before. Two things to keep when you change these figures:
 `session_bytes_per_second` is for one connection, both directions together, and `total_bytes_per_second` for all of
 them. A WebSocket frame smaller than `message_min_bytes`, such as a ping or an empty message, costs that much, and
 so does a smaller piece from a destination. The directions of a tunnel do not wait for each other, but a write that
-makes no progress for `write_stall` ends the tunnel. After a Close the relay waits up to `send_timeout` for the
-client's own, so that the client learns the reason. When the clock is set forward, the tunnels of a pass that has
-expired by it end within `clock_poll`.
+makes no progress for `write_stall` ends the tunnel.
+
+When one side ends a tunnel, the other one still gets everything that came before (`WIR-12`, `WIR-13`): the destination
+after a client's Close, and the client, with the Close at the end, after the destination's. Until that is done and the
+other side has ended too, the tunnel keeps its place among `total_connections` and `sessions_per_pass`. A side that
+takes nothing for `write_stall`, or that has been sent everything and does not end for that long, is
+dropped. A slow one that takes 64 KiB or more in that time is not, however much is left. One that takes less can be.
+What counts is what leaves the relay's own socket, so a front in between that is full counts as a side that takes
+nothing until it takes more itself.
+
+After a refusal, a violation of the protocol or the end of a pass, the relay waits up to `send_timeout` for the client's
+answer to its Close, so that the client learns the reason. When a pass ends in the middle of a busy download, the client
+often sees the connection end without the 1008: a message counts as sent in part once the encryption has taken its first
+byte, whether the network has or not, and no Close can follow then (`WIR-12`). `status` tells the holder why. When
+the clock is set forward, the tunnels of a pass that has expired by it end within `clock_poll`.
+
+`check-config` and `serve` refuse a `keepalive_idle` or `keepalive_interval` above 32767 seconds and more than 127
+`keepalive_probes`, because the system takes no more.
 
 ## Watch it
 
@@ -241,15 +264,17 @@ answers. It says nothing about the relay's state, and not that a tunnel can be o
 | Member | Good value | Otherwise |
 |---|---|---|
 | `ledger` | `ok` | `unavailable`: the state could not be written: free the disk and start the relay again. `slow`: a change has been on its way to `state_dir` for longer than `ledger_timeout`: look at the volume |
-| `inventory` | `current` | replace the inventory |
+| `inventory` | `current` | replace the inventory. `cannot be read in time`: look at the volume of `inventory_file` |
 | `interfaces` | `ok` | the machine's addresses cannot be listed: allow `AF_NETLINK` |
 | `resolver` | `ok` | the resolver does not answer, or cannot resolve: no name can be reached, only numeric destinations |
 | `tls` | `ok` | the new pair is unusable, or the certificate has expired |
 | `lnd` | `verified` | the node does not answer, or is another one. `makes no invoices`: it answers, but made none when a buyer last asked. Each such failure pauses the sales for up to `settlement_poll`, and the next invoice that it makes clears this |
 | `sales` | `open`, or `off` as configured | `paused` until the parts above are good; `full` while there is no room for another pass: see [Configuration](#configuration) |
+| `dials` | `ok` | `waiting until` a Unix time: the relay has started with a ledger, and nothing is dialed for one pacing window (`DST-3`). It is ready and sells meanwhile, and tunnels are refused with `pace` |
 | `copies` | `ok` | `backup_dir` could not be written: until it can, no buyer is shown a new invoice |
 | `missing_invoices` | `0` | see [Payments that need a decision](#payments-that-need-a-decision); it can stay above `0` for good |
 | `unanswered_quotes` | `0` | open quotes about which the node has said nothing conclusive since the start: see [Backup and restore](#backup-and-restore) |
+| `unreadable_quotes` | `0` | open quotes about which the relay could make nothing of the node's last answer; a count that stays needs a look: see [Payments that need a decision](#payments-that-need-a-decision) |
 
 The node, the resolver, the copies and a slow ledger do not make the relay unready, so watch those members as well.
 
@@ -283,8 +308,9 @@ printf '%s\n' "$key" "$host" | paid-tcp-relay admin --config paid.toml --action 
 | `remove` | `--key`, `--destination` | takes one destination off one pass and ends its tunnels there (`PAS-9`); the pass cannot record it again |
 | `allow` | `--key`, `--destination` | lets that pass record that destination again |
 | `unknown` | | lists quotes whose invoice the node does not know |
-| `settle-paid` | `--hash`, `--paid-at` | decides such a quote: paid at that time |
-| `settle-unpaid` | `--hash` | decides such a quote: never paid |
+| `unreadable` | | lists quotes about which the relay could make nothing of the node's last answer |
+| `settle-paid` | `--hash`, `--paid-at` | decides a quote whose invoice the node does not know: paid at that time |
+| `settle-unpaid` | `--hash` | decides a quote whose invoice the node does not know: never paid |
 
 A `--key` is the public half of a relay key and a `--hash` a payment hash, both as 64 lowercase hex digits. Times are in
 Unix seconds. `find` reads the passes. It cannot tell whether or when anyone connected.
@@ -337,6 +363,17 @@ The relay asks the node at that moment. It takes the decision only if the node a
 invoice. Otherwise nothing changes. Quotes that ended unpaid in this way are kept in `missing.json`, and
 `missing_invoices` goes on counting them.
 
+The node can also know the invoice and give an answer that the relay cannot use. It takes answers of up to
+`lookup_max_bytes` about an invoice, 4 MiB by default. The quote stays then, too, its buyer is answered
+`payment-unavailable`, and `unreadable_quotes` counts it. One such answer can be the end of a connection, and the next
+round takes the quote off the count. If it stays:
+
+1. `--action unreadable` lists the payment hash and the public key of each.
+2. Look the invoice up on the node, by `lncli lookupinvoice` for one.
+3. Look for what makes the answer unusable: a changed `lnd_host`, something between the two, or an answer longer than
+   that, for which you raise the limit. The relay settles the quote by itself as soon as it gets an answer that it can
+   use, and nothing else settles it, because no part of such an answer proves a payment.
+
 ## Backup and restore
 
 The state directory holds these files:
@@ -384,8 +421,9 @@ To restore:
 3. Point `state_dir` to it and start the relay. Sales are still off.
 4. Wait until `--probe ready` shows `"lnd":"verified"` and `"unanswered_quotes":0`. The node has then said of every
    open quote whether it was paid, ended or can still be paid. While the count stays above `0`, the node does not
-   know some of them, and you [decide those](#payments-that-need-a-decision), or it gives no valid answer, and you
-   look at the node. `missing_invoices` does not matter here: it also counts what was decided by hand, for good.
+   know some of them, and you [decide those](#payments-that-need-a-decision), or it gives no valid answer, and
+   `unreadable_quotes` counts them. `missing_invoices` does not matter here: it also counts what was decided by
+   hand, for good.
 5. Set `sales_enabled = true` and start the relay again.
 
 **If `newest.json` is missing or is not valid JSON**, the second choice is the `ledger-N.json` with the highest number
@@ -430,9 +468,12 @@ Before going back:
 3. Leave `removed.json`, `starts.json` and the `removed-N.json` and `daily-N.json` files where they are. When this program
    runs again, it takes those destinations off the passes once more.
 4. Move `newest.json` out of `backup_dir`. The earlier version leaves it alone and does not keep it up to date, so it
-   would not be the newest state for long. This program writes it anew when it starts.
+   would not be the newest state for long. This program writes it anew when it starts. This step guards a later restore
+   against an outdated copy. No start needs it, so it can be left out where there is no shell to do it with, as in the
+   container: the earlier version does not read the file, and this program finds that the state follows from it.
 
-When you come back to this program, make sure that no `newest.json` from before is in `backup_dir`. It lacks what the
-earlier version sold, and the earlier version does not count its changes, so this program could not notice.
+Once the earlier version has run, restore nothing from a `newest.json` of before, neither for it nor when you come back
+to this program. The copy lacks what the earlier version sold, and that version does not count its changes, so this
+program could not notice. A start on the state directory as the earlier version left it replaces the copy.
 
 A quote decided by hand stays decided in both versions.

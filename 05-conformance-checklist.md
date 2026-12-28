@@ -69,7 +69,8 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       "A receiver MUST discard text data after OK or binary data before OK and terminate the
       connection" and "The relay and a client whose API permits it use code 1002; a browser
       application client uses 4002". Demonstrate each direction and confirm discarded data
-      never reaches the stream consumer.
+      never reaches the stream consumer. After OK, include text that is longer than any limit, that is no UTF-8, and
+      of which only the first fragment comes.
       Control frames and fragmented binary messages remain usable. Send extra client text and
       binary data during a delayed accepted-AUTH dial: no OK or bytes, 1002, dial cancellation
       and late-success closure (WIR-12). Exercise both an unstarted cancellation and a started
@@ -77,8 +78,10 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
 
       Demonstrate normal TCP EOF and write-half-close draining already-read bytes before 1000;
       reset and read/write failures closing 1011; client Close with and without a code; and no
-      half-open surviving stream. Do not demand a sent reserved code or infer `wasClean` from
-      the code. Policy termination does not drain queued bytes. Bound AUTH and delayed dialing
+      half-open surviving stream. Close after an upload that the destination reads slowly, while it sends bytes that
+      nobody reads: it gets the whole upload and then EOF. Likewise end a TCP connection behind a client that reads
+      slowly and still sends: it gets every byte and then the 1000. One that reads nothing keeps no resources for
+      ever. Do not demand a sent reserved code or infer `wasClean` from the code. Policy termination does not drain queued bytes. Bound AUTH and delayed dialing
       with the named WIR-13 values, observing the corresponding JSON refusal, close and no OK;
       late dial success remains closed. A healthy payload-quiet connection is not idle-evicted.
       Stop the relay while one connection waits for its OK and another is open. `WIR-12` says "A relay that is

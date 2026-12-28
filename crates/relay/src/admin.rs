@@ -49,7 +49,9 @@ pub enum Admin {
     Allow { pass: String, host: String },
     /// The quotes whose invoice the node has no record of.
     Unknown,
-    /// Ends such a quote as paid at a Unix time, or as never paid (`PAS-11`).
+    /// The quotes about which the relay could make nothing of the node's last answer.
+    Unreadable,
+    /// Ends one of the first as paid at a Unix time, or as never paid (`PAS-11`).
     Settle { hash: String, paid_at: Option<u64> },
 }
 
@@ -132,12 +134,13 @@ impl<B: Invoices> Relay<B> {
                 keys.sort_unstable();
                 Ok(keys)
             }
-            Admin::Unknown => {
+            Admin::Unknown | Admin::Unreadable => {
                 let state = held(&self.state);
+                let list = if matches!(command, Admin::Unknown) { &state.unknown } else { &state.unreadable };
                 let passes = state.records.passes.iter();
                 let quotes = passes.filter_map(|(key, pass)| Some((key, pass.pending.as_ref()?)));
-                let unknown = quotes.filter(|(_, quote)| state.unknown.contains(&quote.hash));
-                Ok(unknown.map(|(key, quote)| format!("{} {key}", quote.hash)).collect())
+                let listed = quotes.filter(|(_, quote)| list.contains(&quote.hash));
+                Ok(listed.map(|(key, quote)| format!("{} {key}", quote.hash)).collect())
             }
             // What the operator refused or decided, and what somebody paid for, must outlast the state directory
             // (`PAS-10`).
@@ -266,7 +269,7 @@ impl<B: Invoices> Relay<B> {
                 done(self.store(&writer, Edit::Allow { pass, host }).await)
             }
             Admin::Block(_) => Err(failed(Why::Input, NO_DESTINATION)),
-            Admin::Find(_) | Admin::Unknown | Admin::Settle { .. } => {
+            Admin::Find(_) | Admin::Unknown | Admin::Unreadable | Admin::Settle { .. } => {
                 Err(failed(Why::Input, "that changes nothing"))
             }
         }
@@ -444,6 +447,7 @@ impl<R: BufRead> Values<R> {
             "remove" => Admin::Remove { pass: self.pass()?, host: self.host()? },
             "allow" => Admin::Allow { pass: self.pass()?, host: self.host()? },
             "unknown" => Admin::Unknown,
+            "unreadable" => Admin::Unreadable,
             "settle-paid" => Admin::Settle {
                 hash: self.hash()?,
                 paid_at: Some(self.time("--paid-at", "When it was paid, in Unix seconds")?),
@@ -458,7 +462,7 @@ impl<R: BufRead> Values<R> {
     }
 }
 
-pub const ACTIONS: [&str; 10] = [
+pub const ACTIONS: [&str; 11] = [
     "find",
     "revoke",
     "give",
@@ -467,6 +471,7 @@ pub const ACTIONS: [&str; 10] = [
     "remove",
     "allow",
     "unknown",
+    "unreadable",
     "settle-paid",
     "settle-unpaid",
 ];
@@ -649,6 +654,35 @@ mod tests {
         let again = Pass { pending: Some(quote(0)), ..Pass::default() };
         let again = relay.update(&Signer::new(3).public(), |_, _| Ok(again)).await;
         assert!(again.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_quote_whose_answer_cannot_be_read_is_named_and_not_settled_by_hand() {
+        let lab = Lab::new();
+        let relay = lab.relay(Node::default());
+        relay.reconcile_once().await.unwrap();
+        let key = Signer::new(1).public();
+        assert_eq!(relay.purchase(&key, true, VISITOR).await.unwrap().0, 402);
+        lab.world.now.store(NOW + INVOICE_LIFETIME + 1, Relaxed);
+        let hash = format!("{:064x}", 1);
+        let named = async || relay.administer(Admin::Unreadable).await.unwrap();
+        assert_eq!(named().await, Vec::<String>::new());
+        relay.invoices.answers(Err(InvoiceError::Invalid));
+        relay.reconcile_once().await.unwrap();
+        assert_eq!(named().await, [format!("{hash} {key}")]);
+        // Not even if the node forgets the invoice right then: that needs the other list.
+        for answer in [InvoiceError::Invalid, InvoiceError::Missing] {
+            relay.invoices.answers(Err(answer));
+            for paid_at in [None, Some(NOW)] {
+                let settled = relay.administer(Admin::Settle { hash: hash.clone(), paid_at }).await;
+                assert_eq!(settled.unwrap_err().why, Why::Refused);
+            }
+        }
+        // An answer that can be read decides it.
+        relay.invoices.answers(Ok(Some(NOW)));
+        relay.reconcile_once().await.unwrap();
+        assert_eq!(named().await, Vec::<String>::new());
+        assert!(held(&relay.state).records.passes[&key].active(relay.now()));
     }
 
     #[tokio::test]
