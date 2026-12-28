@@ -261,6 +261,10 @@ them. A WebSocket frame smaller than `message_min_bytes`, such as a ping or an e
 so does a smaller piece from a destination. The directions of a tunnel do not wait for each other, but a write that
 makes no progress for `write_stall` ends the tunnel.
 
+While an upload waits for bandwidth or for the destination to take bytes, the relay listens for the client's
+end with room to read one message ahead. An abrupt end releases the tunnel when detected. A WebSocket Close
+still lets the preceding upload finish. Backpressure resumes when the message read ahead is waiting for its turn.
+
 When one side ends a tunnel, the other one still gets everything that came before (`WIR-12`, `WIR-13`): the destination
 after a client's Close, and the client, with the Close at the end, after the destination's. Until that is done and the
 other side has ended too, the tunnel keeps its place among `total_connections` and `sessions_per_pass`. A side that

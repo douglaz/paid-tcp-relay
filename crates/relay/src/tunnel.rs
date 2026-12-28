@@ -30,7 +30,7 @@ use tokio::{
     task::yield_now,
     time::{Instant, sleep, sleep_until, timeout},
 };
-use tokio_tungstenite::tungstenite::{Error, Message, protocol::CloseFrame};
+use tokio_tungstenite::tungstenite::{Bytes, Error, Message, protocol::CloseFrame};
 
 /// Why a connection ends before OK.
 enum Stop {
@@ -120,6 +120,7 @@ async fn bridge(
     let (mut from, mut to) = tokio::io::split(tcp);
     // Whether the destination takes nothing more, and whether that is only known from its silence.
     let (broken, stalled) = (AtomicBool::new(false), AtomicBool::new(false));
+    let closing = AtomicBool::new(false);
     let down = async {
         let mut buf = [0; 16384];
         loop {
@@ -156,45 +157,85 @@ async fn bridge(
             }
         }
     };
+    let read = |charged| {
+        let shared = &shared;
+        poll_fn(move |cx| poll_upload(held(shared).0, charged, most, cx))
+    };
     let up = async {
+        let mut ahead = None;
         loop {
-            // The library says nothing of a fragment, so the cost can grow without a message.
-            let (frame, cost, text) = poll_fn(|cx| {
-                let (ws, _) = &mut *held(&shared);
-                let frame = ws.poll_next_unpin(cx);
-                let Watched { cost, text, .. } = *ws.get_ref();
-                let waits = frame.is_pending() && cost == charged && !text;
-                if waits { Poll::Pending } else { Poll::Ready((frame, cost, text)) }
-            })
-            .await;
-            let data = match frame {
-                // The library's own bound also has room for an AUTH, which may be larger.
-                Poll::Ready(Some(Ok(Message::Binary(data)))) if data.len() > most => {
-                    return Ending::Close(1009, "");
-                }
-                Poll::Ready(Some(Ok(Message::Binary(data)))) => data,
-                // Everything before the text has gone on.
-                Poll::Pending if text => return Ending::Close(1002, ""),
-                Poll::Pending
-                | Poll::Ready(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)))) => {
-                    Default::default()
-                }
-                Poll::Ready(other) => return ended(other),
+            let next = match ahead.take() {
+                Some(next) => next,
+                None => read(charged).await,
             };
-            flow.transfer(cost - charged).await;
-            charged = cost;
-            // After a failure the client is still heard, and its data dropped.
-            if !broken.load(Relaxed)
-                && let Err(e) = to.write_all(&data).await
-            {
-                broken.store(true, Relaxed);
-                stalled.store(e.kind() == ErrorKind::TimedOut, Relaxed);
-                // So that the other direction looks at it.
-                yield_now().await;
+            let (data, cost) = match next {
+                Ok(data) => data,
+                Err(ending) => return ending,
+            };
+            let cost_to_send = cost - charged;
+            let mut write = pin!(async {
+                flow.transfer(cost_to_send).await;
+                // After a failure the client is still heard, and its data dropped.
+                if !broken.load(Relaxed)
+                    && let Err(e) = to.write_all(&data).await
+                {
+                    broken.store(true, Relaxed);
+                    stalled.store(e.kind() == ErrorKind::TimedOut, Relaxed);
+                    yield_now().await;
+                }
+            });
+            // Hear the client during a blocked upload, with room for one result ahead of the write.
+            tokio::select! { biased;
+                next = read(cost) => match next {
+                    Err(Ending::Disconnect) => return Ending::Disconnect,
+                    Err(Ending::ReplyToClose) => {
+                        closing.store(true, Relaxed);
+                        let reply = poll_fn(|cx| held(&shared).0.poll_flush_unpin(cx));
+                        tokio::select! {
+                            _ = &mut write => {},
+                            _ = reply => write.await,
+                        }
+                        return Ending::ReplyToClose;
+                    }
+                    next => {
+                        ahead = Some(next);
+                        write.await;
+                    }
+                },
+                _ = &mut write => {},
             }
+            charged = cost;
         }
     };
+    let mut down = pin!(down);
+    // Once a Close is received, finish uploading even if the other direction could now fail or reach EOF.
+    let down = poll_fn(|cx| if closing.load(Relaxed) { Poll::Pending } else { down.as_mut().poll(cx) });
     tokio::select! { ending = down => ending, ending = up => ending }
+}
+
+fn poll_upload(
+    ws: &mut Ws,
+    charged: usize,
+    most: usize,
+    cx: &mut Context<'_>,
+) -> Poll<Result<(Bytes, usize), Ending>> {
+    let frame = ws.poll_next_unpin(cx);
+    let Watched { cost, text, .. } = *ws.get_ref();
+    let data = match frame {
+        // The library's own bound also has room for an AUTH, which may be larger.
+        Poll::Ready(Some(Ok(Message::Binary(data)))) if data.len() > most => {
+            return Poll::Ready(Err(Ending::Close(1009, "")));
+        }
+        Poll::Ready(Some(Ok(Message::Binary(data)))) => data,
+        Poll::Pending if text => return Poll::Ready(Err(Ending::Close(1002, ""))),
+        // The library says nothing of a fragment, so the cost can grow without a message.
+        Poll::Pending if cost == charged => return Poll::Pending,
+        Poll::Pending | Poll::Ready(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)))) => {
+            Bytes::new()
+        }
+        Poll::Ready(other) => return Poll::Ready(Err(ended(other))),
+    };
+    Poll::Ready(Ok((data, cost)))
 }
 
 /// Ends both sides of an open tunnel.
