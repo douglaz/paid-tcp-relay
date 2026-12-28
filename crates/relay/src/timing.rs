@@ -200,9 +200,8 @@ impl Limits {
         Ok(limits)
     }
 
-    /// How old the last inventory that was read may be. A replaced one counts after `maintenance_poll`, and
-    /// one round that is late or fails to come back is no reason to refuse every dial. After the third the relay cannot
-    /// know any more what the operator has put there.
+    /// How old the last inventory that was read may be. One round that is late is no reason to stop the sales. After
+    /// the third the relay cannot know any more what the operator has put there. A dial reads it anew.
     pub fn inventory_age(&self) -> Duration {
         3 * self.maintenance_poll
     }

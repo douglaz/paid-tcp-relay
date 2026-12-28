@@ -77,6 +77,11 @@ impl Range {
     }
 }
 
+/// Whether one of two started and the other did not. Which one is first to the last place is chance.
+fn one_of(both: (&str, &str)) -> bool {
+    matches!(both, ("started", "paced") | ("paced", "started"))
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_address_at_its_ceiling_starts_only_reserved_dials() {
     let range = Range::new(&[], &NAMES).await;
@@ -87,7 +92,7 @@ async fn an_address_at_its_ceiling_starts_only_reserved_dials() {
     range.fill(&greedy[1..], FIRST, 1).await;
     // One place is left, and two passes that have used their shares want it at once.
     let both = tokio::join!(range.attempt(1, NAMES[0]), range.attempt(2, NAMES[1]));
-    assert_eq!((both, range.dials()), (("started", "paced"), 1));
+    assert!(one_of(both) && range.dials() == 1, "{both:?}");
     advance(timing().min_spacing).await;
     for (signer, host) in greedy {
         assert_eq!(range.attempt(signer, host).await, "paced");
@@ -99,7 +104,7 @@ async fn an_address_at_its_ceiling_starts_only_reserved_dials() {
     advance(timing().min_spacing).await;
     range.fill(&[(3, NAMES[0])], FIRST, timing().reserved_dials - 2).await;
     let both = tokio::join!(range.attempt(3, NAMES[1]), range.attempt(3, NAMES[2]));
-    assert_eq!((both, range.dials()), (("started", "paced"), 3));
+    assert!(one_of(both) && range.dials() == 3, "{both:?}");
     // The window slides. A pass that has used its share waits until the oldest rounds of eight have left
     // room under the ceiling again, the reserved dials of the other pass counted in.
     advance(timing().window - timing().min_spacing * (each + timing().reserved_dials) as u32).await;

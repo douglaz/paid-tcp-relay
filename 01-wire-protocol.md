@@ -157,7 +157,7 @@ After OK, every application byte that the relay received before a client's Close
 TCP connection, followed by the end of the relay's own direction, so that the destination reads all of it and then
 EOF. Meanwhile the relay reads and discards what the destination still sends, because otherwise the
 TCP connection could be reset and the destination lose what it has not read. The relay MAY give the TCP connection up
-once the destination stops taking bytes, or does not end its own direction in reasonable time after the relay's
+once the destination takes hardly any bytes, or does not end its own direction in reasonable time after the relay's
 EOF. The connection counts against every limit until then, and a policy termination ends it at once.
 
 The answer to the client's Close says that the relay has received everything before that Close. It does not say that the
@@ -194,8 +194,8 @@ dial and close a late successful connection without forwarding bytes. These boun
 unauthenticated occupancy and accepted-AUTH pending connection resources respectively; the DNS
 deadline is `DST-5`'s, and there is no additional closing-handshake deadline: this set gives no figure for how long
 the relay waits after its own Close. After a normal EOF, or a failure of the TCP connection, a client that goes on
-taking bytes MUST get those before the Close and the Close itself, however long it takes for them. The
-relay MAY end the transport when such a client takes nothing more, or has been sent everything and does not answer the
+taking bytes MUST get those before the Close and the Close itself, even if that takes long. The relay MAY end the
+transport when such a client takes hardly any bytes for a time, or has been sent everything and does not answer the
 Close in reasonable time. After any other Close it MAY do so sooner, whatever still waits. A policy termination
 ends each of these waits.
 The relay MUST NOT evict a connection merely for having no application payload; this profile

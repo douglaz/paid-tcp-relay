@@ -729,7 +729,19 @@ async fn a_file_that_hangs_holds_up_no_tunnel_and_an_old_inventory_starts_no_dia
             assert!(!writer.is_finished(), "the relay waited for the file");
             *lab.world.outside.lock().unwrap() = Outside::Refused;
             reads(if inventory_hangs { "cannot be read in time" } else { "current" }).await;
-            let dial = attempt(&relay, &lab.config, &holder, HOST, 22).await;
+            // The clock stands still while a thread waits for the file.
+            let clock = async {
+                loop {
+                    for _ in 0..100 {
+                        tokio::task::yield_now().await;
+                    }
+                    advance(timing().dns_timeout / 10).await;
+                }
+            };
+            let dial = tokio::select! {
+                dial = attempt(&relay, &lab.config, &holder, HOST, 22) => dial,
+                () = clock, if inventory_hangs => unreachable!(),
+            };
             assert_eq!(dial.0, if inventory_hangs { "address" } else { "dial" });
             release.send(()).unwrap();
             writer.join().unwrap();
@@ -740,6 +752,10 @@ async fn a_file_that_hangs_holds_up_no_tunnel_and_an_old_inventory_starts_no_dia
                 reads(wanted).await;
             }
             assert_eq!(attempt(&relay, &lab.config, &holder, HOST, 22).await.0, "dial");
+            // A dial waits for no round.
+            advance(timing().min_spacing).await;
+            lab.inventory(NOW);
+            assert_eq!(attempt(&relay, &lab.config, &holder, HOST, 22).await.0, "address");
         };
         tokio::select! {
             _ = relay.refresh(&tls) => {}

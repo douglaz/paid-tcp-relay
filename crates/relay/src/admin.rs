@@ -51,7 +51,7 @@ pub enum Admin {
     Unknown,
     /// The quotes about which the relay could make nothing of the node's last answer.
     Unreadable,
-    /// Ends a quote of either list as paid at a Unix time, or one of the first as never paid (`PAS-11`).
+    /// Ends one of the first as paid at a Unix time, or as never paid (`PAS-11`).
     Settle { hash: String, paid_at: Option<u64> },
 }
 
@@ -91,8 +91,8 @@ const SLOW: &str = "the change is not stored yet, because the state volume is sl
                     repeat the command";
 const UNCOPIED: &str = "the change is in force, but newest.json does not hold it yet, so a restore could undo it: \
                         repeat the command";
-const KNOWN: &str = "nothing was settled: the node would have to say just now that it does not know that invoice or, \
-                     for settle-paid, that it is settled for its full price";
+const KNOWN: &str = "the node has not said just now that it does not know that invoice, and only then can it be \
+                     settled by hand";
 
 /// One exchange on the socket, with the waits for the ledger, its copy and the node that a command can take.
 /// A question to the node can have to wait for another about the same quote.
@@ -285,9 +285,8 @@ impl<B: Invoices> Relay<B> {
         self.store(writer, Edit::Pass(key.into(), pass)).await
     }
 
-    /// Asks the node about the quote now, and goes on only if it does not know the invoice, or if it says that the
-    /// invoice is paid and only the rest of the answer is of no use. An earlier answer may be out of date. Nobody
-    /// else decides the quote meanwhile, because this holds its turn.
+    /// Asks the node about the quote now, and goes on only if it does not know the invoice. An earlier answer
+    /// may be out of date. Nobody else decides the quote meanwhile, because this holds its turn.
     async fn settle_by_hand(&self, hash: &str, paid_at: Option<u64>) -> Reply {
         let waiting = |state: &State| -> Option<(String, Invoice)> {
             let passes = state.records.passes.iter();
@@ -297,12 +296,8 @@ impl<B: Invoices> Relay<B> {
         let _turn = self.turn(hash, 1).await;
         let found = waiting(&held(&self.state));
         let Some((key, quote)) = found else { return self.settled(hash, paid_at) };
-        // An answer that decides or stands takes it off these lists.
-        let listed = {
-            let state = held(&self.state);
-            state.unknown.contains(hash) || state.unreadable.contains(hash)
-        };
-        if !listed {
+        // Any answer that the node does know it takes it off this list.
+        if !held(&self.state).unknown.contains(hash) {
             return Err(failed(Why::Refused, KNOWN));
         }
         if paid_at.is_some_and(|at| at == 0 || at > self.now()) {
@@ -321,8 +316,7 @@ impl<B: Invoices> Relay<B> {
         }
         let question = async { self.asking().await?.settlement(hash, quote.sats, &quote.invoice).await };
         let answer = question.await;
-        let paid = answer == Err(InvoiceError::Unread) && paid_at.is_some();
-        if answer != Err(InvoiceError::Missing) && !paid {
+        if answer != Err(InvoiceError::Missing) {
             let _ = self.invoice_result(answer);
             return Err(failed(Why::Refused, KNOWN));
         }
@@ -663,7 +657,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_quote_whose_answer_cannot_be_read_is_named_and_settled_only_if_the_node_says_it_is_paid() {
+    async fn a_quote_whose_answer_cannot_be_read_is_named_and_not_settled_by_hand() {
         let lab = Lab::new();
         let relay = lab.relay(Node::default());
         relay.reconcile_once().await.unwrap();
@@ -671,27 +665,22 @@ mod tests {
         assert_eq!(relay.purchase(&key, true, VISITOR).await.unwrap().0, 402);
         lab.world.now.store(NOW + INVOICE_LIFETIME + 1, Relaxed);
         let hash = format!("{:064x}", 1);
-        let settle = |paid_at| relay.administer(Admin::Settle { hash: hash.clone(), paid_at });
         let named = async || relay.administer(Admin::Unreadable).await.unwrap();
-        for unread in [InvoiceError::Invalid, InvoiceError::Unread] {
-            relay.invoices.answers(Err(unread));
-            assert_eq!(named().await, Vec::<String>::new());
-            relay.reconcile_once().await.unwrap();
-            assert_eq!(named().await, [format!("{hash} {key}")]);
-            assert_eq!(relay.administer(Admin::Unknown).await, Ok(vec![]));
-            // It is not known to be unpaid, and what the node says now decides whether it is known to be paid.
-            assert_eq!(settle(None).await.unwrap_err().why, Why::Refused);
-            relay.invoices.answers(Ok(None));
-            assert_eq!(settle(Some(NOW)).await.unwrap_err().why, Why::Refused);
-            relay.invoices.answers(Err(InvoiceError::Invalid));
-            assert_eq!(settle(Some(NOW)).await.unwrap_err().why, Why::Refused);
-            if unread == InvoiceError::Invalid {
-                relay.invoices.answers(Ok(None));
-                relay.reconcile_once().await.unwrap();
+        assert_eq!(named().await, Vec::<String>::new());
+        relay.invoices.answers(Err(InvoiceError::Invalid));
+        relay.reconcile_once().await.unwrap();
+        assert_eq!(named().await, [format!("{hash} {key}")]);
+        // Not even if the node forgets the invoice right then: that needs the other list.
+        for answer in [InvoiceError::Invalid, InvoiceError::Missing] {
+            relay.invoices.answers(Err(answer));
+            for paid_at in [None, Some(NOW)] {
+                let settled = relay.administer(Admin::Settle { hash: hash.clone(), paid_at }).await;
+                assert_eq!(settled.unwrap_err().why, Why::Refused);
             }
         }
-        relay.invoices.answers(Err(InvoiceError::Unread));
-        assert_eq!(settle(Some(NOW)).await, Ok(vec![]));
+        // An answer that can be read decides it.
+        relay.invoices.answers(Ok(Some(NOW)));
+        relay.reconcile_once().await.unwrap();
         assert_eq!(named().await, Vec::<String>::new());
         assert!(held(&relay.state).records.passes[&key].active(relay.now()));
     }

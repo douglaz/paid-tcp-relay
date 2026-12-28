@@ -442,7 +442,7 @@ impl<B: Invoices> Relay<B> {
             let node = match error {
                 InvoiceError::WrongNode => NodeState::WrongNode,
                 InvoiceError::Unavailable => NodeState::Unavailable,
-                InvoiceError::Invalid | InvoiceError::Unread | InvoiceError::Missing => return,
+                InvoiceError::Invalid | InvoiceError::Missing => return,
             };
             let _state = held(&self.state);
             let known = self.wrong_node();
@@ -464,7 +464,7 @@ impl<B: Invoices> Relay<B> {
         let mut state = held(&self.state);
         match issued {
             Ok(_) => state.no_invoices = false,
-            Err(InvoiceError::Invalid | InvoiceError::Unread | InvoiceError::Missing) => {
+            Err(InvoiceError::Invalid | InvoiceError::Missing) => {
                 state.no_invoices = true;
                 if !self.wrong_node() {
                     self.node.send_replace(NodeState::Unavailable);
@@ -644,7 +644,7 @@ impl<B: Invoices> Relay<B> {
                     state.answered.remove(&invoice.hash);
                     state.unreadable.remove(&invoice.hash);
                 }
-                Err(InvoiceError::Invalid | InvoiceError::Unread) if open => {
+                Err(InvoiceError::Invalid) if open => {
                     state.unreadable.insert(invoice.hash.clone());
                 }
                 Ok(_) => {

@@ -93,9 +93,7 @@ For every relay that dials IPv6, containerized or not, the NAT64 prefixes its ne
 part of that inventory, as is the fact that there are none: such a prefix can be ordinary global
 unicast space, and nothing in an address shows it. The relay MUST decode the IPv4 address by the
 prefix length its network uses.
-Recheck against current inventory before a queued dial starts. A relay that reads it from a file, ahead of the dials,
-judges by the last one it read. It MUST bound the age of that, tell its operator the bound, and refuse with `address`
-beyond it. An injected test inventory is
+Recheck against current inventory before a queued dial starts. An injected test inventory is
 not evidence of deployed completeness.
 
 Under `/v2/`, a consumer hosting profile MAY declare additional operated-environment addresses

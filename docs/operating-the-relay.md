@@ -123,10 +123,10 @@ List every address of the workload, the node, the service and the public front i
 service pools, the control plane and shared services in `environment`. Neither may be empty. The program adds
 the addresses on its machine's own interfaces, which it lists again before each dial. Without a valid, current
 inventory it records and dials nothing. Replace the file by renaming a new one over it, before a change of
-addresses and before `valid_until`. The program reads it again every `maintenance_poll`, without a restart, and judges
-each dial by the last one it read. If the file cannot be read for three times as long, 15 seconds by default, because
-its volume hangs, it records and dials nothing until it can: one round that is late is no reason to stop, and after the
-third nobody can tell what the file says by now. Open tunnels go on.
+addresses and before `valid_until`. The program reads it again without a restart: before each dial and each record, and
+every `maintenance_poll` for the health answer and the sales. If its volume hangs, a dial or a record waits as long as
+for a name, `relay.dns_timeout`, and is then refused with `address`. After three times `maintenance_poll` without a
+read, 15 seconds by default, the health answer is not ready and the sales pause. Open tunnels go on.
 
 Metadata endpoints of the platform go into `metadata_endpoints`. The usual ones are built in.
 
@@ -241,7 +241,9 @@ When one side ends a tunnel, the other one still gets everything that came befor
 after a client's Close, and the client, with the Close at the end, after the destination's. Until that is done and the
 other side has ended too, the tunnel keeps its place among `total_connections` and `sessions_per_pass`. A side that
 takes nothing for `write_stall`, or that has been sent everything and does not end for that long, is
-dropped. A slow one that takes 4 KiB or more in that time is not, however much is left.
+dropped. A slow one that takes 64 KiB or more in that time is not, however much is left. One that takes less can be.
+What counts is what leaves the relay's own socket, so a front in between that is full counts as a side that takes
+nothing until it takes more itself.
 
 After a refusal, a violation of the protocol or the end of a pass, the relay waits up to `send_timeout` for the client's
 answer to its Close, so that the client learns the reason. When a pass ends in the middle of a busy download, the client
@@ -273,7 +275,7 @@ answers. It says nothing about the relay's state, and not that a tunnel can be o
 | `copies` | `ok` | `backup_dir` could not be written: until it can, no buyer is shown a new invoice |
 | `missing_invoices` | `0` | see [Payments that need a decision](#payments-that-need-a-decision); it can stay above `0` for good |
 | `unanswered_quotes` | `0` | open quotes about which the node has said nothing conclusive since the start: see [Backup and restore](#backup-and-restore) |
-| `unreadable_quotes` | `0` | open quotes about which the relay could make nothing of the node's last answer; a count that stays is one to decide: see [Payments that need a decision](#payments-that-need-a-decision) |
+| `unreadable_quotes` | `0` | open quotes about which the relay could make nothing of the node's last answer; a count that stays needs a look: see [Payments that need a decision](#payments-that-need-a-decision) |
 
 The node, the resolver, the copies and a slow ledger do not make the relay unready, so watch those members as well.
 
@@ -308,7 +310,7 @@ printf '%s\n' "$key" "$host" | paid-tcp-relay admin --config paid.toml --action 
 | `allow` | `--key`, `--destination` | lets that pass record that destination again |
 | `unknown` | | lists quotes whose invoice the node does not know |
 | `unreadable` | | lists quotes about which the relay could make nothing of the node's last answer |
-| `settle-paid` | `--hash`, `--paid-at` | decides a quote of either list: paid at that time |
+| `settle-paid` | `--hash`, `--paid-at` | decides a quote whose invoice the node does not know: paid at that time |
 | `settle-unpaid` | `--hash` | decides a quote whose invoice the node does not know: never paid |
 
 A `--key` is the public half of a relay key and a `--hash` a payment hash, both as 64 lowercase hex digits. Times are in
@@ -363,16 +365,14 @@ invoice. Otherwise nothing changes. Quotes that ended unpaid in this way are kep
 `missing_invoices` goes on counting them.
 
 The node can also know the invoice and give an answer that the relay cannot use. It takes answers of up to 4 MiB about
-an invoice, which is room for a payment in 1300 parts with as many records as each can carry. The quote stays then,
-too, its buyer is answered `payment-unavailable`, and `unreadable_quotes` counts it. One such answer can be the end of a
-connection, and the next round takes the quote off the count. If it stays:
+an invoice. The quote stays then, too, its buyer is answered `payment-unavailable`, and `unreadable_quotes` counts it.
+One such answer can be the end of a connection, and the next round takes the quote off the count. If it stays:
 
 1. `--action unreadable` lists the payment hash and the public key of each.
-2. Look the invoice up on the node, by `lncli lookupinvoice` for one. It is paid only if its `state` is `SETTLED`, and
-   `settle_date` says when.
-3. `--action settle-paid` with that time starts the pass. The relay asks the node again first and refuses with 9 unless
-   it can read in the answer that this invoice is settled for its full price. If it refuses although the node
-   shows the payment, something between the two changes the answers: look at `lnd_host` and what stands before it.
+2. Look the invoice up on the node, by `lncli lookupinvoice` for one.
+3. Look for what makes the answer unusable: a changed `lnd_host`, something between the two, or an answer longer than
+   that. The relay settles the quote by itself as soon as it gets an answer that it can use, and nothing else settles
+   it, because no part of such an answer proves a payment.
 
 ## Backup and restore
 

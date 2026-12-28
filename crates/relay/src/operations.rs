@@ -199,7 +199,7 @@ impl InventoryStatus {
 
 /// The last inventory that was read, if any was.
 #[derive(Clone, Default)]
-pub struct LastInventory(Arc<Mutex<Option<ReadInventory>>>);
+pub struct LastInventory(Arc<Mutex<Option<ReadInventory>>>, Arc<tokio::sync::Mutex<()>>);
 
 /// When the read began, and what came of it.
 type ReadInventory = (Instant, Option<Arc<Inventory>>);
@@ -319,11 +319,21 @@ impl<B: Invoices> Relay<B> {
         }
     }
 
-    /// Reads the inventory on another thread.
+    /// Reads the inventory on another thread, or waits for a read that began after this was called. There is one
+    /// at a time, and it goes on when nobody waits for it any more, so a volume that hangs holds one thread.
     pub async fn read_inventory(&self) {
-        let (at, path) = (Instant::now(), self.config.inventory_file.clone());
-        let read = tokio::task::spawn_blocking(move || Inventory::load(&path)).await;
-        self.operations.inventory.keep(at, read.unwrap_or(Err(())));
+        let (asked, last) = (Instant::now(), self.operations.inventory.clone());
+        let turn = last.1.clone().lock_owned().await;
+        if held(&last.0).as_ref().is_some_and(|(at, _)| *at > asked) {
+            return;
+        }
+        let path = self.config.inventory_file.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            let at = Instant::now();
+            last.keep(at, Inventory::load(&path));
+        });
+        let _ = read.await;
     }
 
     fn inventory_status(&self) -> InventoryStatus {
@@ -565,7 +575,7 @@ impl<B: Invoices> Relay<B> {
             }
             match async { self.asking().await?.ended(hash).await }.await {
                 Ok(true) => old.push(Tidied { key: key.clone(), was: pass.clone(), left: None }),
-                Ok(false) | Err(InvoiceError::Missing | InvoiceError::Invalid | InvoiceError::Unread) => {
+                Ok(false) | Err(InvoiceError::Missing | InvoiceError::Invalid) => {
                     round.kept.insert(hash.clone());
                 }
                 error => {
@@ -873,7 +883,6 @@ mod tests {
         for (answer, missing, unreadable) in [
             (Err(InvoiceError::Invalid), 0, 2),
             (Ok(Some(NOW + 1)), 0, 0),
-            (Err(InvoiceError::Unread), 0, 2),
             (Err(InvoiceError::Missing), 2, 0),
         ] {
             relay.invoices.answers(answer);

@@ -64,8 +64,8 @@ keepalive_probes = 6
 
 # Upkeep
 resolver_poll = "1m"                # how often readiness asks whether the resolver answers
-maintenance_poll = "5s"             # how often the certificate and the inventory are read again; nothing is dialed
-                                    # by an inventory that was read three times as long ago
+maintenance_poll = "5s"             # how often the certificate and the inventory are read again; an inventory
+                                    # that was read three times as long ago counts as none
 tidy_interval = "10m"               # how often old records are looked through
 ended_hosts = "7d"                  # how long after its expiry a pass that ended keeps its destinations; the
                                     # newest block of the Lightning node has to be that late, too

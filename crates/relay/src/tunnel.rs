@@ -16,13 +16,17 @@ use std::{
     io::ErrorKind,
     net::{IpAddr, SocketAddr},
     pin::{Pin, pin},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     task::{Context, Poll, ready},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::OwnedSemaphorePermit,
+    task::yield_now,
     time::{Instant, sleep, sleep_until, timeout},
 };
 use tokio_tungstenite::tungstenite::{Error, Message, protocol::CloseFrame};
@@ -99,7 +103,8 @@ async fn finish(ws: &mut Ws, ending: Ending, unsent: Option<u64>, flow: &Flow<'_
 }
 
 /// Carries bytes both ways. A direction that waits, for its reader or for bandwidth, does not hold up the other;
-/// the first one that ends, ends both.
+/// the first one that ends, ends both. Only a destination that takes nothing more does not end the other direction at
+/// once: what it sent before still goes to the client.
 async fn bridge(
     ws: &mut Ws,
     tcp: &mut impl Io,
@@ -112,12 +117,20 @@ async fn bridge(
     // Held only within one poll.
     let shared = Mutex::new((ws, unsent));
     let (mut from, mut to) = tokio::io::split(tcp);
+    // Whether the destination takes nothing more, and whether that is only known from its silence.
+    let (broken, stalled) = (AtomicBool::new(false), AtomicBool::new(false));
     let down = async {
         let mut buf = [0; 16384];
         loop {
-            let read = match from.read(&mut buf).await {
-                Ok(0) => return Ending::Close(1000, ""),
-                Err(_) => return Ending::Close(1011, ""),
+            let mut piece = ReadBuf::new(&mut buf);
+            // A connection that has failed comes to an end by itself. A silent one may not, so nothing more is read.
+            let read = poll_fn(|cx| match stalled.load(Relaxed) {
+                true => Poll::Ready(Ok(())),
+                false => Pin::new(&mut from).poll_read(cx, &mut piece),
+            });
+            let read = match read.await.map(|()| piece.filled().len()) {
+                Ok(0) if !broken.load(Relaxed) => return Ending::Close(1000, ""),
+                Ok(0) | Err(_) => return Ending::Close(1011, ""),
                 Ok(read) => read,
             };
             flow.transfer(read.max(least)).await;
@@ -169,8 +182,14 @@ async fn bridge(
             };
             flow.transfer(cost - charged).await;
             charged = cost;
-            if to.write_all(&data).await.is_err() {
-                return Ending::Close(1011, "");
+            // After a failure the client is still heard, and its data dropped.
+            if !broken.load(Relaxed)
+                && let Err(e) = to.write_all(&data).await
+            {
+                broken.store(true, Relaxed);
+                stalled.store(e.kind() == ErrorKind::TimedOut, Relaxed);
+                // So that the other direction looks at it.
+                yield_now().await;
             }
         }
     };
@@ -411,7 +430,7 @@ impl<B: Invoices> Relay<B> {
             }
             // The lookup has a deadline of its own.
             let answers = self.lookup(&claim.key, host, port).await?;
-            self.eligible(&answers).map(|_| answers)
+            self.eligible(&answers).await.map(|_| answers)
         };
         let answers = tokio::select! { biased;
             ending = early(ws) => return Err(ending.into()),
@@ -481,8 +500,10 @@ impl<B: Invoices> Relay<B> {
         self.config.admit(answers, inventory.as_deref(), interfaces, self.now())
     }
 
-    /// The same with the operator's blocks.
-    pub fn eligible(&self, answers: &[SocketAddr]) -> Result<SocketAddr, Refusal> {
+    /// The same with the operator's blocks, by the inventory as it is now. If that cannot be read in time, nothing is
+    /// known to be safe.
+    pub async fn eligible(&self, answers: &[SocketAddr]) -> Result<SocketAddr, Refusal> {
+        timeout(timing().dns_timeout, self.read_inventory()).await.map_err(|_| Refusal::Address)?;
         let admitted = self.admitted(answers);
         held(&self.state).unblocked(answers, admitted)
     }
@@ -506,7 +527,15 @@ impl<B: Invoices> Relay<B> {
             }
         };
         let normal = matches!(ending, Ending::ReplyToClose | Ending::Close(1000 | 1011, _));
-        let ends = part(ws, tcp, ending, unsent, &session.flow, &self.limits);
+        let mut ends = pin!(part(ws, tcp, ending, unsent, &session.flow, &self.limits));
+        let ends = poll_fn(|cx| {
+            // As in the open tunnel: a revocation is before a step or after it.
+            let state = normal.then(|| held(&self.state));
+            if state.as_ref().is_some_and(|state| self.standing(state, &claim).is_err()) {
+                return Poll::Ready(());
+            }
+            ends.as_mut().poll(cx)
+        });
         tokio::select! { biased; _ = self.terminated(&claim), if normal => {}, _ = ends => {} }
     }
 }
@@ -520,7 +549,7 @@ mod tests {
         limits::Usage,
         testing::{HOST, Lab, Node, Signer, VISITOR, pass, relay_socket},
     };
-    use tokio::io::{DuplexStream, duplex};
+    use tokio::io::{AsyncReadExt, DuplexStream, duplex};
     use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
 
     /// A relay's side of a WebSocket over memory with the write bound beneath it, a client's side, and the
@@ -629,6 +658,53 @@ mod tests {
             assert_eq!(crate::testing::next(&mut client).await, Err((1000, String::new())));
         };
         tokio::join!(carry(&lab, server, tcp), peers);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_destination_that_takes_nothing_more_is_still_read_and_the_client_heard() {
+        let lab = Lab::new();
+        let answer: Vec<u8> = (0..40_000).map(|i| (i % 251) as u8).collect();
+        for text in [false, true] {
+            let (server, mut client, tcp, mut destination) = ends(&lab, 1024, 65536).await;
+            let peer = async {
+                destination.write_all(&answer).await.unwrap();
+                drop(destination);
+                client.send(Message::binary(b"too late".to_vec())).await.unwrap();
+                // Until the relay has tried to pass that on.
+                sleep(lab.config.limits.write_stall / 2).await;
+                if text {
+                    client.send(Message::text("x")).await.unwrap();
+                    return client;
+                }
+                let mut arrived = Vec::new();
+                while let Message::Binary(data) = client.next().await.unwrap().unwrap() {
+                    arrived.extend(data);
+                }
+                assert!(arrived == answer, "{}", arrived.len());
+                client
+            };
+            let said = tokio::join!(carry(&lab, server, tcp), peer).0;
+            assert_eq!(said, format!("Close({}, \"\")", if text { 1002 } else { 1011 }));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_destination_that_falls_silent_ends_the_tunnel_after_what_the_relay_has_read() {
+        let mut lab = Lab::new();
+        lab.config.limits.session_bytes_per_second = 100;
+        let (server, mut client, tcp, mut destination) = ends(&lab, 65536, 7000).await;
+        let peer = async {
+            // This takes 80 seconds of bandwidth, and then `write_stall` with nobody to take it.
+            client.send(Message::binary(vec![1; 8000])).await.unwrap();
+            sleep(Duration::from_secs(100)).await;
+            // This takes 70 more, so it still waits when the write is given up.
+            destination.write_all(&[2; 7000]).await.unwrap();
+            sleep(Duration::from_secs(50)).await;
+            destination.write_all(&[3; 100]).await.unwrap();
+            assert_eq!(client.next().await.unwrap().unwrap(), Message::binary(vec![2; 7000]));
+            assert_eq!(crate::testing::next(&mut client).await, Err((1011, String::new())));
+        };
+        assert_eq!(tokio::join!(carry(&lab, server, tcp), peer).0, "Close(1011, \"\")");
     }
 
     #[tokio::test(start_paused = true)]
