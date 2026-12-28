@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Notify, Semaphore, watch},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, watch},
     time::Instant,
 };
 
@@ -17,13 +17,16 @@ pub struct Usage {
     limits: Limits,
     pub total: Arc<Semaphore>,
     pub handshakes: Arc<Semaphore>,
+    pub controls: Arc<Semaphore>,
     /// How many requests are being answered. One that waits for its client is not.
     pub answering: watch::Sender<usize>,
     visitors: Mutex<Counts>,
     purchases: Mutex<Counts>,
+    records: Mutex<Windows<String>>,
     window_opened: Notify,
-    guests: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    fronts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    guests: Arc<Mutex<Places>>,
+    requests: Arc<Mutex<Places>>,
+    fronts: Arc<Mutex<Places>>,
     sessions: Mutex<HashMap<String, usize>>,
     bandwidth: tokio::sync::Mutex<Bucket>,
     questions: tokio::sync::Mutex<Bucket>,
@@ -39,11 +42,14 @@ impl Usage {
             limits: limits.clone(),
             total: Arc::new(Semaphore::new(limits.total_connections)),
             handshakes: Arc::new(Semaphore::new(limits.unauthenticated_connections)),
+            controls: Arc::new(Semaphore::new(limits.control_connections)),
             answering: watch::channel(0).0,
             visitors: counts(limits.visitor_window, limits.visitor_connections),
             purchases: counts(limits.purchase_window, limits.visitor_purchases),
+            records: Mutex::new(Windows::new(limits.record_window, usize::MAX)),
             window_opened: Notify::new(),
             guests: Arc::default(),
+            requests: Arc::default(),
             fronts: Arc::default(),
             sessions: Mutex::new(HashMap::new()),
             bandwidth: tokio::sync::Mutex::new(Bucket::new(limits.total_bytes_per_second)),
@@ -57,6 +63,21 @@ impl Usage {
         Answering(&self.answering)
     }
 
+    /// A complete control request holds this place through its reply.
+    pub fn control(&self, address: IpAddr) -> Option<(Guest, OwnedSemaphorePermit)> {
+        let limits = &self.limits;
+        let permit = self.controls.clone().try_acquire_owned().ok()?;
+        let guest = Guest::hold(
+            &self.requests,
+            visitor(address),
+            network(address),
+            (limits.control_connections, limits.control_per_visitor, limits.control_per_network),
+            0,
+        )?;
+        // The count goes first, so that whoever gets the permit finds room.
+        Some((guest, permit))
+    }
+
     /// Counts a connection. Only an IPv6 network has so many visitors that it needs a count of its own.
     pub fn visitor(&self, address: IpAddr) -> bool {
         let wide = address.to_canonical().is_ipv6();
@@ -64,17 +85,31 @@ impl Usage {
         self.charge(&self.visitors, address, wide.then_some(share))
     }
 
-    /// A place for a visitor. The last free ones go only to visitors that hold none.
+    /// A place for a visitor. The last free ones go only to networks that hold none.
     pub fn guest(&self, address: IpAddr) -> Option<Guest> {
-        let held: usize = held(&self.guests).values().sum();
-        let scarce = held >= self.limits.unauthenticated_connections - self.limits.unauthenticated_reserve;
-        let most = if scarce { 1 } else { self.limits.unauthenticated_per_visitor };
-        Guest::hold(&self.guests, visitor(address), most)
+        let limits = &self.limits;
+        Guest::hold(
+            &self.guests,
+            visitor(address),
+            network(address),
+            (
+                limits.unauthenticated_connections,
+                limits.unauthenticated_per_visitor,
+                limits.unauthenticated_per_network,
+            ),
+            limits.unauthenticated_reserve,
+        )
     }
 
     /// A place for a front that has not named its visitor yet.
     pub fn front(&self, address: IpAddr) -> Option<Guest> {
-        Guest::hold(&self.fronts, address, self.limits.unauthenticated_per_visitor)
+        Guest::hold(
+            &self.fronts,
+            address,
+            address,
+            (usize::MAX, self.limits.unauthenticated_per_visitor, usize::MAX),
+            0,
+        )
     }
 
     /// Counts a new invoice while `open` others wait for payment. The last places for one go only to networks that
@@ -86,6 +121,21 @@ impl Usage {
             false => Share { most: self.limits.network_purchases, others: self.limits.visitor_entries },
         };
         self.charge(&self.purchases, address, Some(share))
+    }
+
+    /// Counts an attempt by an active pass before its result is known.
+    pub fn record(&self, key: &str) -> bool {
+        let mut records = held(&self.records);
+        let (key, now, before) = (key.to_owned(), Instant::now(), records.deadline());
+        let share = Share { most: self.limits.record_attempts_per_pass, others: 0 };
+        if !records.room(key.clone(), share, now) {
+            return false;
+        }
+        records.count(key, now);
+        if before != records.deadline() {
+            self.window_opened.notify_one();
+        }
+        true
     }
 
     fn charge(&self, counts: &Mutex<Counts>, address: IpAddr, of_network: Option<Share>) -> bool {
@@ -100,12 +150,17 @@ impl Usage {
 
     /// Waits until the node may be asked one more question. Whoever came first asks first.
     pub async fn question(&self) {
-        self.questions.lock().await.take(1).await;
+        self.questions.lock().await.take(&mut 1).await;
     }
 
     pub async fn expire(&self) {
         loop {
             let now = Instant::now();
+            let record_deadline = {
+                let mut records = held(&self.records);
+                records.prune(now);
+                records.deadline()
+            };
             let next = [&self.visitors, &self.purchases]
                 .into_iter()
                 .filter_map(|counts| {
@@ -114,6 +169,7 @@ impl Usage {
                     counts.networks.prune(now);
                     counts.deadline()
                 })
+                .chain(record_deadline)
                 .min();
             if let Some(deadline) = next {
                 tokio::select! {
@@ -233,24 +289,47 @@ impl Drop for Answering<'_> {
     }
 }
 
+#[derive(Default)]
+struct Places {
+    total: usize,
+    visitors: HashMap<IpAddr, usize>,
+    networks: HashMap<IpAddr, usize>,
+}
+
 pub struct Guest {
-    guests: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    address: IpAddr,
+    places: Arc<Mutex<Places>>,
+    visitor: IpAddr,
+    network: IpAddr,
 }
 impl Guest {
-    fn hold(places: &Arc<Mutex<HashMap<IpAddr, usize>>>, address: IpAddr, most: usize) -> Option<Self> {
-        let mut guests = held(places);
-        if guests.get(&address).is_some_and(|count| *count >= most) {
+    fn hold(
+        places: &Arc<Mutex<Places>>,
+        visitor: IpAddr,
+        network: IpAddr,
+        (total, per_visitor, per_network): (usize, usize, usize),
+        reserve: usize,
+    ) -> Option<Self> {
+        let mut counts = held(places);
+        let neighbours = counts.networks.get(&network).copied().unwrap_or_default();
+        if counts.total >= total
+            || counts.visitors.get(&visitor).is_some_and(|count| *count >= per_visitor)
+            || neighbours >= per_network
+            || (counts.total >= total - reserve && neighbours != 0)
+        {
             return None;
         }
-        *guests.entry(address).or_default() += 1;
-        Some(Self { guests: places.clone(), address })
+        counts.total += 1;
+        *counts.visitors.entry(visitor).or_default() += 1;
+        *counts.networks.entry(network).or_default() += 1;
+        Some(Self { places: places.clone(), visitor, network })
     }
 }
 impl Drop for Guest {
     fn drop(&mut self) {
-        let mut guests = held(&self.guests);
-        release(&mut guests, &self.address);
+        let mut counts = held(&self.places);
+        counts.total -= 1;
+        release(&mut counts.visitors, &self.visitor);
+        release(&mut counts.networks, &self.network);
     }
 }
 
@@ -271,7 +350,7 @@ struct Windows<K> {
     counts: HashMap<Option<K>, usize>,
     expires: VecDeque<(Instant, Option<K>)>,
 }
-impl<K: Copy + Eq + Hash> Windows<K> {
+impl<K: Clone + Eq + Hash> Windows<K> {
     fn new(length: Duration, entries: usize) -> Self {
         Self { length, entries, counts: HashMap::new(), expires: VecDeque::new() }
     }
@@ -287,7 +366,7 @@ impl<K: Copy + Eq + Hash> Windows<K> {
     }
 
     fn place(&self, key: K) -> Option<K> {
-        let own = self.counts.contains_key(&Some(key)) || self.counts.len() < self.entries;
+        let own = self.counts.len() < self.entries || self.counts.contains_key(&Some(key.clone()));
         own.then_some(key)
     }
 
@@ -301,7 +380,7 @@ impl<K: Copy + Eq + Hash> Windows<K> {
 
     fn count(&mut self, key: K, now: Instant) {
         let place = self.place(key);
-        *self.counts.entry(place).or_insert_with(|| {
+        *self.counts.entry(place.clone()).or_insert_with(|| {
             self.expires.push_back((now + self.length, place));
             0
         }) += 1;
@@ -320,10 +399,16 @@ pub struct Flow<'a> {
 impl Flow<'_> {
     /// Waits until so many bytes may pass, in either direction.
     pub async fn transfer(&self, bytes: usize) {
+        self.settle(&mut [bytes; 2]).await;
+    }
+
+    /// The same for what is `owed` to the connection's own bucket and to the shared one. Whoever stops waiting finds
+    /// there what is left.
+    pub async fn settle(&self, [own, shared]: &mut [usize; 2]) {
         // Wait for local capacity first, then join the FIFO for the shared bucket.
         // Only the head waits for shared capacity, including for a large frame.
-        self.bandwidth.lock().await.take(bytes).await;
-        self.usage.bandwidth.lock().await.take(bytes).await;
+        self.bandwidth.lock().await.take(own).await;
+        self.usage.bandwidth.lock().await.take(shared).await;
     }
 }
 
@@ -344,13 +429,13 @@ impl Bucket {
         Self { updated: Instant::now(), rate: rate as f64, available: rate as f64 }
     }
 
-    async fn take(&mut self, mut bytes: usize) {
-        while bytes > 0 {
-            let chunk = bytes.min(self.rate as usize);
+    async fn take(&mut self, bytes: &mut usize) {
+        while *bytes > 0 {
+            let chunk = (*bytes).min(self.rate as usize);
             let wait = self.wait(chunk, Instant::now());
             if wait.is_zero() {
                 self.available -= chunk as f64;
-                bytes -= chunk;
+                *bytes -= chunk;
             } else {
                 tokio::time::sleep(wait).await;
             }
@@ -380,8 +465,8 @@ mod tests {
     #[test]
     fn visitor_windows_and_key_slots_are_bounded() {
         let usage = usage();
-        assert_eq!(usage.total.available_permits(), 160);
-        assert_eq!((usage.handshakes.available_permits(), defaults().tunnels()), (32, 128));
+        assert_eq!(usage.total.available_permits(), 192);
+        assert_eq!((usage.handshakes.available_permits(), defaults().tunnels()), (64, 128));
         let mut slots = Vec::new();
         for _ in 0..defaults().sessions_per_pass {
             slots.push(usage.session("first", []).unwrap());
@@ -511,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn the_last_places_go_to_visitors_that_hold_none() {
+    fn a_front_has_its_own_places_until_it_names_a_visitor() {
         let usage = usage();
         let address = |n: usize| IpAddr::from([192, 0, 2, n as u8]);
         let front = address(200);
@@ -519,14 +604,7 @@ mod tests {
         let _headers: Vec<_> =
             (0..defaults().unauthenticated_per_visitor).map(|_| usage.front(front).unwrap()).collect();
         assert!(usage.front(front).is_none());
-        let open = defaults().unauthenticated_connections - defaults().unauthenticated_reserve;
-        let _held: Vec<_> = (0..open)
-            .map(|n| usage.guest(address(n / defaults().unauthenticated_per_visitor)).unwrap())
-            .collect();
-        assert!(usage.guest(address(0)).is_none());
-        let _new = usage.guest(address(100)).unwrap();
-        assert!(usage.guest(address(100)).is_none());
-        assert!(usage.guest(address(101)).is_some());
+        assert!(usage.guest(front).is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -575,6 +653,18 @@ mod tests {
             _ = &mut large => {}
         }
         small.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whoever_stops_waiting_for_bandwidth_owes_only_the_rest() {
+        let usage = usage();
+        let flow = usage.flow();
+        usage.bandwidth.lock().await.available = 0.0;
+        let mut owed = [1000; 2];
+        assert!(tokio::time::timeout(Duration::ZERO, flow.settle(&mut owed)).await.is_err());
+        assert_eq!(owed, [0, 1000]);
+        flow.settle(&mut owed).await;
+        assert_eq!(owed, [0, 0]);
     }
 
     #[tokio::test(start_paused = true)]

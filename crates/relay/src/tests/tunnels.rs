@@ -37,6 +37,42 @@ use tokio_tungstenite::{
     },
 };
 
+#[tokio::test(start_paused = true)]
+async fn a_waiting_upload_distinguishes_transport_eof_from_a_client_close() {
+    let _clock = StoppedClock::new();
+    for close in [false, true] {
+        let (mut lab, holder) = (Lab::new(), Signer::new(1));
+        let burst = 2 * lab.config.limits.message_min_bytes;
+        lab.config.limits.session_bytes_per_second = burst;
+        lab.relay(Node::default()).update(&holder.public(), |_, _| Ok(pass(&[HOST]))).await.unwrap();
+        let (listener, outside) = destination().await;
+        *lab.world.outside.lock().unwrap() = outside;
+        let served = lab.serve().await;
+        advance(timing().window).await;
+        let (mut ws, answer) = served.tunnel(&holder, HOST, 22).await;
+        assert_eq!(answer, json!({"ok": true}));
+        let (mut destination, _) = listener.accept().await.unwrap();
+        ws.send(Message::binary(vec![1; burst])).await.unwrap();
+        let mut prefix = vec![0; burst];
+        destination.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(prefix, vec![1; burst]);
+        ws.send(Message::binary(vec![2])).await.unwrap();
+        if close {
+            ws.send(Message::Close(Some(CloseFrame { code: 1000.into(), reason: "".into() }))).await.unwrap();
+            assert_eq!(next(&mut ws).await, Err((1000, String::new())));
+        }
+        drop(ws);
+        // Without a Close the tunnel ends while the byte still waits for bandwidth.
+        if close {
+            advance(Duration::from_secs(1)).await;
+        }
+        let mut remaining = Vec::new();
+        destination.read_to_end(&mut remaining).await.unwrap();
+        destination.shutdown().await.unwrap();
+        assert_eq!(remaining, if close { &[2][..] } else { &[] });
+    }
+}
+
 /// Asks until the relay sells, which is once it has heard from its node.
 async fn selling(served: &Served<'_>) -> Value {
     loop {

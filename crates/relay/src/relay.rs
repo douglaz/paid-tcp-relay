@@ -20,7 +20,7 @@ use std::{
     fs::File,
     net::{IpAddr, SocketAddr},
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{Arc, Mutex, MutexGuard},
 };
 use tokio::{
     sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, watch},
@@ -44,11 +44,15 @@ pub struct State {
     pub records: Records,
     /// Cleared when a write may not survive a crash. Nothing is served from a ledger in doubt.
     pub durable: bool,
+    /// A recovery comparison found different records or starts on disk.
+    pub ledger_mismatch: bool,
     /// The starts behind this state. The last one is this process, with the number of the last change.
     pub starts: Vec<ledger::Start>,
     /// The number that `starts.json` holds. It is behind only after a change whose number could not be written,
     /// and until it is, no copy is made.
     pub numbered: u64,
+    /// The starts last read from disk or written there by this process.
+    stored_starts: Vec<ledger::Start>,
     /// Keys a new invoice is being made for.
     pub issuing: BTreeSet<String>,
     /// Payment hashes of quotes the node has no record of, as of its last answer.
@@ -186,6 +190,30 @@ pub struct Writer {
     until: Instant,
 }
 
+struct Queue {
+    available: Arc<Semaphore>,
+    holders: usize,
+}
+
+/// A place in a queue, including while waiting to take a turn.
+pub struct Turn<'a> {
+    queues: &'a Mutex<HashMap<String, Queue>>,
+    key: &'a str,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut queues = held(self.queues);
+        drop(self.permit.take());
+        let queue = queues.get_mut(self.key).expect("a holder keeps its queue");
+        queue.holders -= 1;
+        if queue.holders == 0 {
+            queues.remove(self.key);
+        }
+    }
+}
+
 impl Writer {
     pub fn after(self, copy: OwnedMutexGuard<()>) -> Self {
         Self { copy: Some(copy.into()), ..self }
@@ -214,18 +242,28 @@ fn write(state: &Mutex<State>, dir: &Path, directory: &File, edit: Edit, trim: b
 
 /// Makes `starts.json` say how far the stored state is.
 fn store_number(state: &Mutex<State>, dir: &Path, directory: &File) -> Result<(), ()> {
-    let (starts, number) = {
+    let starts = {
         let state = held(state);
         if !state.durable || state.numbered == state.number() {
             return state.durable.then_some(()).ok_or(());
         }
-        (state.starts.clone(), state.number())
+        state.starts.clone()
     };
+    write_number(state, dir, directory, starts)
+}
+
+fn write_number(
+    state: &Mutex<State>,
+    dir: &Path,
+    directory: &File,
+    starts: Vec<ledger::Start>,
+) -> Result<(), ()> {
     ledger::replace(dir, ledger::STARTS, &starts)?;
     let durable = directory.sync_all().is_ok();
     let mut state = held(state);
     state.durable &= durable;
-    state.numbered = number;
+    state.numbered = starts.last().map_or(0, |start| start.number);
+    state.stored_starts = starts;
     durable.then_some(()).ok_or(())
 }
 
@@ -242,7 +280,7 @@ pub struct Relay<B = Lnd> {
     /// Set once the relay ends.
     pub stopping: watch::Sender<bool>,
     /// The turns of those who ask now: the node about a quote, by its payment hash, or the resolver for a pass.
-    turns: Mutex<HashMap<String, Weak<Semaphore>>>,
+    turns: Mutex<HashMap<String, Queue>>,
     pub usage: Usage,
     pub operations: Operations,
     /// The state directory, locked against a second process.
@@ -279,18 +317,14 @@ impl<B: Invoices> Relay<B> {
         }
         let restart = dir.join("passes.json").try_exists().map_err(|_| ())?;
         let mut records = Records::read(dir).map_err(|_| ())?;
-        let mut starts = ledger::starts(dir)?;
+        let stored_starts = ledger::starts(dir)?;
+        let mut starts = stored_starts.clone();
         ledger::start(&mut starts)?;
         // A removal stands even if the pass still lists the host, as it does after a stop between the
         // two writes.
-        let book = Arc::make_mut(&mut records.passes);
-        for (key, hosts) in records.removed.iter() {
-            if let Some(pass) = book.get_mut(key) {
-                pass.hosts.retain(|host| !hosts.contains(host));
-            }
-        }
+        records.exclude_removed();
         if !restart {
-            ledger::replace(dir, "passes.json", book)?;
+            ledger::replace(dir, "passes.json", &records.passes)?;
             directory.sync_all().map_err(|_| ())?;
         }
         let operations = Operations::default();
@@ -304,8 +338,10 @@ impl<B: Invoices> Relay<B> {
             state: Arc::new(Mutex::new(State {
                 records,
                 durable: true,
+                ledger_mismatch: false,
                 starts,
                 numbered: 0,
+                stored_starts,
                 issuing: BTreeSet::new(),
                 unknown: BTreeSet::new(),
                 unreadable: BTreeSet::new(),
@@ -356,6 +392,43 @@ impl<B: Invoices> Relay<B> {
         timeout_at(writer.until, written).await.map_err(|_| ())?.map_err(|_| ())?
     }
 
+    /// Makes the ledger durable after a write that may not be, if the disk still holds the same: a sync that failed
+    /// is not made good by a later one, so every file is written anew. The worker keeps the ledger to itself even if
+    /// the caller stops waiting for the volume.
+    pub async fn recover_ledger_once(&self) {
+        let Ok(turn) = self.writing.clone().try_lock_owned() else { return };
+        let (mut records, stored_starts, starts) = {
+            let state = held(&self.state);
+            if state.durable || state.ledger_mismatch || state.closed {
+                return;
+            }
+            (state.records.clone(), state.stored_starts.clone(), state.starts.clone())
+        };
+        let (dir, directory, state) =
+            (self.config.state_dir.clone(), self.directory.clone(), self.state.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            let mut on_disk = Records::read(&dir).map_err(|_| ())?;
+            records.exclude_removed();
+            on_disk.exclude_removed();
+            if records != on_disk || stored_starts != ledger::starts(&dir)? {
+                held(&state).ledger_mismatch = true;
+                log(format_args!(
+                    "the ledger on disk differs from memory: check state_dir before restarting"
+                ));
+                return Err(());
+            }
+            records.store(&dir)?;
+            write_number(&state, &dir, &directory, starts)?;
+            let mut state = held(&state);
+            state.records = records;
+            state.durable = true;
+            state.changes.send_replace(());
+            Ok(())
+        })
+        .await;
+    }
+
     /// Ready once the relay ends.
     pub async fn stopped(&self) {
         let _ = self.stopping.subscribe().wait_for(|stopping| *stopping).await;
@@ -380,6 +453,7 @@ impl<B: Invoices> Relay<B> {
         let mut answering = self.usage.answering.subscribe();
         let ended = async {
             let _ = self.usage.total.acquire_many(total_connections as u32).await;
+            let _ = self.usage.controls.acquire_many(self.limits.control_connections as u32).await;
             let _ = answering.wait_for(|requests| *requests == 0).await;
         };
         // The rest of the time is for the ledger and its copy.
@@ -583,10 +657,11 @@ impl<B: Invoices> Relay<B> {
     /// counts as time of its lookup.
     pub async fn lookup(&self, key: &str, host: &str, port: u16) -> Result<Vec<SocketAddr>, Refusal> {
         let until = Instant::now() + timing().dns_timeout;
+        let of;
         let _turn = match host.parse::<IpAddr>() {
             Ok(_) => None,
             Err(_) => {
-                let of = format!("names of {key}");
+                of = format!("names of {key}");
                 let turn = timeout_at(until, self.turn(&of, self.limits.lookups_per_pass)).await;
                 Some(turn.map_err(|_| Refusal::ResolverTimeout)?)
             }
@@ -596,16 +671,18 @@ impl<B: Invoices> Relay<B> {
 
     /// One of so many `places` for the same thing. A quote has one: whoever holds it asks the node and applies the
     /// answer, so that no answer finds its quote decided by another one meanwhile.
-    pub async fn turn(&self, of: &str, places: usize) -> OwnedSemaphorePermit {
-        let turn = {
+    pub async fn turn<'a>(&'a self, of: &'a str, places: usize) -> Turn<'a> {
+        let available = {
             let mut turns = held(&self.turns);
-            turns.retain(|_, turn| turn.strong_count() > 0);
-            let known = turns.get(of).and_then(Weak::upgrade);
-            let turn = known.unwrap_or_else(|| Arc::new(Semaphore::new(places)));
-            turns.insert(of.to_owned(), Arc::downgrade(&turn));
-            turn
+            let queue = turns
+                .entry(of.to_owned())
+                .or_insert_with(|| Queue { available: Arc::new(Semaphore::new(places)), holders: 0 });
+            queue.holders += 1;
+            queue.available.clone()
         };
-        turn.acquire_owned().await.expect("nobody closes it")
+        let mut turn = Turn { queues: &self.turns, key: of, permit: None };
+        turn.permit = Some(available.acquire_owned().await.expect("nobody closes it"));
+        turn
     }
 
     /// Asks the node about one quote and records what it says (`PAS-11`). An error means that nobody
@@ -616,6 +693,16 @@ impl<B: Invoices> Relay<B> {
         key: &str,
         invoice: &Invoice,
         lapsed: Option<&Mutex<Vec<Tidied>>>,
+    ) -> Result<Pass, ()> {
+        self.settle_quote(key, invoice, lapsed, true).await
+    }
+
+    async fn settle_quote(
+        &self,
+        key: &str,
+        invoice: &Invoice,
+        lapsed: Option<&Mutex<Vec<Tidied>>>,
+        reuse_answer: bool,
     ) -> Result<Pass, ()> {
         let until = lapsed.is_none().then(|| Instant::now() + self.limits.request_timeout);
         let _turn = within(until, self.turn(&invoice.hash, 1)).await?;
@@ -628,7 +715,10 @@ impl<B: Invoices> Relay<B> {
             }
             // The word of a moment ago still holds.
             let last = state.answered.get(&invoice.hash);
-            if last.is_some_and(|at| at.elapsed() < self.limits.answer_reuse) && !self.wrong_node() {
+            if reuse_answer
+                && last.is_some_and(|at| at.elapsed() < self.limits.answer_reuse)
+                && !self.wrong_node()
+            {
                 return Ok(pass.clone());
             }
         }
@@ -700,6 +790,10 @@ impl<B: Invoices> Relay<B> {
     /// Ends a pass for good (`PAS-5`, `PAS-9`). A key without one has nothing to revoke, and one that is
     /// revoked already needs no change.
     pub async fn revoke(&self, key: &str) -> Result<(), ()> {
+        let open = held(&self.state).records.passes.get(key).and_then(|pass| pass.pending.clone());
+        if let Some(invoice) = open {
+            self.settle_quote(key, &invoice, None, false).await?;
+        }
         let writer = self.writer().await?;
         let pass = held(&self.state).records.passes.get(key).cloned();
         let mut pass = pass.filter(|pass| pass.pending.is_none() && pass.began()).ok_or(())?;
@@ -708,5 +802,24 @@ impl<B: Invoices> Relay<B> {
             self.store(&writer, Edit::Pass(key.into(), pass)).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{Lab, Node};
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_holder_gives_back_the_lookup_queue() {
+        let lab = Lab::new();
+        let relay = lab.relay(Node::default());
+        let key = "names of a pass";
+        let first = relay.turn(key, 1).await;
+        let until = Instant::now();
+        assert!(timeout_at(until, relay.turn(key, 1)).await.is_err());
+        assert!(held(&relay.turns).contains_key(key));
+        drop(first);
+        assert!(!held(&relay.turns).contains_key(key));
     }
 }

@@ -314,35 +314,6 @@ async fn a_connection_leaves_nothing_behind() {
     }
 }
 
-#[tokio::test]
-async fn the_last_places_behind_a_front_go_to_visitors_that_hold_none() {
-    let process = Process::start(&[], true).await;
-    let (served, limits) = (process.served(), &process.lab.config.limits);
-    let visitor = |n: usize| Ipv4Addr::new(198, 51, 100, n as u8);
-    // A connection that got a place and says nothing ends too, but not as soon.
-    let soon = limits.proxy_timeout / 2;
-    let mut held = Vec::new();
-    for n in 0..limits.unauthenticated_connections - limits.unauthenticated_reserve {
-        let named = visitor(n / limits.unauthenticated_per_visitor);
-        held.push(served.tls_over(process.through_front(named).await).await);
-    }
-    // From here on everybody gets one place.
-    for n in 0..limits.unauthenticated_reserve {
-        let mut tls = served.tls_over(process.through_front(visitor(100 + n)).await).await;
-        let mut second = process.through_front(visitor(100 + n)).await;
-        let refused = timeout(soon, second.read_u8()).await;
-        assert!(refused.expect("a second place").is_err());
-        // The last one gets its answer, too, and gives its place back.
-        tls.write_all(b"GET /pass HTTP/1.1\r\nHost: relay.example\r\n\r\n").await.unwrap();
-        let mut reply = String::new();
-        let _ = tls.read_to_string(&mut reply).await;
-        assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
-        held.push(served.tls_over(process.through_front(visitor(100 + n)).await).await);
-    }
-    let mut late = process.through_front(visitor(200)).await;
-    assert!(timeout(soon, late.read_u8()).await.expect("no place is left").is_err());
-}
-
 /// How the program ends, which it has to do in time.
 async fn ended(child: &mut Child, within: Duration) -> std::process::ExitStatus {
     let ended = async {

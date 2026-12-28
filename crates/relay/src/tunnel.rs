@@ -30,7 +30,7 @@ use tokio::{
     task::yield_now,
     time::{Instant, sleep, sleep_until, timeout},
 };
-use tokio_tungstenite::tungstenite::{Error, Message, protocol::CloseFrame};
+use tokio_tungstenite::tungstenite::{Bytes, Error, Message, protocol::CloseFrame};
 
 /// Why a connection ends before OK.
 enum Stop {
@@ -103,14 +103,22 @@ async fn finish(ws: &mut Ws, ending: Ending, unsent: Option<u64>, flow: &Flow<'_
     net::close(ws, (code, reason), instead, flow, within).await;
 }
 
+/// What the destination has not taken yet of the last message, and what it still owes for bandwidth.
+#[derive(Default)]
+struct Rest {
+    data: Bytes,
+    owed: [usize; 2],
+}
+
 /// Carries bytes both ways. A direction that waits, for its reader or for bandwidth, does not hold up the other;
 /// the first one that ends, ends both. Only a destination that takes nothing more does not end the other direction at
-/// once: what it sent before still goes to the client.
+/// once: what it sent before still goes to the client. `rest` counts when a client closes.
 async fn bridge(
     ws: &mut Ws,
     tcp: &mut impl Io,
     flow: &Flow<'_>,
     unsent: &mut Option<u64>,
+    rest: &mut Rest,
     most: usize,
 ) -> Ending {
     let (least, mut charged) = (ws.get_ref().least, ws.get_ref().cost);
@@ -156,45 +164,76 @@ async fn bridge(
             }
         }
     };
+    let read = |charged| {
+        let shared = &shared;
+        poll_fn(move |cx| poll_upload(held(shared).0, charged, most, cx))
+    };
     let up = async {
+        let mut ahead = None;
         loop {
-            // The library says nothing of a fragment, so the cost can grow without a message.
-            let (frame, cost, text) = poll_fn(|cx| {
-                let (ws, _) = &mut *held(&shared);
-                let frame = ws.poll_next_unpin(cx);
-                let Watched { cost, text, .. } = *ws.get_ref();
-                let waits = frame.is_pending() && cost == charged && !text;
-                if waits { Poll::Pending } else { Poll::Ready((frame, cost, text)) }
-            })
-            .await;
-            let data = match frame {
-                // The library's own bound also has room for an AUTH, which may be larger.
-                Poll::Ready(Some(Ok(Message::Binary(data)))) if data.len() > most => {
-                    return Ending::Close(1009, "");
-                }
-                Poll::Ready(Some(Ok(Message::Binary(data)))) => data,
-                // Everything before the text has gone on.
-                Poll::Pending if text => return Ending::Close(1002, ""),
-                Poll::Pending
-                | Poll::Ready(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)))) => {
-                    Default::default()
-                }
-                Poll::Ready(other) => return ended(other),
+            let next = match ahead.take() {
+                Some(next) => next,
+                None => read(charged).await,
             };
-            flow.transfer(cost - charged).await;
-            charged = cost;
+            let (data, cost) = match next {
+                Ok(data) => data,
+                Err(ending) => return ending,
+            };
             // After a failure the client is still heard, and its data dropped.
-            if !broken.load(Relaxed)
-                && let Err(e) = to.write_all(&data).await
-            {
-                broken.store(true, Relaxed);
-                stalled.store(e.kind() == ErrorKind::TimedOut, Relaxed);
-                // So that the other direction looks at it.
-                yield_now().await;
+            let data = if broken.load(Relaxed) { Bytes::new() } else { data };
+            *rest = Rest { data, owed: [cost - charged; 2] };
+            let mut write = pin!(async {
+                let Rest { data, owed } = &mut *rest;
+                flow.settle(owed).await;
+                if let Err(e) = to.write_all_buf(data).await {
+                    data.clear();
+                    broken.store(true, Relaxed);
+                    stalled.store(e.kind() == ErrorKind::TimedOut, Relaxed);
+                    yield_now().await;
+                }
+            });
+            // What the destination takes at once goes on. While it does not, the client is heard, with room for one
+            // result ahead of the write.
+            tokio::select! { biased;
+                _ = &mut write => {},
+                next = read(cost) => match next {
+                    // After a Close, `deliver` brings the rest to the destination. A violation discards it.
+                    Err(ending) => return ending,
+                    next => {
+                        ahead = Some(next);
+                        write.await;
+                    }
+                },
             }
+            charged = cost;
         }
     };
     tokio::select! { ending = down => ending, ending = up => ending }
+}
+
+fn poll_upload(
+    ws: &mut Ws,
+    charged: usize,
+    most: usize,
+    cx: &mut Context<'_>,
+) -> Poll<Result<(Bytes, usize), Ending>> {
+    let frame = ws.poll_next_unpin(cx);
+    let Watched { cost, text, .. } = *ws.get_ref();
+    let data = match frame {
+        // The library's own bound also has room for an AUTH, which may be larger.
+        Poll::Ready(Some(Ok(Message::Binary(data)))) if data.len() > most => {
+            return Poll::Ready(Err(Ending::Close(1009, "")));
+        }
+        Poll::Ready(Some(Ok(Message::Binary(data)))) => data,
+        Poll::Pending if text => return Poll::Ready(Err(Ending::Close(1002, ""))),
+        // The library says nothing of a fragment, so the cost can grow without a message.
+        Poll::Pending if cost == charged => return Poll::Pending,
+        Poll::Pending | Poll::Ready(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)))) => {
+            Bytes::new()
+        }
+        Poll::Ready(other) => return Poll::Ready(Err(ended(other))),
+    };
+    Poll::Ready(Ok((data, cost)))
 }
 
 /// Ends both sides of an open tunnel.
@@ -202,7 +241,7 @@ async fn part(
     mut ws: Ws,
     mut tcp: impl Io,
     ending: Ending,
-    unsent: Option<u64>,
+    (unsent, rest): (Option<u64>, Rest),
     flow: &Flow<'_>,
     limits: &Limits,
 ) {
@@ -214,7 +253,7 @@ async fn part(
                 let _ = ws.flush().await;
                 drop(ws);
             };
-            tokio::join!(answer, deliver(&mut tcp, flow, least, limits.write_stall));
+            tokio::join!(answer, deliver(&mut tcp, rest, flow, least, limits.write_stall));
         }
         // The destination's end, or its failure.
         Ending::Close(code @ (1000 | 1011), _) => {
@@ -228,12 +267,24 @@ async fn part(
     }
 }
 
-/// Lets the destination have all that was written to it, and then the end of the stream. What it still sends is
-/// read and dropped.
-async fn deliver(tcp: &mut impl Io, flow: &Flow<'_>, least: usize, within: Duration) {
+/// Lets the destination have the `rest`, all that was written to it before, and then the end of the stream. What it
+/// still sends is read and dropped meanwhile, because it may take nothing until somebody reads that.
+async fn deliver(tcp: &mut impl Io, rest: Rest, flow: &Flow<'_>, least: usize, within: Duration) {
     let (mut from, mut to) = tokio::io::split(tcp);
+    let Rest { mut data, mut owed } = rest;
+    let mut paid = pin!(maybe_done(flow.settle(&mut owed)));
+    let end = |cx: &mut Context<'_>| {
+        ready!(paid.as_mut().poll(cx));
+        while !data.is_empty() {
+            match ready!(Pin::new(&mut to).poll_write(cx, &data))? {
+                0 => return Poll::Ready(Err(ErrorKind::WriteZero.into())),
+                written => drop(data.split_to(written)),
+            }
+        }
+        Pin::new(&mut to).poll_shutdown(cx)
+    };
     let read = |cx: &mut Context<'_>, buf: &mut ReadBuf<'_>| Pin::new(&mut from).poll_read(cx, buf);
-    outlast(|cx| Pin::new(&mut to).poll_shutdown(cx), discard(read, flow, least), within).await;
+    outlast(end, discard(read, flow, least), within).await;
 }
 
 /// Lets the client have what waits for it and then this Close, which it may answer.
@@ -511,9 +562,10 @@ impl<B: Invoices> Relay<B> {
 
     async fn forward(&self, mut ws: Ws, opened: Opened<'_, impl Io>) {
         let Opened { mut tcp, session, claim } = opened;
-        let mut unsent = None;
+        let (mut unsent, mut rest) = (None, Rest::default());
+        let most = self.limits.message_max_bytes;
         let ending = {
-            let bridge = bridge(&mut ws, &mut tcp, &session.flow, &mut unsent, self.limits.message_max_bytes);
+            let bridge = bridge(&mut ws, &mut tcp, &session.flow, &mut unsent, &mut rest, most);
             tokio::pin!(bridge);
             let forward = poll_fn(|cx| {
                 let state = held(&self.state);
@@ -528,7 +580,7 @@ impl<B: Invoices> Relay<B> {
             }
         };
         let normal = matches!(ending, Ending::ReplyToClose | Ending::Close(1000 | 1011, _));
-        let mut ends = pin!(part(ws, tcp, ending, unsent, &session.flow, &self.limits));
+        let mut ends = pin!(part(ws, tcp, ending, (unsent, rest), &session.flow, &self.limits));
         let ends = poll_fn(|cx| {
             // As in the open tunnel: a revocation is before a step or after it.
             let state = normal.then(|| held(&self.state));
@@ -575,11 +627,11 @@ mod tests {
     async fn carry(lab: &Lab, mut server: Ws, mut tcp: impl Io) -> String {
         let usage = Usage::new(&lab.config.limits);
         let flow = usage.flow();
-        let mut unsent = None;
-        let ending =
-            bridge(&mut server, &mut tcp, &flow, &mut unsent, lab.config.limits.message_max_bytes).await;
+        let (mut unsent, mut rest) = (None, Rest::default());
+        let most = lab.config.limits.message_max_bytes;
+        let ending = bridge(&mut server, &mut tcp, &flow, &mut unsent, &mut rest, most).await;
         let said = format!("{ending:?}");
-        part(server, tcp, ending, unsent, &flow, &lab.config.limits).await;
+        part(server, tcp, ending, (unsent, rest), &flow, &lab.config.limits).await;
         said
     }
 
@@ -687,6 +739,40 @@ mod tests {
             let said = tokio::join!(carry(&lab, server, tcp), peer).0;
             assert_eq!(said, format!("Close({}, \"\")", if text { 1002 } else { 1011 }));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_close_that_overtakes_a_blocked_upload_leaves_it_whole() {
+        let lab = Lab::new();
+        let (server, mut client, tcp, mut destination) = ends(&lab, 65536, 1000).await;
+        let peer = async {
+            client.send(Message::binary(vec![1; 5000])).await.unwrap();
+            client.send(Message::Close(None)).await.unwrap();
+            // It reads nothing before its own output is taken, and the client reads none of that.
+            destination.write_all(&[2; 200_000]).await.unwrap();
+            let mut arrived = Vec::new();
+            destination.read_to_end(&mut arrived).await.unwrap();
+            assert_eq!(arrived, vec![1; 5000]);
+            drop(destination);
+        };
+        let start = Instant::now();
+        assert_eq!(tokio::join!(carry(&lab, server, tcp), peer).0, "ReplyToClose");
+        assert!(start.elapsed() < lab.config.limits.write_stall);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_violation_does_not_wait_for_a_blocked_upload() {
+        let lab = Lab::new();
+        let (server, mut client, tcp, _destination) = ends(&lab, 65536, 1000).await;
+        let peer = async {
+            client.send(Message::binary(vec![1; 5000])).await.unwrap();
+            sleep(Duration::from_secs(1)).await;
+            client.send(Message::text("no text")).await.unwrap();
+            assert_eq!(crate::testing::next(&mut client).await, Err((1002, String::new())));
+        };
+        let start = Instant::now();
+        assert_eq!(tokio::join!(carry(&lab, server, tcp), peer).0, "Close(1002, \"\")");
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test(start_paused = true)]

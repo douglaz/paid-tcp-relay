@@ -187,10 +187,37 @@ total_connections = 256
 The figures the specification names come from [`bundle/timing.toml`](../bundle/timing.toml). They are part of
 the program, and no setting changes them (`OPR-7`).
 
-`unauthenticated_connections` of the `total_connections` stay free for new visitors and for `/pass`. The rest is
-how many tunnels can be open at once, and one more is refused as `pace`. Every tunnel takes two sockets, so
-raise the limit of open files with `total_connections`. [`docs/load-figures.md`](load-figures.md) says what one machine
-carried, and how to measure yours.
+`unauthenticated_connections` of the `total_connections` are for new connections, from acceptance through OK
+or while reading an HTTP request. The rest is how many tunnels can be open at once, and one more is refused as
+`pace`. The defaults give 64 places to new connections and 128 to tunnels. An explicit `total_connections`
+without `unauthenticated_connections` keeps the previous allocation of 32 places for new connections.
+Every tunnel takes two sockets, so raise the limit of open files with `total_connections`.
+[`docs/load-figures.md`](load-figures.md) says what one machine carried, and how to measure yours.
+
+One IPv4 address or IPv6 /64 shares `unauthenticated_per_visitor` places. One IPv4 /24 or IPv6 /48 shares
+`unauthenticated_per_network` places. The defaults of 12 and 24 let several clients start together behind one
+provider while leaving room for other networks. The last `unauthenticated_reserve` places, 16 by default,
+go to networks with no connection in hand. Clients sharing an address or network may have to retry once a
+connection makes room. A front that supplies no visitor address shares one visitor count across those requests.
+Until its PROXY header is here, a connection counts for the address of its front, which holds
+`unauthenticated_per_visitor` of them at most.
+
+`check-config` requires the visitor limit to fit within the network limit, the network limit within the places
+for new connections, and the reserve below those places. Default limits shrink to fit a smaller pool,
+and the default reserve takes at most a quarter of it. A visitor limit of your own above the default network limit
+raises that with it.
+
+A complete `POST /pass` moves to its own places while the relay answers it, including waits for the node,
+the resolver and the ledger. `control_connections`, `control_per_visitor` and `control_per_network` bound
+those requests at 32, 8 and 16 by default. The visitor limit fits within the network limit, which fits
+within the total. A request beyond a share is closed without an answer, so the client asks again. The relay waits for
+requests in hand on stop. Include the control places when budgeting sockets for the relay.
+
+Each active pass can try to add destinations `record_attempts_per_pass` times per `record_window`, 32 times
+per minute by default. The relay counts attempts before it knows their result. An already recorded host
+can be confirmed without using a place in the window. When the window is full, the relay answers further
+attempts with HTTP 403 and `{"status":"refused"}`. The count stays in memory for that pass's current
+window and carries no visitor address or destination.
 
 Two rules keep a tunnel for each active pass. Both count paid passes only: an unpaid quote holds no place.
 
@@ -216,6 +243,9 @@ higher it is, the more passes can be paid at once, and the fewer further tunnels
 
 ### Open quotes
 
+A holder's signed `revoke` checks an open quote at the node once, within the same time limits as
+`status`. If the node confirms payment, the relay records the payment and then revokes the pass.
+
 At most `max_pending` invoices wait for payment at a time. A visitor, which is one IPv4 address or one IPv6 /64, gets
 `visitor_purchases` new ones in each `purchase_window`, and the network around it, an IPv4 /24 or an IPv6 /48,
 `network_purchases`. More are answered `purchase-limit`. An attempt counts also when the node then makes no invoice.
@@ -236,6 +266,10 @@ before. Two things to keep when you change these figures:
 them. A WebSocket frame smaller than `message_min_bytes`, such as a ping or an empty message, costs that much, and
 so does a smaller piece from a destination. The directions of a tunnel do not wait for each other, but a write that
 makes no progress for `write_stall` ends the tunnel.
+
+While an upload waits for bandwidth or for the destination to take bytes, the relay listens for the client's
+end with room to read one message ahead. An abrupt end releases the tunnel when detected. A WebSocket Close
+still lets the preceding upload finish, while what the destination sends is read and dropped. Backpressure resumes when the message read ahead is waiting for its turn.
 
 When one side ends a tunnel, the other one still gets everything that came before (`WIR-12`, `WIR-13`): the destination
 after a client's Close, and the client, with the Close at the end, after the destination's. Until that is done and the
@@ -263,7 +297,7 @@ answers. It says nothing about the relay's state, and not that a tunnel can be o
 
 | Member | Good value | Otherwise |
 |---|---|---|
-| `ledger` | `ok` | `unavailable`: the state could not be written: free the disk and start the relay again. `slow`: a change has been on its way to `state_dir` for longer than `ledger_timeout`: look at the volume |
+| `ledger` | `ok` | `unavailable`: the state may have an unsynced change. Check the volume. `differs from disk`: inspect the ledger and use [Backup and restore](#backup-and-restore) before restarting. `slow`: a change has been on its way to `state_dir` for longer than `ledger_timeout` |
 | `inventory` | `current` | replace the inventory. `cannot be read in time`: look at the volume of `inventory_file` |
 | `interfaces` | `ok` | the machine's addresses cannot be listed: allow `AF_NETLINK` |
 | `resolver` | `ok` | the resolver does not answer, or cannot resolve: no name can be reached, only numeric destinations |
@@ -277,6 +311,9 @@ answers. It says nothing about the relay's state, and not that a tunnel can be o
 | `unreadable_quotes` | `0` | open quotes about which the relay could make nothing of the node's last answer; a count that stays needs a look: see [Payments that need a decision](#payments-that-need-a-decision) |
 
 The node, the resolver, the copies and a slow ledger do not make the relay unready, so watch those members as well.
+After a state write of uncertain durability, the relay looks at the volume every `maintenance_poll`. It checks the
+records and starts on disk against memory, writes and syncs the files of the ledger anew, and then its change number.
+Only after that it becomes ready and can resume sales. A difference keeps it unready with sales paused.
 
 A slow volume under `state_dir` holds up no tunnel. Only what needs a change waits for it: a purchase, a record, a
 revocation and the operator's commands. Each waits for `ledger_timeout` and is then refused, while the change goes on
@@ -402,7 +439,7 @@ The program writes three kinds of copies to `backup_dir`:
 |---|---|---|
 | `newest.json` | all five files, as its members `passes`, `blocked`, `removed`, `missing` and `starts` | after every change |
 | `ledger-N.json`, `removed-N.json` | the passes and the blocks; the removals, if there are any | at each start and at `backup_interval`; the last `backup_keep` stay |
-| `daily-N.json` | the same as `newest.json` | first of each day; the last `backup_days` of them stay, however often the program starts |
+| `daily-N.json` | the same as `newest.json` | first of each day, with the last `backup_days` through today kept. Copies dated later stay outside the count |
 
 A buyer is shown an invoice only once `newest.json` holds its quote. So it knows every invoice that anyone can pay.
 Keep the copies on another volume, and as private as the state. The holder has no copy of a pass: what is lost here
@@ -429,10 +466,12 @@ To restore:
 **If `newest.json` is missing or is not valid JSON**, the second choice is the `ledger-N.json` with the highest number
 that is valid. In step 2, write its `passes` and `blocked` to files of those names, copy `removed-N.json` of the same
 number to `removed.json`, if there is one, and take `missing.json` from the old state directory, or else `missing` from
-the `daily-N.json` with the highest number. Leave `starts.json` out. Move an unusable `newest.json` out of `backup_dir`.
+the newest `daily-N.json`. Leave `starts.json` out. Move an unusable `newest.json` out of `backup_dir`.
 If the numbered copies are no good either, take a `daily-N.json` in place of `newest.json` in step 2, and move the
 unusable files out of `backup_dir`. There `N` is the day of the copy, counted from 1 January 1970; `ls -l` shows the
-dates. Such a copy lacks everything that happened after it was made:
+dates. The newest has the highest `N`, unless the clock was ahead for a while. In that case compare `starts`: of two
+copies the newer one also lists the `id` of the other's last entry, and if both end with the same `id`, it has the
+higher `number` there. Such a copy lacks everything that happened after it was made:
 
 - **Quotes and passes.** The relay does not know an invoice made since, although it can be paid, and it would sell the
   same key another one. Before step 5, wait until the time of every invoice made before the stop has passed, and until

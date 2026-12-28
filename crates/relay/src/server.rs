@@ -14,7 +14,7 @@ use crate::{
 };
 use serde_json::json;
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -64,6 +64,7 @@ pub fn start(
                 _ = relay.reconcile() => {}
                 _ = relay.readiness(ready, &tls) => {}
                 _ = relay.refresh(&tls) => {}
+                _ = relay.recover_ledger() => {}
                 _ = relay.usage.expire() => {}
                 _ = relay.watch_resolver() => {}
                 _ = relay.backup() => {}
@@ -99,9 +100,10 @@ async fn accept(relay: &Arc<Relay>, listener: &TcpListener, tls: &RotatingTls) -
         let Ok(permit) = relay.usage.handshakes.clone().try_acquire_owned() else { continue };
         let (relay, acceptor) = (relay.clone(), tls.acceptor());
         tokio::spawn(async move {
-            let _total = total;
-            relay.connection(tcp, (peer, accepted), acceptor, permit).await;
+            relay.connection(tcp, (peer, accepted), acceptor, (total, permit)).await;
         });
+        // Its visitor is judged before the next connection takes a place.
+        tokio::task::yield_now().await;
     }
 }
 
@@ -111,15 +113,27 @@ impl<B: Invoices> Relay<B> {
         mut tcp: TcpStream,
         (peer, accepted): (SocketAddr, Instant),
         acceptor: tokio_rustls::TlsAcceptor,
-        permit: OwnedSemaphorePermit,
+        (total, permit): (OwnedSemaphorePermit, OwnedSemaphorePermit),
     ) {
         let visitor = self.unless_stopped(self.visitor(&mut tcp, peer, accepted)).await;
         let Some((visitor, guest)) = visitor.flatten() else { return };
         let Ok(tcp) = transport(tcp, &self.limits, false) else { return };
         let handshake = timeout(self.limits.handshake_timeout, acceptor.accept(tcp));
-        let Some(Ok(Ok(tls))) = self.unless_stopped(handshake).await else { return };
+        let Some(Ok(Ok(mut tls))) = self.unless_stopped(handshake).await else { return };
         let until = Instant::now() + self.limits.request_timeout;
-        let Some((mut ws, path)) = self.request(Box::new(tls), visitor, until).await else { return };
+        let Some(head) = self.request_head(&mut tls, until).await else { return };
+        if head.starts_with(b"POST /pass HTTP/1.1\r\n") || head.starts_with(b"GET /pass HTTP/1.1\r\n") {
+            self.http(&mut tls, &head, visitor, until, || drop((guest, permit, total))).await;
+            return;
+        }
+        let _total = total;
+        if alive(&head) {
+            let answer = json!({"alive": true});
+            let answer = self.unless_stopped(respond(&mut tls, 200, "", &answer));
+            let _ = timeout(self.limits.send_timeout, answer).await;
+            return;
+        }
+        let Some((mut ws, path)) = self.upgrade(Box::new(tls), head, until).await else { return };
         let parts: Vec<&str> = path.split('/').collect();
         match parts[..] {
             ["", "v2", "tcp", host, port] => self.tunnel(ws, host, port, (permit, guest)).await,
@@ -127,14 +141,7 @@ impl<B: Invoices> Relay<B> {
         }
     }
 
-    /// Answers a request for `/pass`, or upgrades to a WebSocket and returns it with its path. The whole request
-    /// has to be here at `until`, and so does the upgrade.
-    async fn request(
-        &self,
-        mut stream: Box<dyn Io>,
-        visitor: IpAddr,
-        until: Instant,
-    ) -> Option<(Ws, String)> {
+    async fn request_head(&self, stream: &mut impl Io, until: Instant) -> Option<Vec<u8>> {
         let mut head = Vec::new();
         let mut searched = 0;
         let end = loop {
@@ -149,19 +156,10 @@ impl<B: Invoices> Relay<B> {
                 return None;
             }
         };
-        if end > self.limits.request_max_bytes {
-            return None;
-        }
-        if head.starts_with(b"POST /pass HTTP/1.1\r\n") || head.starts_with(b"GET /pass HTTP/1.1\r\n") {
-            self.http(&mut stream, &head, visitor, until).await;
-            return None;
-        }
-        if alive(&head) {
-            let answer = json!({"alive": true});
-            let answer = self.unless_stopped(respond(&mut stream, 200, "", &answer));
-            let _ = timeout(self.limits.send_timeout, answer).await;
-            return None;
-        }
+        (end <= self.limits.request_max_bytes).then_some(head)
+    }
+
+    async fn upgrade(&self, stream: Box<dyn Io>, head: Vec<u8>, until: Instant) -> Option<(Ws, String)> {
         // Any other host, or a query, asks for something that is not here.
         let ours = self.addressed(&head);
         let path = OnceLock::new();

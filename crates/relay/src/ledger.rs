@@ -64,7 +64,7 @@ pub type Book = HashMap<String, Pass>;
 pub type Removed = BTreeMap<String, BTreeSet<String>>;
 
 /// What the files of the ledger hold. Each part is shared with whoever writes it or a copy of it.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Records {
     pub passes: Arc<Book>,
     /// What the operator refuses to every pass.
@@ -107,6 +107,31 @@ pub struct Tidied {
 }
 
 impl Records {
+    /// A stored removal wins even when the pass still lists the host.
+    pub fn exclude_removed(&mut self) {
+        let book = Arc::make_mut(&mut self.passes);
+        for (key, hosts) in self.removed.iter() {
+            if let Some(pass) = book.get_mut(key) {
+                pass.hosts.retain(|host| !hosts.contains(host));
+            }
+        }
+    }
+
+    /// Writes every file of the ledger anew that holds something.
+    pub fn store(&self, dir: &Path) -> Result<(), ()> {
+        replace(dir, "passes.json", &self.passes)?;
+        if !self.blocked.is_empty() {
+            replace(dir, "blocked.json", &self.blocked)?;
+        }
+        if !self.removed.is_empty() {
+            replace(dir, "removed.json", &self.removed)?;
+        }
+        if !self.missing.is_empty() {
+            replace(dir, "missing.json", &self.missing)?;
+        }
+        Ok(())
+    }
+
     /// Reads the files of the ledger, and names what is wrong with them.
     pub fn read(dir: &Path) -> Result<Self, String> {
         fn part<T: serde::de::DeserializeOwned + Default>(dir: &Path, name: &str) -> Result<T, String> {
@@ -293,11 +318,13 @@ impl Newest {
     /// Keeps the first copy of each day, for the last `keep` days that have one. However often the program starts,
     /// that pushes none of them out.
     pub fn write_daily(&self, dir: &Path, now: u64, keep: usize) -> Result<(), ()> {
-        let name = format!("{DAILY}{:020}.json", now / 86400);
+        let today = now / 86400;
+        let name = format!("{DAILY}{today:020}.json");
         if !dir.join(&name).try_exists().map_err(|_| ())? {
             self.write_as(dir, &name)?;
         }
-        let days = copies(dir, DAILY)?;
+        let mut days = copies(dir, DAILY)?;
+        days.retain(|(day, _)| *day <= today);
         let excess = days.len().saturating_sub(keep);
         days.iter().take(excess).try_for_each(|(_, path)| fs::remove_file(path)).map_err(|_| ())
     }
@@ -370,7 +397,8 @@ pub fn check(config: &Settings) -> Result<(), String> {
 }
 
 pub const LOST: &str = "the state directory is not the one that newest.json was made from, or is older, or lacks \
-                        records that a copy may still hold: restore the copy";
+                        records that a copy may still hold: see Backup and restore in docs/operating-the-relay.md \
+                        for newest.json and the numbered and daily copies";
 
 /// Whether the state does not follow from `newest.json`, or records are missing here that a kept copy holds or
 /// may hold. Starting would forget them, and the next copies would replace the good ones. The relay never takes
@@ -533,6 +561,9 @@ mod tests {
                 }
             }
             assert_eq!(lost(&lab.config.paid), Ok(!starts), "case {number}");
+            if number == 0 {
+                assert!(check(&lab.config.paid).unwrap_err().contains("numbered and daily copies"));
+            }
             let crate::config::Config { url, paid, limits, .. } = &lab.config;
             let relay = crate::relay::Relay::load(url, paid, limits, lab.world.machine(), Node::default());
             assert_eq!(relay.is_ok(), starts, "case {number}");
@@ -648,6 +679,9 @@ mod tests {
         let dir = &lab.config.paid.backup_dir;
         let (keep, days) = (lab.config.limits.backup_keep, lab.config.limits.backup_days as u64);
         let first = crate::testing::NOW / 86400;
+        let future = first + days + 10;
+        let future = dir.join(format!("{DAILY}{future:020}.json"));
+        let mut saved = Vec::new();
         for day in 0..days + 2 {
             for start in 0..=keep as u64 {
                 let relay = lab.relay(Node::default());
@@ -655,9 +689,15 @@ mod tests {
                 relay.update(&Signer::new(1).public(), |_, _| Ok(pass)).await.unwrap();
                 relay.copy().await.unwrap();
             }
+            if day == 0 {
+                saved = fs::read(dir.join(format!("{DAILY}{first:020}.json"))).unwrap();
+                write_private(&future, &saved);
+            }
             lab.world.now.fetch_add(86400, std::sync::atomic::Ordering::Relaxed);
         }
-        let kept = copies(dir, DAILY).unwrap();
+        assert_eq!(fs::read(&future).unwrap(), saved);
+        let mut kept = copies(dir, DAILY).unwrap();
+        assert_eq!(kept.pop().unwrap().1, future);
         assert_eq!(
             kept.iter().map(|(n, _)| *n - first).collect::<Vec<_>>(),
             (2..days + 2).collect::<Vec<_>>()

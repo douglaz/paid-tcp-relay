@@ -167,14 +167,15 @@ impl<B: Invoices> Relay<B> {
             let state = held(&self.state);
             let pass =
                 state.records.passes.get(key).filter(|p| state.durable && p.active(self.now())).ok_or(())?;
-            if state.is_removed(key, host) {
+            let (removed, blocked) = (state.is_removed(key, host), state.records.blocked.contains(host));
+            if !removed && !blocked && pass.hosts.contains(host) {
+                return recorded;
+            }
+            if !self.usage.record(key) || removed {
                 return Err(());
             }
-            if state.records.blocked.contains(host) {
+            if blocked {
                 return refuse(Refusal::Address);
-            }
-            if pass.hosts.contains(host) {
-                return recorded;
             }
             if pass.hosts.len() >= timing().max_destinations {
                 return Err(());
@@ -217,9 +218,8 @@ impl<B: Invoices> Relay<B> {
         }
     }
 
-    /// Answers a `POST /pass` whose request head, and perhaps more, has been read. The rest has to be here at
-    /// `until`. What follows has limits of its own.
-    async fn post(&self, stream: &mut impl Io, head: &[u8], visitor: IpAddr, until: Instant) -> Answer {
+    /// Reads the rest of a `POST /pass` by `until`, before it can take a place for its answer.
+    async fn post_body(&self, stream: &mut impl Io, head: &[u8], until: Instant) -> Result<Vec<u8>, ()> {
         let end = head.windows(4).position(|w| w == b"\r\n\r\n").ok_or(())? + 4;
         let fields = fields(head).ok_or(())?;
         let length = only_field(&fields, "content-length").ok_or(())?;
@@ -237,8 +237,7 @@ impl<B: Invoices> Relay<B> {
         body.resize(length, 0);
         let rest = self.unless_stopped(stream.read_exact(&mut body[have..]));
         timeout_at(until, rest).await.map_err(|_| ())?.ok_or(())?.map_err(|_| ())?;
-        let _answering = self.usage.answer();
-        self.action(&auth::event(&body).ok_or(())?, visitor).await
+        Ok(body)
     }
 
     /// Whether a request names this relay as its host. Authorities compare as WHATWG serializes them
@@ -263,14 +262,34 @@ impl<B: Invoices> Relay<B> {
 
     /// Serves `/pass` for a request whose first line named it. One for another authority is not for this
     /// relay, whatever it asks (`WIR-16`).
-    pub async fn http(&self, stream: &mut impl Io, head: &[u8], visitor: IpAddr, until: Instant) {
-        let answer = if !self.addressed(head) {
-            Err(())
-        } else if head.starts_with(b"GET ") {
-            Ok(self.published())
-        } else {
-            self.post(stream, head, visitor, until).await
-        };
+    pub async fn http(
+        &self,
+        stream: &mut impl Io,
+        head: &[u8],
+        visitor: IpAddr,
+        until: Instant,
+        release: impl FnOnce(),
+    ) {
+        if self.addressed(head) {
+            if head.starts_with(b"GET ") {
+                return self.http_answer(stream, Ok(self.published())).await;
+            }
+            if let Ok(body) = self.post_body(stream, head, until).await
+                && let Some(event) = auth::event(&body)
+            {
+                // A refusal would say that this was decided. Without an answer the client asks again (`WIR-18`).
+                let Some(_place) = self.usage.control(visitor) else { return };
+                let answering = self.usage.answer();
+                release();
+                let answer = self.action(&event, visitor).await;
+                drop(answering);
+                return self.http_answer(stream, answer).await;
+            }
+        }
+        self.http_answer(stream, Err(())).await;
+    }
+
+    async fn http_answer(&self, stream: &mut impl Io, answer: Answer) {
         let (code, body) = answer.unwrap_or((403, json!({"status": "refused"})));
         let answer = respond(stream, code, "Access-Control-Allow-Origin: *\r\n", &body);
         let _ = timeout(self.limits.send_timeout, answer).await;

@@ -51,13 +51,13 @@ The figure of 28 includes the second's worth of questions that may come at once.
 
 ## What they say about the defaults
 
-- **`total_connections = 160`** leaves 128 tunnels, far below what the program can carry. With 1024 it still needs less
+- **`total_connections = 192`** leaves 128 tunnels, far below what the program can carry. With 1024 it still needs less
   than one processor and stays within the 512 MiB of
   [`packaging/paid-tcp-relay.service`](../packaging/paid-tcp-relay.service), whose `LimitNOFILE` also has room for that:
-  160 connections take 288 sockets, and 1024 take 2,016.
+  192 connections and the 32 places of `control_connections` take 352 sockets, and with 1024 they take 2,048.
 - **`total_bytes_per_second = 8388608`** takes about 2 % of one processor. What it protects is the line of the machine,
   so set it by that.
-- **`unauthenticated_connections = 32`** was not measured. The measurement had 256 such places and opened 128 connections
+- **`unauthenticated_connections = 64`** was not measured. The measurement had 256 such places and opened 128 connections
   at a time, so it shows what a handshake costs, about a millisecond of processor time, and not how many arrive at once.
   For the rest of the time that a connection holds its place, it waits for its client, the network, the resolver and the
   destination. When clients are refused there, raise the number together with `total_connections`.

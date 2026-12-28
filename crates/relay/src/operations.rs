@@ -319,11 +319,12 @@ impl<B: Invoices> Relay<B> {
 
     pub fn health_details(&self, tls: &RotatingTls) -> (u16, Value) {
         let inventory = self.inventory_status();
-        let (durable, no_invoices, missing, unanswered, unreadable, wait) = {
+        let (durable, ledger_mismatch, no_invoices, missing, unanswered, unreadable, wait) = {
             let state = held(&self.state);
             let missing = state.records.missing.union(&state.unknown).count();
             (
                 state.durable,
+                state.ledger_mismatch,
                 state.no_invoices,
                 missing,
                 state.unanswered(),
@@ -363,9 +364,10 @@ impl<B: Invoices> Relay<B> {
         };
         let details = json!({
             "ready": ready,
-            "ledger": match (durable, self.overdue()) {
-                (false, _) => "unavailable",
-                (_, true) => "slow",
+            "ledger": match (durable, ledger_mismatch, self.overdue()) {
+                (_, true, _) => "differs from disk",
+                (false, _, _) => "unavailable",
+                (_, _, true) => "slow",
                 _ => "ok",
             },
             "copies": copies,
@@ -389,6 +391,15 @@ impl<B: Invoices> Relay<B> {
             "tls": tls,
         });
         (if ready { 200 } else { 503 }, details)
+    }
+
+    pub async fn recover_ledger(&self) {
+        let mut tick = interval(self.limits.maintenance_poll);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            self.recover_ledger_once().await;
+        }
     }
 
     pub async fn readiness(&self, listener: TcpListener, tls: &RotatingTls) {
@@ -647,6 +658,46 @@ mod tests {
     };
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
     use std::os::unix::fs::symlink;
+
+    #[tokio::test]
+    async fn ledger_recovery_checks_the_volume_and_keeps_a_difference_unready() {
+        let lab = Lab::new();
+        let relay = lab.relay(Node::default());
+        let tls = RotatingTls::new(&lab.config.tls, &relay.url, Some(&lab.world.trust)).unwrap();
+        let health = || relay.health_details(&tls);
+        relay.reconcile_once().await.unwrap();
+        // A file replacement may be visible even though the directory sync failed.
+        let writer = relay.writer().await.unwrap();
+        held(&relay.state).durable = false;
+        relay.recover_ledger_once().await;
+        assert_eq!(health().0, 503);
+        drop(writer);
+
+        let probe = lab.state("passes.json.new");
+        std::fs::create_dir(&probe).unwrap();
+        relay.recover_ledger_once().await;
+        assert_eq!(health().1["sales"], "paused");
+        std::fs::remove_dir(probe).unwrap();
+        // A removal can be on the disk while the pass in memory still lists the host.
+        let key = Signer::new(1).public();
+        {
+            let records = &mut held(&relay.state).records;
+            Arc::make_mut(&mut records.passes).insert(key.clone(), crate::testing::pass(&["a.example"]));
+            Arc::make_mut(&mut records.removed).insert(key.clone(), ["a.example".to_owned()].into());
+            records.store(&lab.config.paid.state_dir).unwrap();
+        }
+        relay.recover_ledger_once().await;
+        assert_eq!((health().0, health().1["sales"].clone()), (200, json!("open")));
+        assert!(held(&relay.state).records.passes[&key].hosts.is_empty());
+
+        held(&relay.state).durable = false;
+        write_private(&lab.state("blocked.json"), b"[\"1.1.1.1\"]");
+        relay.recover_ledger_once().await;
+        assert_eq!(health().1["ledger"], "differs from disk");
+        std::fs::remove_file(lab.state("blocked.json")).unwrap();
+        relay.recover_ledger_once().await;
+        assert_eq!((health().0, health().1["sales"].clone()), (503, json!("paused")));
+    }
 
     /// A directory as Kubernetes projects one: the files lead through one link that is switched at once.
     struct Projected {

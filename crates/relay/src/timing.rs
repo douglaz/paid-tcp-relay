@@ -64,9 +64,13 @@ pub struct Limits {
     pub total_connections: usize,
     pub unauthenticated_connections: usize,
     pub unauthenticated_per_visitor: usize,
+    pub unauthenticated_per_network: usize,
     pub unauthenticated_reserve: usize,
     pub sessions_per_pass: usize,
     pub first_tunnels: usize,
+    pub control_connections: usize,
+    pub control_per_visitor: usize,
+    pub control_per_network: usize,
     #[serde(deserialize_with = "duration")]
     pub proxy_timeout: Duration,
     #[serde(deserialize_with = "duration")]
@@ -84,6 +88,9 @@ pub struct Limits {
     pub purchase_window: Duration,
     pub visitor_entries: usize,
     pub lookups_per_pass: usize,
+    pub record_attempts_per_pass: usize,
+    #[serde(deserialize_with = "duration")]
+    pub record_window: Duration,
     pub paced_destinations: usize,
     pub message_max_bytes: usize,
     pub message_min_bytes: usize,
@@ -127,13 +134,24 @@ impl Limits {
     pub fn with(changes: toml::Table) -> Result<Self, String> {
         #[derive(Deserialize)]
         struct Defaults {
+            legacy_unauthenticated_connections: usize,
             limits: toml::Table,
         }
         let defaults = include_str!("../limits.toml");
-        let mut table =
-            toml::from_str::<Defaults>(defaults).expect("the compiled-in limits are sound").limits;
+        let defaults = toml::from_str::<Defaults>(defaults).expect("the compiled-in limits are sound");
+        let mut table = defaults.limits;
         let [passes_chosen, reserve_chosen, first_chosen] =
             ["active_passes", "pending_reserve", "first_tunnels"].map(|name| changes.contains_key(name));
+        let [guests_chosen, guest_reserve_chosen, visitor_chosen, network_chosen] = [
+            "unauthenticated_connections",
+            "unauthenticated_reserve",
+            "unauthenticated_per_visitor",
+            "unauthenticated_per_network",
+        ]
+        .map(|name| changes.contains_key(name));
+        let legacy_split = changes.contains_key("total_connections") && !guests_chosen;
+        let [control_visitor_chosen, control_network_chosen] =
+            ["control_per_visitor", "control_per_network"].map(|name| changes.contains_key(name));
         for (name, value) in changes {
             let Some(default) = table.get(&name) else {
                 return Err(format!("limits.{name} is not a limit of this program"));
@@ -155,11 +173,49 @@ impl Limits {
             table.insert(name, value);
         }
         let mut limits: Self = table.try_into().map_err(|_| "[limits] is invalid")?;
+        if legacy_split {
+            limits.unauthenticated_connections = defaults.legacy_unauthenticated_connections;
+        }
+        if !guest_reserve_chosen {
+            limits.unauthenticated_reserve =
+                limits.unauthenticated_reserve.min(limits.unauthenticated_connections / 4);
+        }
+        if !network_chosen {
+            limits.unauthenticated_per_network = limits
+                .unauthenticated_per_network
+                .max(limits.unauthenticated_per_visitor)
+                .min(limits.unauthenticated_connections);
+        }
+        if !visitor_chosen {
+            limits.unauthenticated_per_visitor =
+                limits.unauthenticated_per_visitor.min(limits.unauthenticated_per_network);
+        }
         if limits.unauthenticated_reserve >= limits.unauthenticated_connections
             || limits.unauthenticated_connections >= limits.total_connections
         {
             return Err("limits: unauthenticated_reserve must be below unauthenticated_connections, \
                         and that below total_connections"
+                .into());
+        }
+        if limits.unauthenticated_per_visitor > limits.unauthenticated_per_network
+            || limits.unauthenticated_per_network > limits.unauthenticated_connections
+        {
+            return Err("limits: unauthenticated_per_visitor must be at most unauthenticated_per_network, \
+                        and that at most unauthenticated_connections"
+                .into());
+        }
+        if !control_network_chosen {
+            limits.control_per_network =
+                limits.control_per_network.max(limits.control_per_visitor).min(limits.control_connections);
+        }
+        if !control_visitor_chosen {
+            limits.control_per_visitor = limits.control_per_visitor.min(limits.control_per_network);
+        }
+        if limits.control_per_visitor > limits.control_per_network
+            || limits.control_per_network > limits.control_connections
+        {
+            return Err("limits: control_per_visitor must be at most control_per_network, \
+                        and that at most control_connections"
                 .into());
         }
         // Linux refuses more, and no connection could be served then. The last is the largest window of HTTP/2.
@@ -209,7 +265,7 @@ impl Limits {
     }
 
     /// How many tunnels can be open at once. The rest of the connections is for those that have not reached OK,
-    /// so that `/pass` and new visitors get in while every tunnel is taken.
+    /// so that new visitors get in while every tunnel is taken.
     pub fn tunnels(&self) -> usize {
         self.total_connections - self.unauthenticated_connections
     }
@@ -253,13 +309,17 @@ mod tests {
         let with = |text: &str| Limits::with(toml::from_str(text).unwrap());
         let limits = with("sessions_per_pass = 3\nwrite_stall = \"2m\"").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((limits.sessions_per_pass, limits.write_stall.as_secs()), (3, 120));
-        assert_eq!((limits.total_connections, limits.inventory_warning.as_secs()), (160, 1_209_600));
+        assert_eq!((limits.total_connections, limits.inventory_warning.as_secs()), (192, 1_209_600));
         assert_eq!(
             (limits.active_passes, with("active_passes = 128").ok().unwrap().active_passes),
             (85, 128)
         );
         let small = with("total_connections = 40").ok().unwrap();
         assert_eq!((small.active_passes, small.first_tunnels, limits.first_tunnels), (8, 1, 16));
+        assert_eq!(small.unauthenticated_reserve, 8);
+        // A choice from before the network had a limit still holds.
+        let wide = with("unauthenticated_per_visitor = 30\ncontrol_per_visitor = 20").ok().unwrap();
+        assert_eq!((wide.unauthenticated_per_network, wide.control_per_network), (30, 20));
         assert_eq!(with("total_connections = 40\nfirst_tunnels = 7").ok().unwrap().first_tunnels, 7);
         // The longest wait of a request, for the node, the ledger and the copy, and then the end of the ledger.
         let last = limits.ledger_timeout + limits.copy_timeout;
@@ -281,7 +341,16 @@ mod tests {
             ("max_pending = \"private\"", "limits.max_pending must be a whole number"),
             ("max_pending = [\"private\"]", "limits.max_pending must be a whole number"),
             ("max_pending = -6012345", "limits.max_pending must be from 1"),
-            ("unauthenticated_reserve = 32", "unauthenticated_reserve must be below"),
+            ("unauthenticated_reserve = 64", "unauthenticated_reserve must be below"),
+            (
+                "unauthenticated_per_network = 65",
+                "unauthenticated_per_network, and that at most unauthenticated_connections",
+            ),
+            (
+                "unauthenticated_per_visitor = 25\nunauthenticated_per_network = 24",
+                "at most unauthenticated_per_network",
+            ),
+            ("control_per_visitor = 33", "control_per_network, and that at most control_connections"),
             ("total_connections = 32", "and that below total_connections"),
             ("active_passes = 129", "limits.active_passes must be at most 128"),
             ("total_connections = 40\nfirst_tunnels = 8", "limits.first_tunnels must be below 8"),

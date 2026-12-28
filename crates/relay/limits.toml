@@ -4,6 +4,9 @@
 # This file is compiled in. An operator changes a limit by giving it another value under [limits] in
 # the configuration; docs/operating-the-relay.md says what to weigh.
 
+# Keep the tunnel count for configurations that already set total_connections alone.
+legacy_unauthenticated_connections = 32
+
 [limits]
 # Sales
 invoice_lifetime = "15m"            # how long a new invoice can be paid
@@ -21,14 +24,18 @@ lookup_max_bytes = 4194304          # its answer about one invoice, which lists 
                                     # payer's records; LND sends 16 parts at most unless told otherwise
 
 # Connections
-total_connections = 160             # tunnels get what the next limit leaves of these
-unauthenticated_connections = 32    # connections that have not reached OK, and those to /pass
+total_connections = 192             # tunnels get what the next limit leaves of these
+unauthenticated_connections = 64    # connections that have not reached OK or finished reading a /pass request
 unauthenticated_per_visitor = 12
-unauthenticated_reserve = 8         # the last of those places, only for visitors that hold none
+unauthenticated_per_network = 24
+unauthenticated_reserve = 16        # the last of those places, only for networks that hold none
 sessions_per_pass = 8               # connections one pass holds at once, published in the offer; fewer when
                                     # the free tunnels are needed for passes that hold none
 first_tunnels = 16                  # free tunnels left to passes that hold none, on top of one for each active
                                     # pass without one
+control_connections = 32            # complete /pass POST requests being answered
+control_per_visitor = 8
+control_per_network = 16
 proxy_timeout = "2s"                # accept to the first TLS byte, a PROXY header included
 handshake_timeout = "5s"            # the TLS handshake; also one exchange on a local socket
 request_timeout = "10s"             # the HTTP request, up to the end of its body or the upgrade; and
@@ -47,6 +54,8 @@ purchase_window = "20m"             # longer than invoice_lifetime, so that no n
 visitor_entries = 8192              # visitors, and networks, remembered at once; the others share one count,
                                     # which goes up to this number and takes no place of pending_reserve
 lookups_per_pass = 2                # names looked up at once for one pass; the next one waits
+record_attempts_per_pass = 32       # attempts to add destinations in each record_window
+record_window = "1m"
 paced_destinations = 16384          # pass budgets kept at once (DST-3)
 
 # Tunnels

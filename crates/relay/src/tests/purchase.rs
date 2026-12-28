@@ -19,6 +19,42 @@ use std::{
 };
 use tokio::time::Instant;
 
+#[tokio::test(start_paused = true)]
+async fn attempts_to_record_share_a_window_only_with_their_own_pass() {
+    let mut lab = Lab::new();
+    lab.config.limits.record_attempts_per_pass = 3;
+    let relay = lab.relay(Node::default());
+    let (holder, other) = (Signer::new(1), Signer::new(2));
+    for signer in [&holder, &other] {
+        relay.update(&signer.public(), |_, _| Ok(pass(&[]))).await.unwrap();
+    }
+    let record =
+        async |signer: &Signer, host| relay.action(&signer.control(&["record", host]), VISITOR).await;
+    for _ in 0..2 {
+        assert_eq!(record(&holder, "192.0.2.1").await.unwrap().1["reason"], "address");
+    }
+    assert_eq!(record(&holder, HOST).await.unwrap().1["status"], "recorded");
+    assert_eq!(record(&holder, "8.8.4.5").await, Err(()));
+    assert_eq!(record(&holder, HOST).await.unwrap().1["status"], "recorded");
+    assert_eq!(record(&other, "8.8.4.5").await.unwrap().1["status"], "recorded");
+    tokio::time::advance(relay.limits.record_window).await;
+    assert_eq!(record(&holder, "8.8.4.5").await.unwrap().1["status"], "recorded");
+}
+
+#[tokio::test]
+async fn revoke_checks_an_open_quote_even_after_a_recent_answer() {
+    let mut lab = Lab::new();
+    lab.config.limits.answer_reuse = Duration::from_secs(60);
+    let relay = lab.relay(Node::default());
+    relay.reconcile_once().await.unwrap();
+    let holder = Signer::new(1);
+    assert_eq!(relay.purchase(&holder.public(), true, VISITOR).await.unwrap().0, 402);
+    let revoke = holder.control(&["revoke"]);
+    assert_eq!(relay.action(&revoke, VISITOR).await, Err(()));
+    relay.invoices.answers(Ok(Some(NOW)));
+    assert_eq!(relay.action(&revoke, VISITOR).await, Ok((200, json!({"status":"revoked"}))));
+}
+
 #[tokio::test]
 async fn a_pass_is_bought_used_revoked_and_never_comes_back() {
     let lab = Lab::new();
