@@ -539,13 +539,17 @@ impl Served<'_> {
     }
 
     pub async fn tls_over(&self, tcp: TcpStream) -> Box<dyn Io> {
+        self.try_tls_over(tcp).await.unwrap()
+    }
+
+    pub async fn try_tls_over(&self, tcp: TcpStream) -> std::io::Result<Box<dyn Io>> {
         let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(crate::net::roots(Some(self.trust)).unwrap())
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-        Box::new(connector.connect("relay.example".try_into().unwrap(), tcp).await.unwrap())
+        Ok(Box::new(connector.connect("relay.example".try_into().unwrap(), tcp).await?))
     }
 
     pub async fn open(&self, path: &str) -> WebSocketStream<Box<dyn Io>> {

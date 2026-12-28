@@ -187,10 +187,22 @@ total_connections = 256
 The figures the specification names come from [`bundle/timing.toml`](../bundle/timing.toml). They are part of
 the program, and no setting changes them (`OPR-7`).
 
-`unauthenticated_connections` of the `total_connections` stay free for new visitors and for `/pass`. The rest is
-how many tunnels can be open at once, and one more is refused as `pace`. Every tunnel takes two sockets, so
-raise the limit of open files with `total_connections`. [`docs/load-figures.md`](load-figures.md) says what one machine
-carried, and how to measure yours.
+`unauthenticated_connections` of the `total_connections` are for new connections, from acceptance through OK
+or while reading an HTTP request. The rest is how many tunnels can be open at once, and one more is refused as
+`pace`. The defaults give 64 places to new connections and 128 to tunnels. An explicit `total_connections`
+without `unauthenticated_connections` keeps the previous allocation of 32 places for new connections.
+Every tunnel takes two sockets, so raise the limit of open files with `total_connections`.
+[`docs/load-figures.md`](load-figures.md) says what one machine carried, and how to measure yours.
+
+One IPv4 address or IPv6 /64 shares `unauthenticated_per_visitor` places. One IPv4 /24 or IPv6 /48 shares
+`unauthenticated_per_network` places. The defaults of 12 and 24 let several clients start together behind one
+provider while leaving room for other networks. The last `unauthenticated_reserve` places, 16 by default,
+go to networks with no connection in hand. Clients sharing an address or network may have to retry once a
+connection makes room. A front that supplies no visitor address shares one visitor count across those requests.
+
+`check-config` requires the visitor limit to fit within the network limit, the network limit within the places
+for new connections, and the reserve below those places. Default limits shrink to fit a smaller pool, and the
+default reserve takes at most a quarter of it.
 
 Two rules keep a tunnel for each active pass. Both count paid passes only: an unpaid quote holds no place.
 

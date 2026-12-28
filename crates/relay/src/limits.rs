@@ -22,8 +22,8 @@ pub struct Usage {
     visitors: Mutex<Counts>,
     purchases: Mutex<Counts>,
     window_opened: Notify,
-    guests: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    fronts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    guests: Arc<Mutex<Places>>,
+    fronts: Arc<Mutex<Places>>,
     sessions: Mutex<HashMap<String, usize>>,
     bandwidth: tokio::sync::Mutex<Bucket>,
     questions: tokio::sync::Mutex<Bucket>,
@@ -64,17 +64,31 @@ impl Usage {
         self.charge(&self.visitors, address, wide.then_some(share))
     }
 
-    /// A place for a visitor. The last free ones go only to visitors that hold none.
+    /// A place for a visitor. The last free ones go only to networks that hold none.
     pub fn guest(&self, address: IpAddr) -> Option<Guest> {
-        let held: usize = held(&self.guests).values().sum();
-        let scarce = held >= self.limits.unauthenticated_connections - self.limits.unauthenticated_reserve;
-        let most = if scarce { 1 } else { self.limits.unauthenticated_per_visitor };
-        Guest::hold(&self.guests, visitor(address), most)
+        let limits = &self.limits;
+        Guest::hold(
+            &self.guests,
+            visitor(address),
+            network(address),
+            (
+                limits.unauthenticated_connections,
+                limits.unauthenticated_per_visitor,
+                limits.unauthenticated_per_network,
+            ),
+            limits.unauthenticated_reserve,
+        )
     }
 
     /// A place for a front that has not named its visitor yet.
     pub fn front(&self, address: IpAddr) -> Option<Guest> {
-        Guest::hold(&self.fronts, address, self.limits.unauthenticated_per_visitor)
+        Guest::hold(
+            &self.fronts,
+            address,
+            address,
+            (usize::MAX, self.limits.unauthenticated_per_visitor, usize::MAX),
+            0,
+        )
     }
 
     /// Counts a new invoice while `open` others wait for payment. The last places for one go only to networks that
@@ -233,24 +247,47 @@ impl Drop for Answering<'_> {
     }
 }
 
+#[derive(Default)]
+struct Places {
+    total: usize,
+    visitors: HashMap<IpAddr, usize>,
+    networks: HashMap<IpAddr, usize>,
+}
+
 pub struct Guest {
-    guests: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    address: IpAddr,
+    places: Arc<Mutex<Places>>,
+    visitor: IpAddr,
+    network: IpAddr,
 }
 impl Guest {
-    fn hold(places: &Arc<Mutex<HashMap<IpAddr, usize>>>, address: IpAddr, most: usize) -> Option<Self> {
-        let mut guests = held(places);
-        if guests.get(&address).is_some_and(|count| *count >= most) {
+    fn hold(
+        places: &Arc<Mutex<Places>>,
+        visitor: IpAddr,
+        network: IpAddr,
+        (total, per_visitor, per_network): (usize, usize, usize),
+        reserve: usize,
+    ) -> Option<Self> {
+        let mut counts = held(places);
+        let neighbours = counts.networks.get(&network).copied().unwrap_or_default();
+        if counts.total >= total
+            || counts.visitors.get(&visitor).is_some_and(|count| *count >= per_visitor)
+            || neighbours >= per_network
+            || (counts.total >= total - reserve && neighbours != 0)
+        {
             return None;
         }
-        *guests.entry(address).or_default() += 1;
-        Some(Self { guests: places.clone(), address })
+        counts.total += 1;
+        *counts.visitors.entry(visitor).or_default() += 1;
+        *counts.networks.entry(network).or_default() += 1;
+        Some(Self { places: places.clone(), visitor, network })
     }
 }
 impl Drop for Guest {
     fn drop(&mut self) {
-        let mut guests = held(&self.guests);
-        release(&mut guests, &self.address);
+        let mut counts = held(&self.places);
+        counts.total -= 1;
+        release(&mut counts.visitors, &self.visitor);
+        release(&mut counts.networks, &self.network);
     }
 }
 
@@ -380,8 +417,8 @@ mod tests {
     #[test]
     fn visitor_windows_and_key_slots_are_bounded() {
         let usage = usage();
-        assert_eq!(usage.total.available_permits(), 160);
-        assert_eq!((usage.handshakes.available_permits(), defaults().tunnels()), (32, 128));
+        assert_eq!(usage.total.available_permits(), 192);
+        assert_eq!((usage.handshakes.available_permits(), defaults().tunnels()), (64, 128));
         let mut slots = Vec::new();
         for _ in 0..defaults().sessions_per_pass {
             slots.push(usage.session("first", []).unwrap());
@@ -511,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn the_last_places_go_to_visitors_that_hold_none() {
+    fn a_front_has_its_own_places_until_it_names_a_visitor() {
         let usage = usage();
         let address = |n: usize| IpAddr::from([192, 0, 2, n as u8]);
         let front = address(200);
@@ -519,14 +556,7 @@ mod tests {
         let _headers: Vec<_> =
             (0..defaults().unauthenticated_per_visitor).map(|_| usage.front(front).unwrap()).collect();
         assert!(usage.front(front).is_none());
-        let open = defaults().unauthenticated_connections - defaults().unauthenticated_reserve;
-        let _held: Vec<_> = (0..open)
-            .map(|n| usage.guest(address(n / defaults().unauthenticated_per_visitor)).unwrap())
-            .collect();
-        assert!(usage.guest(address(0)).is_none());
-        let _new = usage.guest(address(100)).unwrap();
-        assert!(usage.guest(address(100)).is_none());
-        assert!(usage.guest(address(101)).is_some());
+        assert!(usage.guest(front).is_some());
     }
 
     #[tokio::test(start_paused = true)]
