@@ -236,7 +236,7 @@ fn poll_upload(
     Poll::Ready(Ok((data, cost)))
 }
 
-/// Ends both sides of an open tunnel.
+/// Answers a client Close or ends a tunnel whose transport or protocol failed.
 async fn part(
     mut ws: Ws,
     mut tcp: impl Io,
@@ -254,11 +254,6 @@ async fn part(
                 drop(ws);
             };
             tokio::join!(answer, deliver(&mut tcp, rest, flow, least, limits.write_stall));
-        }
-        // The destination's end, or its failure.
-        Ending::Close(code @ (1000 | 1011), _) => {
-            drop(tcp);
-            farewell(&mut ws, code, flow, limits.write_stall).await;
         }
         ending => {
             drop(tcp);
@@ -288,7 +283,7 @@ async fn deliver(tcp: &mut impl Io, rest: Rest, flow: &Flow<'_>, least: usize, w
 }
 
 /// Lets the client have what waits for it and then this Close, which it may answer.
-async fn farewell(ws: &mut Ws, code: u16, flow: &Flow<'_>, within: Duration) {
+async fn farewell(ws: &mut Ws, code: u16, queued: &mut bool, flow: &Flow<'_>, within: Duration) {
     let least = ws.get_ref().least;
     ws.get_mut().no_text = false;
     // Held only within one poll.
@@ -301,6 +296,7 @@ async fn farewell(ws: &mut Ws, code: u16, flow: &Flow<'_>, within: Duration) {
             ready!(ws.poll_ready_unpin(cx)).map_err(std::io::Error::other)?;
         }
         if let Some(close) = close.take() {
+            *queued = true;
             ws.start_send_unpin(close).map_err(std::io::Error::other)?;
         }
         // Only once, because a flush that is done begins the bound on writes anew.
@@ -429,6 +425,22 @@ impl<B: Invoices> Relay<B> {
                 _ = sleep(left.min(self.limits.clock_poll)) => {}
                 _ = changes.changed() => {}
             }
+        }
+    }
+
+    /// Each step of the payload or its normal drain falls before a policy change or after it.
+    async fn while_standing<T>(&self, claim: &Claim, work: impl Future<Output = T>) -> Result<T, Stop> {
+        let mut work = pin!(work);
+        let step = poll_fn(|cx| {
+            let state = held(&self.state);
+            match self.standing(&state, claim) {
+                Ok(_) => work.as_mut().poll(cx).map(Ok),
+                Err(reason) => Poll::Ready(Err(reason.into())),
+            }
+        });
+        tokio::select! { biased;
+            stop = self.terminated(claim) => Err(stop),
+            result = step => result,
         }
     }
 
@@ -564,32 +576,28 @@ impl<B: Invoices> Relay<B> {
         let Opened { mut tcp, session, claim } = opened;
         let (mut unsent, mut rest) = (None, Rest::default());
         let most = self.limits.message_max_bytes;
-        let ending = {
-            let bridge = bridge(&mut ws, &mut tcp, &session.flow, &mut unsent, &mut rest, most);
-            tokio::pin!(bridge);
-            let forward = poll_fn(|cx| {
-                let state = held(&self.state);
-                match self.standing(&state, &claim) {
-                    Ok(_) => bridge.as_mut().poll(cx),
-                    Err(reason) => Poll::Ready(policy_close(reason)),
+        let flow = &session.flow;
+        let ending = self
+            .while_standing(&claim, bridge(&mut ws, &mut tcp, flow, &mut unsent, &mut rest, most))
+            .await
+            .unwrap_or_else(after_ok);
+        match ending {
+            Ending::Close(code @ (1000 | 1011), _) => {
+                drop(tcp);
+                let mut queued = false;
+                let normal = farewell(&mut ws, code, &mut queued, flow, self.limits.write_stall);
+                if let Err(Stop::Refuse(reason)) = self.while_standing(&claim, normal).await
+                    && !queued
+                {
+                    finish(&mut ws, policy_close(reason), unsent, flow, self.limits.send_timeout).await;
                 }
-            });
-            tokio::select! { biased;
-                stop = self.terminated(&claim) => after_ok(stop),
-                ending = forward => ending,
             }
-        };
-        let normal = matches!(ending, Ending::ReplyToClose | Ending::Close(1000 | 1011, _));
-        let mut ends = pin!(part(ws, tcp, ending, (unsent, rest), &session.flow, &self.limits));
-        let ends = poll_fn(|cx| {
-            // As in the open tunnel: a revocation is before a step or after it.
-            let state = normal.then(|| held(&self.state));
-            if state.as_ref().is_some_and(|state| self.standing(state, &claim).is_err()) {
-                return Poll::Ready(());
+            Ending::ReplyToClose => {
+                let reply = part(ws, tcp, ending, (unsent, rest), flow, &self.limits);
+                let _ = self.while_standing(&claim, reply).await;
             }
-            ends.as_mut().poll(cx)
-        });
-        tokio::select! { biased; _ = self.terminated(&claim), if normal => {}, _ = ends => {} }
+            ending => part(ws, tcp, ending, (unsent, rest), flow, &self.limits).await,
+        }
     }
 }
 
@@ -602,7 +610,10 @@ mod tests {
         limits::Usage,
         testing::{HOST, Lab, Node, Signer, VISITOR, pass, relay_socket},
     };
-    use tokio::io::{AsyncReadExt, DuplexStream, duplex};
+    use tokio::{
+        io::{AsyncReadExt, DuplexStream, duplex},
+        net::TcpStream,
+    };
     use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
 
     /// A relay's side of a WebSocket over memory with the write bound beneath it, a client's side, and the
@@ -623,6 +634,75 @@ mod tests {
         Claim { key: key.into(), host: HOST.into(), address, removals: 0 }
     }
 
+    async fn loopback_pair() -> (TcpStream, TcpStream) {
+        let (listener, _) = crate::testing::destination().await;
+        let near = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        (near, listener.accept().await.unwrap().0)
+    }
+
+    async fn loopback_websocket(lab: &Lab) -> (Ws, WebSocketStream<TcpStream>) {
+        let (relay, client) = loopback_pair().await;
+        let relay = relay_socket(&lab.config, Box::new(relay)).await;
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        (relay, client)
+    }
+
+    /// Advances the clock when the relay has finished with the destination.
+    struct ExpiringDestination(TcpStream, std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+    impl AsyncRead for ExpiringDestination {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for ExpiringDestination {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl Drop for ExpiringDestination {
+        fn drop(&mut self) {
+            self.1.fetch_add(86400, Relaxed);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_before_the_destination_close_has_been_queued_gets_the_pass_close() {
+        let _clock = crate::testing::StoppedClock::new();
+        let lab = Lab::new();
+        let relay = lab.relay(Node::default());
+        let key = Signer::new(1).public();
+        relay.update(&key, |_, _| Ok(pass(&[HOST]))).await.unwrap();
+        let (ws, mut client) = loopback_websocket(&lab).await;
+        let (tcp, mut destination) = loopback_pair().await;
+        let tcp = ExpiringDestination(tcp, lab.world.now.clone());
+        let session = relay.usage.session(&key, []).unwrap();
+        let opened = Opened { tcp, session, claim: claim(&key, None) };
+        destination.shutdown().await.unwrap();
+        let client = async {
+            assert_eq!(crate::testing::next(&mut client).await, Err((1008, "pass".into())));
+        };
+        tokio::join!(relay.forward(ws, opened), client);
+    }
+
     /// Carries one tunnel to its end and says what the end was.
     async fn carry(lab: &Lab, mut server: Ws, mut tcp: impl Io) -> String {
         let usage = Usage::new(&lab.config.limits);
@@ -631,7 +711,12 @@ mod tests {
         let most = lab.config.limits.message_max_bytes;
         let ending = bridge(&mut server, &mut tcp, &flow, &mut unsent, &mut rest, most).await;
         let said = format!("{ending:?}");
-        part(server, tcp, ending, (unsent, rest), &flow, &lab.config.limits).await;
+        if let Ending::Close(code @ (1000 | 1011), _) = ending {
+            drop(tcp);
+            farewell(&mut server, code, &mut false, &flow, lab.config.limits.write_stall).await;
+        } else {
+            part(server, tcp, ending, (unsent, rest), &flow, &lab.config.limits).await;
+        }
         said
     }
 

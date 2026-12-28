@@ -283,6 +283,9 @@ dropped. A slow one that takes 64 KiB or more in that time is not, however much 
 What counts is what leaves the relay's own socket, so a front in between that is full counts as a side that takes
 nothing until it takes more itself.
 
+If policy ends a tunnel while the relay prepares a Close for the destination's end, the policy reason
+goes out while there is still room to choose the Close under `WIR-12`.
+
 After a refusal, a violation of the protocol or the end of a pass, the relay waits up to `send_timeout` for the client's
 answer to its Close, so that the client learns the reason. When a pass ends in the middle of a busy download, the client
 often sees the connection end without the 1008: a message counts as sent in part once the encryption has taken its first
