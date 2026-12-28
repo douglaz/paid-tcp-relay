@@ -31,7 +31,7 @@ No P1 is open.
 | A-14 | P2 | **closed** | No stated outcome when pace or address fails at dial start, after AUTH was accepted | reading |
 | A-15 | P2 | **closed** | Handshake data and occupancy cases with no stated outcome | proved in part |
 | A-17 | P1 | **closed** | Not knowing the network's own NAT64 prefixes did not fail closed | proved |
-| A-18 | P3 | **closed** in the model | Registry rows marked globally reachable were refused in one family only | proved |
+| A-18 | P3 | **closed** | Classification of registry rows marked globally reachable | proved |
 | A-16 | P3 | **closed** | The registry revision `DST-6` requires to be stated was not stated | reading |
 
 ## Closed
@@ -155,14 +155,11 @@ by exact address (`Destination.metadata_endpoint_refused`).
 of metadata endpoints". The operator keeps the list: `Destination.listed_endpoint_refused` covers its entries
 in either family. Four well-known IPv4 ones are refused under every policy.
 
-### A-18. Registry rows marked globally reachable (`03-destination-policy.md:85`)
+### A-18. Registry rows marked globally reachable (`DST-6`)
 
-`DST-6` says "An address they omit, or mark globally reachable, is not thereby admitted", which leaves open
-whether such a row is refused. The model refused the AS112 row `2620:4f:8000::/48` and admitted its IPv4
-counterparts `192.31.196.0/24` and `192.175.48.0/24`, and AMT's `192.52.193.0/24`. No row
-of either registry counts as public address space any more (`Destination.registry_rows_refused`). One row is
-admitted all the same if a policy decodes the well-known NAT64 prefix, as `DST-4` allows, and then by the IPv4
-address inside; the relay does not.
+`DST-6` says "The relay MUST refuse every listed prefix in either family, including rows marked globally
+reachable." `Destination.registry_rows_refused` proves this for both registries, and
+`Destination.refusal_fixture_refused` covers the listed AS112 examples in both families.
 
 ### A-12. DNS outcomes (`03-destination-policy.md:78`, `01-wire-protocol.md:152`)
 

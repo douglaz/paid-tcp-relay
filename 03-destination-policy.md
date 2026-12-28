@@ -128,9 +128,10 @@ not exist, its answer holds no address, the resolver fails, or the resolver has 
 **DST-6** The address tables the relay classifies by MUST be the IANA special-purpose address
 registries, pinned at a stated revision; an update to them is a reviewed policy change, never
 an unattended refresh. The pinned revision is 2025-10, for the IPv4 and the IPv6 registry; it is
-stated here and nowhere else. The registries only add refusals. An address they omit, or mark globally
-reachable, is not thereby admitted: multicast, deprecated site-local (`fec0::/10`) and NAT64
-addresses are still refused as `DST-4` directs.
+stated here and nowhere else. The registries only add refusals. When the relay judges an embedded
+IPv4 address under `DST-4`, it classifies that IPv4 address. The relay MUST refuse every listed
+prefix in either family, including rows marked globally reachable. The relay also refuses multicast
+and deprecated site-local (`fec0::/10`) addresses.
 
 **DST-7** The relay host SHOULD deny non-global, self and adopted profile-environment routes
 at its egress firewall as defence in depth. For application destination checks, see DST-4.
