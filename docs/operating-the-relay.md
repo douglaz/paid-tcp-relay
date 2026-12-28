@@ -199,10 +199,13 @@ One IPv4 address or IPv6 /64 shares `unauthenticated_per_visitor` places. One IP
 provider while leaving room for other networks. The last `unauthenticated_reserve` places, 16 by default,
 go to networks with no connection in hand. Clients sharing an address or network may have to retry once a
 connection makes room. A front that supplies no visitor address shares one visitor count across those requests.
+Until its PROXY header is here, a connection counts for the address of its front, which holds
+`unauthenticated_per_visitor` of them at most.
 
 `check-config` requires the visitor limit to fit within the network limit, the network limit within the places
-for new connections, and the reserve below those places. Default limits shrink to fit a smaller pool, and the
-default reserve takes at most a quarter of it.
+for new connections, and the reserve below those places. Default limits shrink to fit a smaller pool,
+and the default reserve takes at most a quarter of it. A visitor limit of your own above the default network limit
+raises that with it.
 
 A complete `POST /pass` moves to its own places while the relay answers it, including waits for the node,
 the resolver and the ledger. `control_connections`, `control_per_visitor` and `control_per_network` bound
@@ -463,10 +466,12 @@ To restore:
 **If `newest.json` is missing or is not valid JSON**, the second choice is the `ledger-N.json` with the highest number
 that is valid. In step 2, write its `passes` and `blocked` to files of those names, copy `removed-N.json` of the same
 number to `removed.json`, if there is one, and take `missing.json` from the old state directory, or else `missing` from
-the `daily-N.json` with the highest number. Leave `starts.json` out. Move an unusable `newest.json` out of `backup_dir`.
+the newest `daily-N.json`. Leave `starts.json` out. Move an unusable `newest.json` out of `backup_dir`.
 If the numbered copies are no good either, take a `daily-N.json` in place of `newest.json` in step 2, and move the
 unusable files out of `backup_dir`. There `N` is the day of the copy, counted from 1 January 1970; `ls -l` shows the
-dates. Such a copy lacks everything that happened after it was made:
+dates. The newest has the highest `N`, unless the clock was ahead for a while. In that case compare `starts`: of two
+copies the newer one also lists the `id` of the other's last entry, and if both end with the same `id`, it has the
+higher `number` there. Such a copy lacks everything that happened after it was made:
 
 - **Quotes and passes.** The relay does not know an invoice made since, although it can be paid, and it would sell the
   same key another one. Before step 5, wait until the time of every invoice made before the stop has passed, and until

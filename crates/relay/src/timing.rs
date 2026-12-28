@@ -181,8 +181,10 @@ impl Limits {
                 limits.unauthenticated_reserve.min(limits.unauthenticated_connections / 4);
         }
         if !network_chosen {
-            limits.unauthenticated_per_network =
-                limits.unauthenticated_per_network.min(limits.unauthenticated_connections);
+            limits.unauthenticated_per_network = limits
+                .unauthenticated_per_network
+                .max(limits.unauthenticated_per_visitor)
+                .min(limits.unauthenticated_connections);
         }
         if !visitor_chosen {
             limits.unauthenticated_per_visitor =
@@ -203,7 +205,8 @@ impl Limits {
                 .into());
         }
         if !control_network_chosen {
-            limits.control_per_network = limits.control_per_network.min(limits.control_connections);
+            limits.control_per_network =
+                limits.control_per_network.max(limits.control_per_visitor).min(limits.control_connections);
         }
         if !control_visitor_chosen {
             limits.control_per_visitor = limits.control_per_visitor.min(limits.control_per_network);
@@ -314,6 +317,9 @@ mod tests {
         let small = with("total_connections = 40").ok().unwrap();
         assert_eq!((small.active_passes, small.first_tunnels, limits.first_tunnels), (8, 1, 16));
         assert_eq!(small.unauthenticated_reserve, 8);
+        // A choice from before the network had a limit still holds.
+        let wide = with("unauthenticated_per_visitor = 30\ncontrol_per_visitor = 20").ok().unwrap();
+        assert_eq!((wide.unauthenticated_per_network, wide.control_per_network), (30, 20));
         assert_eq!(with("total_connections = 40\nfirst_tunnels = 7").ok().unwrap().first_tunnels, 7);
         // The longest wait of a request, for the node, the ledger and the copy, and then the end of the ledger.
         let last = limits.ledger_timeout + limits.copy_timeout;
@@ -340,8 +346,11 @@ mod tests {
                 "unauthenticated_per_network = 65",
                 "unauthenticated_per_network, and that at most unauthenticated_connections",
             ),
-            ("unauthenticated_per_visitor = 25", "at most unauthenticated_per_network"),
-            ("control_per_visitor = 17", "control_per_network, and that at most control_connections"),
+            (
+                "unauthenticated_per_visitor = 25\nunauthenticated_per_network = 24",
+                "at most unauthenticated_per_network",
+            ),
+            ("control_per_visitor = 33", "control_per_network, and that at most control_connections"),
             ("total_connections = 32", "and that below total_connections"),
             ("active_passes = 129", "limits.active_passes must be at most 128"),
             ("total_connections = 40\nfirst_tunnels = 8", "limits.first_tunnels must be below 8"),

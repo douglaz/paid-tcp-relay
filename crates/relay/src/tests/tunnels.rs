@@ -62,7 +62,10 @@ async fn a_waiting_upload_distinguishes_transport_eof_from_a_client_close() {
             assert_eq!(next(&mut ws).await, Err((1000, String::new())));
         }
         drop(ws);
-        advance(Duration::from_secs(1)).await;
+        // Without a Close the tunnel ends while the byte still waits for bandwidth.
+        if close {
+            advance(Duration::from_secs(1)).await;
+        }
         let mut remaining = Vec::new();
         destination.read_to_end(&mut remaining).await.unwrap();
         destination.shutdown().await.unwrap();

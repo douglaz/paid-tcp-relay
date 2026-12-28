@@ -678,8 +678,17 @@ mod tests {
         relay.recover_ledger_once().await;
         assert_eq!(health().1["sales"], "paused");
         std::fs::remove_dir(probe).unwrap();
+        // A removal can be on the disk while the pass in memory still lists the host.
+        let key = Signer::new(1).public();
+        {
+            let records = &mut held(&relay.state).records;
+            Arc::make_mut(&mut records.passes).insert(key.clone(), crate::testing::pass(&["a.example"]));
+            Arc::make_mut(&mut records.removed).insert(key.clone(), ["a.example".to_owned()].into());
+            records.store(&lab.config.paid.state_dir).unwrap();
+        }
         relay.recover_ledger_once().await;
         assert_eq!((health().0, health().1["sales"].clone()), (200, json!("open")));
+        assert!(held(&relay.state).records.passes[&key].hosts.is_empty());
 
         held(&relay.state).durable = false;
         write_private(&lab.state("blocked.json"), b"[\"1.1.1.1\"]");

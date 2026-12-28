@@ -64,7 +64,7 @@ impl Usage {
     }
 
     /// A complete control request holds this place through its reply.
-    pub fn control(&self, address: IpAddr) -> Option<(OwnedSemaphorePermit, Guest)> {
+    pub fn control(&self, address: IpAddr) -> Option<(Guest, OwnedSemaphorePermit)> {
         let limits = &self.limits;
         let permit = self.controls.clone().try_acquire_owned().ok()?;
         let guest = Guest::hold(
@@ -74,7 +74,8 @@ impl Usage {
             (limits.control_connections, limits.control_per_visitor, limits.control_per_network),
             0,
         )?;
-        Some((permit, guest))
+        // The count goes first, so that whoever gets the permit finds room.
+        Some((guest, permit))
     }
 
     /// Counts a connection. Only an IPv6 network has so many visitors that it needs a count of its own.

@@ -421,6 +421,7 @@ impl<B: Invoices> Relay<B> {
             records.store(&dir)?;
             write_number(&state, &dir, &directory, starts)?;
             let mut state = held(&state);
+            state.records = records;
             state.durable = true;
             state.changes.send_replace(());
             Ok(())

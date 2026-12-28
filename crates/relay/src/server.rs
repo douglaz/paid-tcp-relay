@@ -102,6 +102,8 @@ async fn accept(relay: &Arc<Relay>, listener: &TcpListener, tls: &RotatingTls) -
         tokio::spawn(async move {
             relay.connection(tcp, (peer, accepted), acceptor, (total, permit)).await;
         });
+        // Its visitor is judged before the next connection takes a place.
+        tokio::task::yield_now().await;
     }
 }
 
@@ -121,7 +123,7 @@ impl<B: Invoices> Relay<B> {
         let until = Instant::now() + self.limits.request_timeout;
         let Some(head) = self.request_head(&mut tls, until).await else { return };
         if head.starts_with(b"POST /pass HTTP/1.1\r\n") || head.starts_with(b"GET /pass HTTP/1.1\r\n") {
-            self.http(&mut tls, &head, visitor, until, || drop((total, permit, guest))).await;
+            self.http(&mut tls, &head, visitor, until, || drop((guest, permit, total))).await;
             return;
         }
         let _total = total;
