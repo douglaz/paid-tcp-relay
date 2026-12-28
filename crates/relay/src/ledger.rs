@@ -293,11 +293,13 @@ impl Newest {
     /// Keeps the first copy of each day, for the last `keep` days that have one. However often the program starts,
     /// that pushes none of them out.
     pub fn write_daily(&self, dir: &Path, now: u64, keep: usize) -> Result<(), ()> {
-        let name = format!("{DAILY}{:020}.json", now / 86400);
+        let today = now / 86400;
+        let name = format!("{DAILY}{today:020}.json");
         if !dir.join(&name).try_exists().map_err(|_| ())? {
             self.write_as(dir, &name)?;
         }
-        let days = copies(dir, DAILY)?;
+        let mut days = copies(dir, DAILY)?;
+        days.retain(|(day, _)| *day <= today);
         let excess = days.len().saturating_sub(keep);
         days.iter().take(excess).try_for_each(|(_, path)| fs::remove_file(path)).map_err(|_| ())
     }
@@ -648,6 +650,9 @@ mod tests {
         let dir = &lab.config.paid.backup_dir;
         let (keep, days) = (lab.config.limits.backup_keep, lab.config.limits.backup_days as u64);
         let first = crate::testing::NOW / 86400;
+        let future = first + days + 10;
+        let future = dir.join(format!("{DAILY}{future:020}.json"));
+        let mut saved = Vec::new();
         for day in 0..days + 2 {
             for start in 0..=keep as u64 {
                 let relay = lab.relay(Node::default());
@@ -655,9 +660,15 @@ mod tests {
                 relay.update(&Signer::new(1).public(), |_, _| Ok(pass)).await.unwrap();
                 relay.copy().await.unwrap();
             }
+            if day == 0 {
+                saved = fs::read(dir.join(format!("{DAILY}{first:020}.json"))).unwrap();
+                write_private(&future, &saved);
+            }
             lab.world.now.fetch_add(86400, std::sync::atomic::Ordering::Relaxed);
         }
-        let kept = copies(dir, DAILY).unwrap();
+        assert_eq!(fs::read(&future).unwrap(), saved);
+        let mut kept = copies(dir, DAILY).unwrap();
+        assert_eq!(kept.pop().unwrap().1, future);
         assert_eq!(
             kept.iter().map(|(n, _)| *n - first).collect::<Vec<_>>(),
             (2..days + 2).collect::<Vec<_>>()

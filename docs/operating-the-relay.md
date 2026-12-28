@@ -240,6 +240,9 @@ higher it is, the more passes can be paid at once, and the fewer further tunnels
 
 ### Open quotes
 
+A holder's signed `revoke` checks an open quote at the node once, within the same time limits as
+`status`. If the node confirms payment, the relay records the payment and then revokes the pass.
+
 At most `max_pending` invoices wait for payment at a time. A visitor, which is one IPv4 address or one IPv6 /64, gets
 `visitor_purchases` new ones in each `purchase_window`, and the network around it, an IPv4 /24 or an IPv6 /48,
 `network_purchases`. More are answered `purchase-limit`. An attempt counts also when the node then makes no invoice.
@@ -430,7 +433,7 @@ The program writes three kinds of copies to `backup_dir`:
 |---|---|---|
 | `newest.json` | all five files, as its members `passes`, `blocked`, `removed`, `missing` and `starts` | after every change |
 | `ledger-N.json`, `removed-N.json` | the passes and the blocks; the removals, if there are any | at each start and at `backup_interval`; the last `backup_keep` stay |
-| `daily-N.json` | the same as `newest.json` | first of each day; the last `backup_days` of them stay, however often the program starts |
+| `daily-N.json` | the same as `newest.json` | first of each day, with the last `backup_days` through today kept. Copies dated later stay outside the count |
 
 A buyer is shown an invoice only once `newest.json` holds its quote. So it knows every invoice that anyone can pay.
 Keep the copies on another volume, and as private as the state. The holder has no copy of a pass: what is lost here

@@ -42,6 +42,20 @@ async fn attempts_to_record_share_a_window_only_with_their_own_pass() {
 }
 
 #[tokio::test]
+async fn revoke_checks_an_open_quote_even_after_a_recent_answer() {
+    let mut lab = Lab::new();
+    lab.config.limits.answer_reuse = Duration::from_secs(60);
+    let relay = lab.relay(Node::default());
+    relay.reconcile_once().await.unwrap();
+    let holder = Signer::new(1);
+    assert_eq!(relay.purchase(&holder.public(), true, VISITOR).await.unwrap().0, 402);
+    let revoke = holder.control(&["revoke"]);
+    assert_eq!(relay.action(&revoke, VISITOR).await, Err(()));
+    relay.invoices.answers(Ok(Some(NOW)));
+    assert_eq!(relay.action(&revoke, VISITOR).await, Ok((200, json!({"status":"revoked"}))));
+}
+
+#[tokio::test]
 async fn a_pass_is_bought_used_revoked_and_never_comes_back() {
     let lab = Lab::new();
     let relay = lab.relay(Node::default());
