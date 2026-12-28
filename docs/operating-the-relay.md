@@ -267,6 +267,10 @@ them. A WebSocket frame smaller than `message_min_bytes`, such as a ping or an e
 so does a smaller piece from a destination. The directions of a tunnel do not wait for each other, but a write that
 makes no progress for `write_stall` ends the tunnel.
 
+`message_max_bytes` sets the maximum payload of one client binary message after OK, including every
+fragment. It defaults to `relay.data_max_bytes` in [the timing bundle](../bundle/timing.toml). Publish
+the bound to clients if you choose a different value.
+
 While an upload waits for bandwidth or for the destination to take bytes, the relay listens for the client's
 end with room to read one message ahead. An abrupt end releases the tunnel when detected. A WebSocket Close
 still lets the preceding upload finish, while what the destination sends is read and dropped. Backpressure resumes when the message read ahead is waiting for its turn.

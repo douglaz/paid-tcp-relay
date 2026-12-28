@@ -32,6 +32,7 @@ No P1 is open.
 | A-15 | P2 | **closed** | Handshake data and occupancy cases with no stated outcome | proved in part |
 | A-17 | P1 | **closed** | Not knowing the network's own NAT64 prefixes did not fail closed | proved |
 | A-18 | P3 | **closed** | Classification of registry rows marked globally reachable | proved |
+| A-19 | P2 | **closed** | Size of a binary message after OK | socket demonstration |
 | A-16 | P3 | **closed** | The registry revision `DST-6` requires to be stated was not stated | reading |
 
 ## Closed
@@ -241,6 +242,12 @@ fits. `WIR-2` and `WIR-3` now close with 1008 and send neither a challenge nor J
 - `/v1/` demands no AUTH deadline, so a relay may hold a silent unauthenticated connection for ever
   (`Session.v1_unauthenticated_occupancy_unbounded`). `WIR-13` now allows it the `/v2/` deadlines and
   tells a client to expect them. Under `/v2/` they are required (`Session.v2_deadlines_enforced`).
+
+### A-19. Binary messages after OK (`WIR-8`)
+
+`WIR-8` says "the client MUST keep each binary message within `relay.data_max_bytes` bytes,
+counting the payload of all its fragments together." `CNF-3` exercises the limit and Close 1009
+on sockets. Message assembly and the data-phase size check are outside the model.
 
 ## Destination policy per profile
 

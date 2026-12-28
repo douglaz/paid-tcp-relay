@@ -29,6 +29,7 @@ auth_timeout = "5s"       # placeholder; challenge to complete AUTH, required un
 dial_timeout = "15s"      # placeholder; accepted AUTH through OK, required under /v2/ (WIR-13)
 dns_timeout = "3s"        # placeholder; one DNS destination's lookup, before any dial (DST-5)
 auth_max_bytes = 65536    # one AUTH message, all fragments; an honest one is far smaller (WIR-5)
+data_max_bytes = 65536    # default bound for one client binary message after OK, all fragments (WIR-8)
 
 control_max_bytes = 8192          # one control event, the whole POST body (WIR-15)
 control_answer_max_bytes = 16384  # one answer; a client may stop reading there (WIR-15)

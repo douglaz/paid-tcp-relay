@@ -71,7 +71,9 @@ verdict/configuration/control records MUST NOT contain real-holder topology.
       application client uses 4002". Demonstrate each direction and confirm discarded data
       never reaches the stream consumer. After OK, include text that is longer than any limit, that is no UTF-8, and
       of which only the first fragment comes.
-      Control frames and fragmented binary messages remain usable. Send extra client text and
+      Control frames and fragmented binary messages remain usable. Under `/v2/`, send binary messages
+      at `relay.data_max_bytes` and one byte over it, each in one frame and in fragments. Observe the
+      delivered bytes at the bound and 1009 with no payload delivered above it. Send extra client text and
       binary data during a delayed accepted-AUTH dial: no OK or bytes, 1002, dial cancellation
       and late-success closure (WIR-12). Exercise both an unstarted cancellation and a started
       failed/cancelled dial against DST-3's pacing counters, including concurrent attempts.
