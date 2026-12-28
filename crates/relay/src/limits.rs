@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Notify, Semaphore, watch},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, watch},
     time::Instant,
 };
 
@@ -17,12 +17,14 @@ pub struct Usage {
     limits: Limits,
     pub total: Arc<Semaphore>,
     pub handshakes: Arc<Semaphore>,
+    pub controls: Arc<Semaphore>,
     /// How many requests are being answered. One that waits for its client is not.
     pub answering: watch::Sender<usize>,
     visitors: Mutex<Counts>,
     purchases: Mutex<Counts>,
     window_opened: Notify,
     guests: Arc<Mutex<Places>>,
+    requests: Arc<Mutex<Places>>,
     fronts: Arc<Mutex<Places>>,
     sessions: Mutex<HashMap<String, usize>>,
     bandwidth: tokio::sync::Mutex<Bucket>,
@@ -39,11 +41,13 @@ impl Usage {
             limits: limits.clone(),
             total: Arc::new(Semaphore::new(limits.total_connections)),
             handshakes: Arc::new(Semaphore::new(limits.unauthenticated_connections)),
+            controls: Arc::new(Semaphore::new(limits.control_connections)),
             answering: watch::channel(0).0,
             visitors: counts(limits.visitor_window, limits.visitor_connections),
             purchases: counts(limits.purchase_window, limits.visitor_purchases),
             window_opened: Notify::new(),
             guests: Arc::default(),
+            requests: Arc::default(),
             fronts: Arc::default(),
             sessions: Mutex::new(HashMap::new()),
             bandwidth: tokio::sync::Mutex::new(Bucket::new(limits.total_bytes_per_second)),
@@ -55,6 +59,20 @@ impl Usage {
     pub fn answer(&self) -> Answering<'_> {
         self.answering.send_modify(|requests| *requests += 1);
         Answering(&self.answering)
+    }
+
+    /// A complete control request holds this place through its reply.
+    pub fn control(&self, address: IpAddr) -> Option<(OwnedSemaphorePermit, Guest)> {
+        let limits = &self.limits;
+        let permit = self.controls.clone().try_acquire_owned().ok()?;
+        let guest = Guest::hold(
+            &self.requests,
+            visitor(address),
+            network(address),
+            (limits.control_connections, limits.control_per_visitor, limits.control_per_network),
+            0,
+        )?;
+        Some((permit, guest))
     }
 
     /// Counts a connection. Only an IPv6 network has so many visitors that it needs a count of its own.

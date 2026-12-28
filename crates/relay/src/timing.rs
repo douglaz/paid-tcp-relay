@@ -68,6 +68,9 @@ pub struct Limits {
     pub unauthenticated_reserve: usize,
     pub sessions_per_pass: usize,
     pub first_tunnels: usize,
+    pub control_connections: usize,
+    pub control_per_visitor: usize,
+    pub control_per_network: usize,
     #[serde(deserialize_with = "duration")]
     pub proxy_timeout: Duration,
     #[serde(deserialize_with = "duration")]
@@ -144,6 +147,8 @@ impl Limits {
         ]
         .map(|name| changes.contains_key(name));
         let legacy_split = changes.contains_key("total_connections") && !guests_chosen;
+        let [control_visitor_chosen, control_network_chosen] =
+            ["control_per_visitor", "control_per_network"].map(|name| changes.contains_key(name));
         for (name, value) in changes {
             let Some(default) = table.get(&name) else {
                 return Err(format!("limits.{name} is not a limit of this program"));
@@ -192,6 +197,17 @@ impl Limits {
         {
             return Err("limits: unauthenticated_per_visitor must be at most unauthenticated_per_network, +                        and that at most unauthenticated_connections".into());
         }
+        if !control_network_chosen {
+            limits.control_per_network = limits.control_per_network.min(limits.control_connections);
+        }
+        if !control_visitor_chosen {
+            limits.control_per_visitor = limits.control_per_visitor.min(limits.control_per_network);
+        }
+        if limits.control_per_visitor > limits.control_per_network
+            || limits.control_per_network > limits.control_connections
+        {
+            return Err("limits: control_per_visitor must be at most control_per_network, +                        and that at most control_connections".into());
+        }
         // Linux refuses more, and no connection could be served then. The last is the largest window of HTTP/2.
         for (name, chosen, most, unit) in [
             ("keepalive_idle", limits.keepalive_idle.as_secs(), 32767, "s"),
@@ -239,7 +255,7 @@ impl Limits {
     }
 
     /// How many tunnels can be open at once. The rest of the connections is for those that have not reached OK,
-    /// so that `/pass` and new visitors get in while every tunnel is taken.
+    /// so that new visitors get in while every tunnel is taken.
     pub fn tunnels(&self) -> usize {
         self.total_connections - self.unauthenticated_connections
     }
@@ -315,6 +331,7 @@ mod tests {
             ("unauthenticated_reserve = 64", "unauthenticated_reserve must be below"),
             ("unauthenticated_per_network = 65", "at most unauthenticated_connections"),
             ("unauthenticated_per_visitor = 25", "at most unauthenticated_per_network"),
+            ("control_per_visitor = 13", "at most control_per_network"),
             ("total_connections = 32", "and that below total_connections"),
             ("active_passes = 129", "limits.active_passes must be at most 128"),
             ("total_connections = 40\nfirst_tunnels = 8", "limits.first_tunnels must be below 8"),

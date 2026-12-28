@@ -380,6 +380,7 @@ impl<B: Invoices> Relay<B> {
         let mut answering = self.usage.answering.subscribe();
         let ended = async {
             let _ = self.usage.total.acquire_many(total_connections as u32).await;
+            let _ = self.usage.controls.acquire_many(self.limits.control_connections as u32).await;
             let _ = answering.wait_for(|requests| *requests == 0).await;
         };
         // The rest of the time is for the ledger and its copy.

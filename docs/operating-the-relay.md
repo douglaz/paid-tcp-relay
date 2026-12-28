@@ -204,6 +204,12 @@ connection makes room. A front that supplies no visitor address shares one visit
 for new connections, and the reserve below those places. Default limits shrink to fit a smaller pool, and the
 default reserve takes at most a quarter of it.
 
+A complete `POST /pass` moves to its own places while the relay answers it, including waits for the node,
+the resolver and the ledger. `control_connections`, `control_per_visitor` and `control_per_network` bound
+those requests at 32, 4 and 12 by default. The visitor limit fits within the network limit, which fits
+within the total. A full share gives the client HTTP 403 with `{"status":"refused"}`. The relay waits for
+requests in hand on stop. Include the control places when budgeting sockets for the relay.
+
 Two rules keep a tunnel for each active pass. Both count paid passes only: an unpaid quote holds no place.
 
 - **At `active_passes` the sales pause.** A new key is answered `sales-paused` then, and also while no tunnel is left

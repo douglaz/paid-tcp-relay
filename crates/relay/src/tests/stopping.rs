@@ -19,13 +19,17 @@ use tokio::{
 
 /// One request to `/pass` on a connection of its own, and the answer.
 async fn post(relay: &Relay<Node>, signer: &Signer, operation: &[&str]) -> Value {
-    let _place = relay.usage.total.clone().try_acquire_owned().unwrap();
+    let place = relay.usage.total.clone().try_acquire_owned().unwrap();
     let event = signer.control(operation).to_string();
     let length = event.len();
     let request =
         format!("POST /pass HTTP/1.1\r\nHost: relay.example\r\nContent-Length: {length}\r\n\r\n{event}");
     let (mut near, mut far) = tokio::io::duplex(1 << 16);
-    relay.http(&mut near, request.as_bytes(), VISITOR, Instant::now() + relay.limits.request_timeout).await;
+    relay
+        .http(&mut near, request.as_bytes(), VISITOR, Instant::now() + relay.limits.request_timeout, || {
+            drop(place)
+        })
+        .await;
     drop(near);
     let mut reply = String::new();
     far.read_to_string(&mut reply).await.unwrap();
