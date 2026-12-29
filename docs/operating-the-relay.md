@@ -257,9 +257,9 @@ The relay keeps these counts in memory, for the window only (`OPR-5`).
 
 The last `pending_reserve` places are for networks that asked for no invoice within `purchase_window`. While only those
 are left, each network gets one new invoice in a window, so buyers behind one shared network may have to wait for each
-other. The relay counts at most `visitor_entries` networks by themselves in a window. All others share one count, which
-goes up to `visitor_entries` too, and get none of the last places, because the relay cannot tell which of them asked
-before. Two things to keep when you change these figures:
+other. The relay counts at most `visitor_entries` networks by themselves in a window. The others are spread over as many
+counts, each for all networks that fall to it, and get none of the last places, because the relay cannot tell which of
+them asked before. Two things to keep when you change these figures:
 
 - `purchase_window` stays longer than `invoice_lifetime`. Otherwise one network can hold more than one of the last
   places.

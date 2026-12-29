@@ -3,7 +3,7 @@
 use crate::{auth::Refusal, relay::held, timing::Limits};
 use std::{
     collections::{HashMap, VecDeque},
-    hash::Hash,
+    hash::{BuildHasher, Hash, RandomState},
     net::IpAddr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -81,8 +81,7 @@ impl Usage {
     /// Counts a connection. Only an IPv6 network has so many visitors that it needs a count of its own.
     pub fn visitor(&self, address: IpAddr) -> bool {
         let wide = address.to_canonical().is_ipv6();
-        let share = Share { most: self.limits.network_connections, others: self.limits.visitor_entries };
-        self.charge(&self.visitors, address, wide.then_some(share))
+        self.charge(&self.visitors, address, wide.then_some(Share::of(self.limits.network_connections)))
     }
 
     /// A place for a visitor. The last free ones go only to networks that hold none.
@@ -117,8 +116,8 @@ impl Usage {
     pub fn purchase(&self, address: IpAddr, open: usize) -> bool {
         let scarce = open + self.limits.pending_reserve >= self.limits.max_pending;
         let share = match scarce {
-            true => Share { most: 1, others: 0 },
-            false => Share { most: self.limits.network_purchases, others: self.limits.visitor_entries },
+            true => Share { own: 1, joint: 0 },
+            false => Share::of(self.limits.network_purchases),
         };
         self.charge(&self.purchases, address, Some(share))
     }
@@ -127,8 +126,7 @@ impl Usage {
     pub fn record(&self, key: &str) -> bool {
         let mut records = held(&self.records);
         let (key, now, before) = (key.to_owned(), Instant::now(), records.deadline());
-        let share = Share { most: self.limits.record_attempts_per_pass, others: 0 };
-        if !records.room(key.clone(), share, now) {
+        if !records.room(key.clone(), Share::of(self.limits.record_attempts_per_pass), now) {
             return false;
         }
         records.count(key, now);
@@ -243,12 +241,16 @@ fn network(address: IpAddr) -> IpAddr {
     }
 }
 
-/// How often one network may do a thing in a window.
+/// How often something may happen in a window, by a count of one's own and by one that several have together.
 #[derive(Clone, Copy)]
 struct Share {
-    most: usize,
-    /// The same for all networks together that have no count of their own.
-    others: usize,
+    own: usize,
+    joint: usize,
+}
+impl Share {
+    fn of(most: usize) -> Self {
+        Self { own: most, joint: most }
+    }
 }
 
 /// How often visitors, and the networks around them, did one thing lately. It keeps no more of them than `OPR-5`
@@ -268,8 +270,7 @@ impl Counts {
     /// one visitor uses up nothing of its neighbours' by asking too often.
     fn take(&mut self, address: IpAddr, of_network: Option<Share>, now: Instant) -> bool {
         let (visitor, network) = (visitor(address), network(address));
-        let of_visitor = Share { most: self.cap, others: self.visitors.entries };
-        let allowed = self.visitors.room(visitor, of_visitor, now)
+        let allowed = self.visitors.room(visitor, Share::of(self.cap), now)
             && of_network.is_none_or(|share| self.networks.room(network, share, now));
         if allowed {
             self.visitors.count(visitor, now);
@@ -343,16 +344,27 @@ fn release<K: Eq + Hash>(places: &mut HashMap<K, usize>, holder: &K) {
     }
 }
 
+/// Whose count it is.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Holder<K> {
+    One(K),
+    /// Whoever finds no room and has this number.
+    Several(u64),
+}
+
 struct Windows<K> {
     length: Duration,
-    /// How many have a count of their own at once. The others share the one of `None`.
+    /// How many have a count of their own at once. The others are spread over as many counts, and nobody outside
+    /// can tell who shares one with whom.
     entries: usize,
-    counts: HashMap<Option<K>, usize>,
-    expires: VecDeque<(Instant, Option<K>)>,
+    spread: RandomState,
+    counts: HashMap<Holder<K>, usize>,
+    expires: VecDeque<(Instant, Holder<K>)>,
 }
 impl<K: Clone + Eq + Hash> Windows<K> {
     fn new(length: Duration, entries: usize) -> Self {
-        Self { length, entries, counts: HashMap::new(), expires: VecDeque::new() }
+        let spread = RandomState::new();
+        Self { length, entries, spread, counts: HashMap::new(), expires: VecDeque::new() }
     }
 
     fn prune(&mut self, now: Instant) {
@@ -365,23 +377,25 @@ impl<K: Clone + Eq + Hash> Windows<K> {
         self.expires.front().map(|(deadline, _)| *deadline)
     }
 
-    fn place(&self, key: K) -> Option<K> {
-        let own = self.counts.len() < self.entries || self.counts.contains_key(&Some(key.clone()));
-        own.then_some(key)
+    fn holder(&self, key: K) -> Holder<K> {
+        let number = self.spread.hash_one(&key) % self.entries as u64;
+        let one = Holder::One(key);
+        let own = self.counts.len() < self.entries || self.counts.contains_key(&one);
+        if own { one } else { Holder::Several(number) }
     }
 
     /// Whether `key` may count once more.
     fn room(&mut self, key: K, share: Share, now: Instant) -> bool {
         self.prune(now);
-        let place = self.place(key);
-        let most = if place.is_some() { share.most } else { share.others };
-        self.counts.get(&place).copied().unwrap_or(0) < most
+        let holder = self.holder(key);
+        let most = if matches!(holder, Holder::One(_)) { share.own } else { share.joint };
+        self.counts.get(&holder).copied().unwrap_or(0) < most
     }
 
     fn count(&mut self, key: K, now: Instant) {
-        let place = self.place(key);
-        *self.counts.entry(place.clone()).or_insert_with(|| {
-            self.expires.push_back((now + self.length, place));
+        let holder = self.holder(key);
+        *self.counts.entry(holder.clone()).or_insert_with(|| {
+            self.expires.push_back((now + self.length, holder));
             0
         }) += 1;
     }
@@ -498,16 +512,24 @@ mod tests {
         let admitted = (0..entries).filter(|n| usage.visitor(host(0, *n as u128))).count();
         assert_eq!(admitted, each);
         assert!(usage.visitor(host(1, 0)));
-        // Many networks fill the table. Whoever is in it has its own count, and the others have one together.
+        // Many networks fill the table. Whoever is in it has its own count.
         for n in 0..entries - each - 1 {
             usage.visitor(host(2 + (n / each) as u128, n as u128));
         }
         assert_eq!(held(&usage.visitors).visitors.counts.len(), entries);
         assert!(usage.visitor(host(1, 0)));
-        let others = (0..2 * entries as u32).filter(|n| usage.visitor(IpAddr::V4((0x0800_0000 + n).into())));
-        assert_eq!(others.count(), entries);
+        // However many others come, there is room for the next one, and nobody gets more than one visitor may.
+        let v4 = |n: usize| IpAddr::V4((0x0800_0000 + n as u32).into());
+        assert!((0..8 * entries).all(|n| usage.visitor(v4(n))));
+        assert!((1..=defaults().visitor_connections).contains(&{
+            let one = v4(9 * entries);
+            (0..entries).filter(|_| usage.visitor(one)).count()
+        }));
+        assert!((0..100).filter(|n| usage.visitor(v4(10 * entries + n))).count() > 90);
+        let visitors = held(&usage.visitors);
+        assert!(visitors.visitors.counts.len() <= 2 * entries);
         // An IPv4 network has no count for connections.
-        assert!(held(&usage.visitors).networks.counts.keys().flatten().all(IpAddr::is_ipv6));
+        assert!(visitors.networks.counts.keys().all(|one| matches!(one, Holder::One(IpAddr::V6(_)))));
     }
 
     #[test]
@@ -518,9 +540,8 @@ mod tests {
         let ask = |network: u8, open: usize| usage.purchase([192, 0, network, 1].into(), open);
         assert!(ask(1, 0) && ask(2, scarce) && !ask(2, scarce) && ask(3, scarce));
         assert!(!ask(4, scarce));
-        // While there are others, the networks beyond the table share a count.
-        assert!(ask(4, 0) && ask(5, 0) && ask(6, 0) && !ask(7, 0));
-        assert!(!ask(4, scarce));
+        // While there are others, those beyond the table share as many counts as it has.
+        assert_eq!((4..=255).filter(|n| ask(*n, 0)).count(), 3 * limits.visitor_purchases);
     }
 
     #[test]
