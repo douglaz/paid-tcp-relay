@@ -533,7 +533,7 @@ theorem first_covered_answer_dialed (p : Policy) (port : Nat) (before rest : Lis
   have all : (before ++ a :: rest).all (eligible p) = true := List.all_eq_true.mpr fine
   have none_ : before.find? (covers p) = none :=
     List.find?_eq_none.mpr fun b hb => by simp [skipped b hb]
-  simp only [admitAnswers, open_, all, Bool.and_self, if_true, List.find?_append, none_,
+  simp only [admitAnswers, open_, all, Bool.and_self, ite_true, List.find?_append, none_,
     Option.none_or, List.find?_cons, covered]
 
 /-- `DST-5`: a name whose answers are all in an uncovered family is refused. So is one without answers. -/
