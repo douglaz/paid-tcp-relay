@@ -31,7 +31,8 @@ No P1 is open.
 | A-14 | P2 | **closed** | No stated outcome when pace or address fails at dial start, after AUTH was accepted | reading |
 | A-15 | P2 | **closed** | Handshake data and occupancy cases with no stated outcome | proved in part |
 | A-17 | P1 | **closed** | Not knowing the network's own NAT64 prefixes did not fail closed | proved |
-| A-18 | P3 | **closed** in the model | Registry rows marked globally reachable were refused in one family only | proved |
+| A-18 | P3 | **closed** | Classification of registry rows marked globally reachable | proved |
+| A-19 | P2 | **closed** | Size of a binary message after OK | socket demonstration |
 | A-16 | P3 | **closed** | The registry revision `DST-6` requires to be stated was not stated | reading |
 
 ## Closed
@@ -155,14 +156,13 @@ by exact address (`Destination.metadata_endpoint_refused`).
 of metadata endpoints". The operator keeps the list: `Destination.listed_endpoint_refused` covers its entries
 in either family. Four well-known IPv4 ones are refused under every policy.
 
-### A-18. Registry rows marked globally reachable (`03-destination-policy.md:85`)
+### A-18. Registry rows marked globally reachable (`DST-6`)
 
-`DST-6` says "An address they omit, or mark globally reachable, is not thereby admitted", which leaves open
-whether such a row is refused. The model refused the AS112 row `2620:4f:8000::/48` and admitted its IPv4
-counterparts `192.31.196.0/24` and `192.175.48.0/24`, and AMT's `192.52.193.0/24`. No row
-of either registry counts as public address space any more (`Destination.registry_rows_refused`). One row is
-admitted all the same if a policy decodes the well-known NAT64 prefix, as `DST-4` allows, and then by the IPv4
-address inside; the relay does not.
+`DST-6` says "The relay MUST refuse every address under a listed prefix, in either family and also where the
+row is marked globally reachable, with one exception: `DST-4` decides on an address under
+`64:ff9b::/96`, by the IPv4 address inside it." `Destination.registry_rows_refused` proves for both registries that
+no address under a row counts as public address space. A policy may decode the prefix of the exception; the relay
+does not, and refuses all of it. `Destination.refusal_fixture_refused` covers the listed AS112 examples in both families.
 
 ### A-12. DNS outcomes (`03-destination-policy.md:78`, `01-wire-protocol.md:152`)
 
@@ -244,6 +244,13 @@ fits. `WIR-2` and `WIR-3` now close with 1008 and send neither a challenge nor J
 - `/v1/` demands no AUTH deadline, so a relay may hold a silent unauthenticated connection for ever
   (`Session.v1_unauthenticated_occupancy_unbounded`). `WIR-13` now allows it the `/v2/` deadlines and
   tells a client to expect them. Under `/v2/` they are required (`Session.v2_deadlines_enforced`).
+
+### A-19. Binary messages after OK (`WIR-8`)
+
+`WIR-8` says "the relay MUST take a binary message of up to `relay.data_max_bytes` bytes,
+counting the payload of all its fragments together, and the client MUST keep each binary message within
+that figure". `CNF-3` exercises the limit and Close 1009
+on sockets. Message assembly and the data-phase size check are outside the model.
 
 ## Destination policy per profile
 

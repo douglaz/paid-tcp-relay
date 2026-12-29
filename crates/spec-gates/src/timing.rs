@@ -22,7 +22,7 @@ use Kind::{Count, Duration};
 
 /// What each figure is: `200` and `"200s"` are one number and two different rules. A new figure is
 /// added here in the commit that defines it.
-const KINDS: [(&str, Kind); 14] = [
+const KINDS: &[(&str, Kind)] = &[
     ("auth_skew", Duration),
     ("min_spacing", Duration),
     ("window", Duration),
@@ -35,6 +35,7 @@ const KINDS: [(&str, Kind); 14] = [
     ("dial_timeout", Duration),
     ("dns_timeout", Duration),
     ("auth_max_bytes", Count),
+    ("data_max_bytes", Count),
     ("control_max_bytes", Count),
     ("control_answer_max_bytes", Count),
 ];

@@ -731,10 +731,10 @@ theorem Cidr.has_of_inside (c r : Cidr) (n : Nat) (narrower : r.hostBits ≤ c.h
     omega
   rw [← inside, split, ← Nat.div_div_eq_div_mul, ← Nat.div_div_eq_div_mul, h]
 
-/-- No row of the registries is public address space, those marked globally reachable (AS112, AMT and the like)
-included. `DST-6` leaves that open: "An address they omit, or mark globally reachable, is not thereby
-admitted". Both families are treated alike. A policy that decodes the well-known NAT64 prefix admits from that
-row by the IPv4 address inside. -/
+/-- `DST-6` says "The relay MUST refuse every address under a listed prefix, in either family and also where the
+row is marked globally reachable, with one exception: `DST-4` decides on an address under
+`64:ff9b::/96`, by the IPv4 address inside it." This is about the address as it stands: `admit6` makes that
+exception for a policy that decodes the prefix. -/
 theorem registry_rows_refused (n : Nat) :
     (∀ r ∈ registry4, r.prefix_.has n = true → global4 n = false) ∧
     (∀ r ∈ registry6, r.prefix_.has n = true → global6 n = false) := by
@@ -753,19 +753,25 @@ theorem registry_rows_refused (n : Nat) :
       simp only [Cidr.has, beq_iff_eq] at this
       omega
 
-/-- `fixtures/refusals/addresses.json`, transcribed by hand in its order. -/
-def refusalFixture : List Nat :=
+/-- The IPv6 entries of `fixtures/refusals/addresses.json`. -/
+def refusalFixture6 : List Nat :=
   [ hex2 0x64 0xff9b + ip 127 0 0 1, hex2 0x64 0xff9b + ip 10 0 0 1
   , hex2 0x64 0xff9b + ip 169 254 169 254, ip 127 0 0 1
   , hex2 0x2002 0x7f00 + 2 ^ 80, hex2 0x2001 0 + 0x7f00 * 2 ^ 80 + 2 ^ 64
-  , hex2 0xfec0 0 + 1, hex2 0xff0e 0 + 1 ]
+  , hex2 0xfec0 0 + 1, hex2 0xff0e 0 + 1
+  , hex2 0x2620 0x4f + 0x8000 * 2 ^ 80 + 1 ]
 
 /-- `CNF-14`: every address in that file is refused under every policy. -/
-theorem refusal_fixture_refused (p : Policy) (x : V6) (h : x.val ∈ refusalFixture) :
-    admitAddr p (.v6 x) = false := by
-  have : ∀ n ∈ refusalFixture, global6 n = false ∧
-      (nat64.has n = false ∨ global4 (n % 2 ^ 32) = false) := by decide
-  obtain ⟨hg, hn | hn⟩ := this _ h <;> simp [admitAddr, admit6, admit4, hg, hn]
+theorem refusal_fixture_refused (p : Policy) :
+    admit4 p (ip 192 31 196 1) = false ∧
+    ∀ x : V6, x.val ∈ refusalFixture6 → admitAddr p (.v6 x) = false := by
+  constructor
+  · have hg : global4 (ip 192 31 196 1) = false := by decide
+    simp [admit4, hg]
+  · intro x h
+    have : ∀ n ∈ refusalFixture6, global6 n = false ∧
+        (nat64.has n = false ∨ global4 (n % 2 ^ 32) = false) := by decide
+    obtain ⟨hg, hn | hn⟩ := this _ h <;> simp [admitAddr, admit6, admit4, hg, hn]
 
 /-! ## Non-vacuity -/
 

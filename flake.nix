@@ -1,7 +1,6 @@
 {
   # The relay program, and a dev shell with the Rust toolchain that builds it and the document gates.
-  # The Lean companion in formal/ is not built here: its toolchain is formal/lean-toolchain's, which
-  # elan installs, and the workflow's `formal` job builds and checks it.
+  # The Lean companion uses the verified release archive selected by formal/lean-toolchain.
   description = "paid-tcp-relay: the specification, its gates and the relay";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/aff8a0b28396750446e5537a96461bc4facdb287";
@@ -34,7 +33,9 @@
         };
       } // extra);
     in {
-      packages.${system} = rec {
+      packages = forAll (pkgs: {
+        lean = pkgs.callPackage ./formal/lean.nix { };
+      } // nixpkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == system) (rec {
         # `cargo test` in the dev shell tests this build's configuration already.
         paid-tcp-relay = relay pkgs { doCheck = false; };
         default = paid-tcp-relay;
@@ -62,7 +63,7 @@
             StopSignal = "SIGTERM";
           };
         };
-      };
+      }));
 
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {

@@ -38,6 +38,41 @@ use tokio_tungstenite::{
 };
 
 #[tokio::test(start_paused = true)]
+async fn data_message_limit_counts_all_fragments_after_ok() {
+    let _clock = StoppedClock::new();
+    let (lab, holder) = (Lab::new(), Signer::new(1));
+    lab.relay(Node::default()).update(&holder.public(), |_, _| Ok(pass(&[HOST]))).await.unwrap();
+    let (listener, outside) = destination().await;
+    *lab.world.outside.lock().unwrap() = outside;
+    let served = lab.serve().await;
+    advance(timing().window).await;
+    let limit = timing().data_max_bytes;
+    for fragmented in [false, true] {
+        let (mut ws, answer) = served.tunnel(&holder, HOST, 22).await;
+        assert_eq!(answer, json!({"ok": true}));
+        let (mut destination, _) = listener.accept().await.unwrap();
+        for size in [limit, limit + 1] {
+            if fragmented {
+                let first = Frame::message(vec![7; size / 2], OpCode::Data(Data::Binary), false);
+                let last = Frame::message(vec![7; size - size / 2], OpCode::Data(Data::Continue), true);
+                ws.send(Message::Frame(first)).await.unwrap();
+                ws.send(Message::Frame(last)).await.unwrap();
+            } else {
+                ws.send(Message::binary(vec![7; size])).await.unwrap();
+            }
+            if size == limit {
+                let mut bytes = vec![0; size];
+                destination.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(bytes, vec![7; size]);
+            }
+        }
+        assert_eq!(next(&mut ws).await, Err((1009, String::new())));
+        assert_eq!(destination.read(&mut [0]).await.unwrap(), 0);
+        advance(timing().min_spacing).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_waiting_upload_distinguishes_transport_eof_from_a_client_close() {
     let _clock = StoppedClock::new();
     for close in [false, true] {

@@ -27,6 +27,7 @@ pub struct Timing {
     #[serde(deserialize_with = "duration")]
     pub dns_timeout: Duration,
     pub auth_max_bytes: usize,
+    pub data_max_bytes: usize,
     pub control_max_bytes: usize,
     pub control_answer_max_bytes: usize,
 }
@@ -94,6 +95,7 @@ pub struct Limits {
     pub paced_destinations: usize,
     pub message_max_bytes: usize,
     pub message_min_bytes: usize,
+    pub upload_read_ahead_bytes: usize,
     pub session_bytes_per_second: usize,
     pub total_bytes_per_second: usize,
     #[serde(deserialize_with = "duration")]
@@ -140,6 +142,7 @@ impl Limits {
         let defaults = include_str!("../limits.toml");
         let defaults = toml::from_str::<Defaults>(defaults).expect("the compiled-in limits are sound");
         let mut table = defaults.limits;
+        table.insert("message_max_bytes".into(), (timing().data_max_bytes as i64).into());
         let [passes_chosen, reserve_chosen, first_chosen] =
             ["active_passes", "pending_reserve", "first_tunnels"].map(|name| changes.contains_key(name));
         let [guests_chosen, guest_reserve_chosen, visitor_chosen, network_chosen] = [

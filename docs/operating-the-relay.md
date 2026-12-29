@@ -67,14 +67,18 @@ capability, and runs on a read-only root:
 7. When `paid-tcp-relay health --config paid.toml --probe ready` succeeds and shows `"lnd":"verified"`, set
    `sales_enabled = true` and start it again.
 
-SIGTERM and SIGINT stop the program. It accepts nothing new, closes each tunnel with code 1001 (`WIR-12`), answers the
+SIGTERM and SIGINT stop the program. It accepts nothing new, closes tunnels under `WIR-12`, answers the
 requests to `/pass` and the operator's command it has in hand, finishes the ledger and its newest copy, and exits with 0.
+An affected tunnel uses the policy Close if its pass or destination ends with the stop. A tunnel that still stands
+uses 1001.
 It puts no new question to the node meanwhile, so a request that needs one is answered `payment-unavailable`, and its
 client asks again after the start.
 
 All of that has one deadline, `stop_timeout`, so whatever runs the program must wait longer than that before it kills
-it. The default has room for a node, a `state_dir` and a `backup_dir` that each take as long as they may. The exit code
-is 2, and a message says which, when by then
+it. The relay reserves `ledger_timeout` plus `copy_timeout` for the final ledger and copy. Set `stop_timeout` higher
+than their sum to give requests in hand time to finish. A value at or below the sum gives those requests zero grace.
+The default has room for a node, a `state_dir` and a `backup_dir` that each take as long as they may. The exit code is 2,
+and a message says which, when by then
 
 - `state_dir` did not take the last change,
 - `newest.json` does not hold the last change, or
@@ -267,9 +271,19 @@ them. A WebSocket frame smaller than `message_min_bytes`, such as a ping or an e
 so does a smaller piece from a destination. The directions of a tunnel do not wait for each other, but a write that
 makes no progress for `write_stall` ends the tunnel.
 
-While an upload waits for bandwidth or for the destination to take bytes, the relay listens for the client's
-end with room to read one message ahead. An abrupt end releases the tunnel when detected. A WebSocket Close
-still lets the preceding upload finish, while what the destination sends is read and dropped. Backpressure resumes when the message read ahead is waiting for its turn.
+`message_max_bytes` sets the maximum payload of one client binary message after OK, including every
+fragment. It defaults to `relay.data_max_bytes` in [the timing bundle](../bundle/timing.toml). A smaller value
+does not conform to `WIR-8`, because clients send messages up to that figure.
+
+While an upload waits for bandwidth or for the destination to take bytes, the relay reads ahead for the client's
+Close. The queue counts payload and entry storage against `upload_read_ahead_bytes`. The relay pauses reads after
+the last whole message reaches or crosses that threshold. For each tunnel whose upload waits, reckon with
+memory for two messages, the one that is being written and the one that crossed the threshold, and for up to three
+times the threshold, because the queue keeps the room that it once needed. An abrupt end releases the tunnel when
+detected.
+If sending to the client fails, the relay keeps listening for its Close for up to `send_timeout` and discards
+destination output meanwhile. A WebSocket Close still lets the preceding upload finish while the relay reads
+and discards any remaining destination output.
 
 When one side ends a tunnel, the other one still gets everything that came before (`WIR-12`, `WIR-13`): the destination
 after a client's Close, and the client, with the Close at the end, after the destination's. Until that is done and the
@@ -278,6 +292,9 @@ takes nothing for `write_stall`, or that has been sent everything and does not e
 dropped. A slow one that takes 64 KiB or more in that time is not, however much is left. One that takes less can be.
 What counts is what leaves the relay's own socket, so a front in between that is full counts as a side that takes
 nothing until it takes more itself.
+
+If policy ends a tunnel while the relay prepares a Close for the destination's end, the policy reason
+goes out while there is still room to choose the Close under `WIR-12`.
 
 After a refusal, a violation of the protocol or the end of a pass, the relay waits up to `send_timeout` for the client's
 answer to its Close, so that the client learns the reason. When a pass ends in the middle of a busy download, the client
@@ -501,7 +518,8 @@ Settings of its allowlist mode are refused by name. `GET /healthz` on the public
 Before going back:
 
 1. Take `[limits]` and `metadata_endpoints` out of `paid.toml`, and give `length_secs` a value. The earlier version
-   requires the last and refuses the others.
+   requires the last and refuses the others. An older version of this program also refuses a limit that it does
+   not know, such as `upload_read_ahead_bytes`: take out that one alone.
 2. Note the content of `removed.json`. The earlier version does not read it. The destinations stay off their
    passes, but a holder can record one again there. Block a destination that must stay refused.
 3. Leave `removed.json`, `starts.json` and the `removed-N.json` and `daily-N.json` files where they are. When this program

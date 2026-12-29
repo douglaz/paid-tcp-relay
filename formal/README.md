@@ -4,9 +4,14 @@ A Lean 4 model of the relay's AUTH and control-event checks, connection state ma
 with no dependency beyond the Lean toolchain named in `lean-toolchain`. The prose at the repository
 root is authoritative; this directory changes none of it.
 
+    nix shell .#lean
     cd formal
     lake build
     lake env leanchecker RelayFormal
+
+Run from the repository root. The shell and CI use the release selected by `lean-toolchain`, with
+the archive digest in [`lean.nix`](./lean.nix) for each supported system. Update the version and the
+archive digests together when changing releases.
 
 | Module | Rules |
 |---|---|
@@ -23,7 +28,7 @@ root is authoritative; this directory changes none of it.
 
 ## The comparison with the relay
 
-    (cd formal && lake build relay-decide)
+    nix shell .#lean --command bash -c 'cd formal && lake build relay-decide'
     nix develop --command sh crates/relay/compare.sh
 
 `crates/relay/src/tests/model.rs` gives the same cases to the relay in `crates/relay/` and to `relay-decide`,

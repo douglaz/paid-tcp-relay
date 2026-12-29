@@ -129,11 +129,23 @@ jobs:
           set -euo pipefail
           nix develop --command cargo test --locked --package paid-tcp-relay --lib --no-run &
           tests=$!
-          nix shell --inputs-from . nixpkgs#elan --command bash -c 'cd formal && lake build && lake env leanchecker RelayFormal'
+          nix shell .#lean --command bash -c 'cd formal && lake build && lake env leanchecker RelayFormal'
           wait "$tests"
 
       - name: Build the control runner
         run: nix develop --command cargo build --locked -p spec-gates
+
+      - name: Prove the Lean archive pin rejects a wrong digest
+        run: |
+          nix develop --command "$SPEC_GATES" expect-fail "hash mismatch in fixed-output derivation" \
+            nix build --no-link --impure --expr '
+              let
+                flake = builtins.getFlake (toString ./.);
+                archive = flake.packages.${builtins.currentSystem}.lean.archive;
+              in archive.overrideAttrs {
+                urls = [ "file://${archive}" ];
+                outputHash = flake.inputs.nixpkgs.lib.fakeHash;
+              }'
 
       - name: Prove the axiom audit can fail
         run: |
@@ -143,13 +155,13 @@ jobs:
           cd "$tmp/repo/formal"
           # The root module: an audit compiled inside the library would not see it.
           printf '\ntheorem ci_false : False := sorry\n' >> RelayFormal.lean
-          nix shell --inputs-from "$GITHUB_WORKSPACE" nixpkgs#elan --command \
+          nix shell "$GITHUB_WORKSPACE#lean" --command \
             "$SPEC_GATES" expect-fail "ci_false depends on the axiom sorryAx" lake build
 
       - name: Compare the relay with the model
         run: |
           set -euo pipefail
-          nix shell --inputs-from . nixpkgs#elan --command bash -c 'cd formal && lake build relay-decide'
+          nix shell .#lean --command bash -c 'cd formal && lake build relay-decide'
           nix develop --command sh crates/relay/compare.sh
 
       # The proofs hold with this reason too, so that only the comparison can notice it.
@@ -159,7 +171,7 @@ jobs:
           tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
           cp -r formal "$tmp"
           sed -i 's/else \.error \.destination/else .error .pass/' "$tmp/formal/RelayFormal/Session.lean"
-          nix shell --inputs-from . nixpkgs#elan --command bash -c 'cd "$1" && lake build && lake build relay-decide' _ "$tmp/formal"
+          nix shell .#lean --command bash -c 'cd "$1" && lake build && lake build relay-decide' _ "$tmp/formal"
           nix develop --command "$SPEC_GATES" expect-fail "the program and the model decide differently" \
             sh crates/relay/compare.sh "$tmp/formal/.lake/build/bin/relay-decide"
 

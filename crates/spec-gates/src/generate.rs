@@ -150,8 +150,7 @@ pub fn fixtures() -> BTreeMap<String, String> {
         "wss://relay.example.net.hostile.example.org/", // the primary's host as a prefix
         "wss://relay.example.net:8443/",                // the primary's host, another port
     ];
-    // Addresses DST-4 refuses although the IANA special-purpose registries omit them, call them
-    // globally reachable, or give no answer.
+    // Refusals under DST-4 and DST-6, including globally reachable registry rows in both families.
     let addresses = [
         "64:ff9b::7f00:1",    // NAT64 of 127.0.0.1
         "64:ff9b::a00:1",     // NAT64 of 10.0.0.1
@@ -161,6 +160,8 @@ pub fn fixtures() -> BTreeMap<String, String> {
         "2001:0:7f00:1::",    // Teredo
         "fec0::1",            // deprecated site-local
         "ff0e::1",            // global-scope multicast
+        "192.31.196.1",       // AS112-v4
+        "2620:4f:8000::1",    // Direct Delegation AS112 Service
     ];
     let record = sound(&["record", "203.0.113.10"]);
     let wrong_terms = sound(&["buy", &terms(249_999).to_string()]);
