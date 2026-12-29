@@ -9,10 +9,10 @@ let
     aarch64-darwin = "darwin_aarch64";
   }.${stdenv.hostPlatform.system};
   hashes = {
-    linux = "sha256-colZekRUMkbJInuMrlAXZ+CVzhf21Ei5X8So3Jcmj20=";
-    linux_aarch64 = "sha256-yPD4o5IOg5cYsTQ+Z4H9gKPpsQJPvNcHjrMPVOgGsCg=";
-    darwin = "sha256-C0O+XH7Ps2AWVmpBAFq2K9sEdD5r/Vg35F95bvR1C04=";
-    darwin_aarch64 = "sha256-wMbzTzW6HcxcSl/RBv76uetehGlxJiTdLIaNUbYxd8I=";
+    linux = "sha256-3TVNjxJBTePKnFMpDHDDj0JyvW1sm2Wdok/TQ4hzvqE=";
+    linux_aarch64 = "sha256-WKki35Hz/7CEY58MrMLPNwcWxSCkHSbCpNp+IvwxB48=";
+    darwin = "sha256-7F3njB7ldJto3iMOcYEhHZmreVF7Z01j8F3e7pRoKyc=";
+    darwin_aarch64 = "sha256-DfYSOvf8dWvZ9WiK/r9wDxv2QS2ZflgbJ+NBr7RcinU=";
   };
   archive = fetchurl {
     url = "https://github.com/leanprover/lean4/releases/download/${tag}/lean-${version}-${suffix}.tar.zst";
