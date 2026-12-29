@@ -897,7 +897,7 @@ mod tests {
         // The sweep ends and the node is verified, whatever it says about a single quote.
         for (answer, missing, unreadable) in [
             (Err(InvoiceError::Invalid), 0, 2),
-            (Ok(Some(NOW + 1)), 0, 0),
+            (Ok(Some(NOW + 86400)), 0, 0),
             (Err(InvoiceError::Missing), 2, 0),
         ] {
             relay.invoices.answers(answer);

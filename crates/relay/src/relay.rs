@@ -779,7 +779,10 @@ impl<B: Invoices> Relay<B> {
         let Some(invoice) = pass.pending.take_if(|quote| quote.hash == hash) else { return Ok(pass) };
         pass.expires = match at {
             0 => 0,
-            at if at <= self.now() => at.checked_add(invoice.length).ok_or(())?,
+            // The clock of the node can be ahead, by as much as that of a holder.
+            at if at <= self.now().saturating_add(timing().auth_skew.as_secs()) => {
+                at.checked_add(invoice.length).ok_or(())?
+            }
             _ => return Err(()),
         };
         pass.bound_invoice = Some(invoice.hash);

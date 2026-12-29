@@ -69,12 +69,13 @@ async fn a_pass_is_bought_used_revoked_and_never_comes_back() {
     let refused = async |operation: &[&str]| relay.action(&holder.control(operation), VISITOR).await.is_err();
     assert!(refused(&["revoke"]).await && refused(&["record", HOST]).await);
     assert_eq!(relay.action(&buy, VISITOR).await.unwrap().1, quote);
-    // A time of settlement that is still to come is no settlement.
-    relay.invoices.answers(Ok(Some(NOW + 1)));
+    // A time of settlement that is still to come is no settlement, unless the clocks can differ by that much.
+    let skew = timing().auth_skew.as_secs();
+    relay.invoices.answers(Ok(Some(NOW + skew + 1)));
     assert_eq!(relay.action(&buy, VISITOR).await.unwrap().1["reason"], "payment-unavailable");
-    relay.invoices.answers(Ok(Some(NOW)));
+    relay.invoices.answers(Ok(Some(NOW + skew)));
     let active = relay.action(&buy, VISITOR).await.unwrap().1;
-    assert_eq!(active, json!({"status": "active", "expires": NOW + 2_592_000, "remaining": 4}));
+    assert_eq!(active, json!({"status": "active", "expires": NOW + skew + 2_592_000, "remaining": 4}));
 
     for n in 1..=timing().max_destinations {
         let answer = relay.action(&holder.control(&["record", &format!("1.1.1.{n}")]), VISITOR).await;

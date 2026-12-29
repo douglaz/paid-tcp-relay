@@ -12,7 +12,8 @@ nothing else. The numbered documents decide what it does on the wire. This page 
 
 - **A DNS name and a certificate that browsers trust** for it (`OPR-8`). The program terminates TLS itself.
 - **A clock that is right**, kept so by NTP or the like. Expiry is judged by it (`PAS-11`).
-- **An LND node** that makes the invoices, reached over gRPC with a pinned certificate.
+- **An LND node** that makes the invoices, reached over gRPC with a pinned certificate. Its clock has to be right, too:
+  the relay takes no time of payment that is more than `relay.auth_skew` ahead of its own clock.
 - **A validating resolver** on `127.0.0.1:1053`, TCP. The program asks no other one (`DST-5`).
 - **Two private directories**, one for the state and one for its copies, best on separate volumes.
 - **An inventory** of the addresses that are the relay's own or belong to its environment (`DST-4`).
