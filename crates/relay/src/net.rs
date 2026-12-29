@@ -66,6 +66,8 @@ pub struct Watched<S> {
     pub least: usize,
     /// The most that a frame costs, however long its header says it is. A longer one ends the connection.
     most: usize,
+    /// How much is read after a Close before OK.
+    rest: usize,
     /// What all frames cost whose header is here.
     pub cost: usize,
     /// How many bytes the stream has taken from the library to send.
@@ -91,6 +93,7 @@ impl<S> Watched<S> {
             text: false,
             least: 0,
             most: 0,
+            rest: 0,
             cost: 0,
             taken: 0,
             outlives_output: false,
@@ -102,6 +105,7 @@ impl<S> Watched<S> {
         self.watching = true;
         self.least = limits.message_min_bytes;
         self.most = limits.message_max_bytes;
+        self.rest = limits.refused_read_bytes;
     }
 
     fn survive(&mut self, error: std::io::Error, cx: &Context<'_>) -> Poll<std::io::Result<()>> {
@@ -288,8 +292,7 @@ pub async fn send_json(ws: &mut Ws, value: Value, within: Duration) -> bool {
 /// with something unread can take back what was sent last. `instead` puts the Close in the place of a message that
 /// the library holds and of which the stream has taken nothing. That goes past the library, so that the message
 /// never goes out. What still comes is dropped. It costs the bandwidth of a tunnel, its `flow`. Without one, before
-/// OK, it costs none, and the relay reads no more than what a client can have sent before it knew: a message or an AUTH
-/// of the largest size, and as much again for all that comes with it.
+/// OK, it costs none, and the relay reads no more than `refused_read_bytes`.
 pub async fn close(
     ws: &mut Ws,
     (code, reason): (u16, &'static str),
@@ -299,7 +302,7 @@ pub async fn close(
 ) {
     let frame = CloseFrame { code: code.into(), reason: reason.into() };
     let least = ws.get_ref().least;
-    let mut left = ws.get_ref().most.max(timing().auth_max_bytes).saturating_mul(2);
+    let mut left = if flow.is_some() { usize::MAX } else { ws.get_ref().rest };
     ws.get_mut().no_text = false;
     let _ = tokio::time::timeout(within, async {
         if instead {
@@ -311,12 +314,16 @@ pub async fn close(
             ws.send(Message::Close(Some(frame))).await?;
         }
         let mut rest = [0; 4096];
-        while let read @ 1.. = ws.get_mut().read(&mut rest).await? {
+        while left > 0 {
+            let most = left.min(rest.len());
+            let read = ws.get_mut().read(&mut rest[..most]).await?;
+            if read == 0 {
+                break;
+            }
             let cost = read.max(least);
             match flow {
                 Some(flow) => flow.transfer(cost).await,
-                None if cost > left => break,
-                None => left -= cost,
+                None => left = left.saturating_sub(cost),
             }
         }
         Ok::<_, Error>(())

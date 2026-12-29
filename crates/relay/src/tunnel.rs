@@ -1188,24 +1188,14 @@ mod tests {
             let wanted = if answers { within / 2 } else { within };
             assert!((wanted..wanted + within / 8).contains(&start.elapsed()), "{:?}", start.elapsed());
         }
-        // Nor does it read on without end.
+        // It waits for nothing once it has read as much as it may, here the beginning of a longer message.
         let (mut server, mut client) = crate::testing::sockets(&lab.config, 4096).await;
-        let mut sent = 0;
-        let peer = async {
-            while client.send(Message::binary(vec![1; 1024])).await.is_ok() {
-                sent += 1024;
-                sleep(within / 10000).await;
-            }
-        };
+        let mut bytes = vec![0; lab.config.limits.refused_read_bytes];
+        bytes[..10].copy_from_slice(&[0x82, 0xff, 0, 0, 0, 1, 0, 0, 0, 0]);
         let start = Instant::now();
-        let refused = async {
-            refuse(&mut server, Refusal::Pass, within).await;
-            drop(server);
-        };
-        tokio::join!(refused, peer);
-        assert!(start.elapsed() < within / 2, "{:?}", start.elapsed());
-        let largest = lab.config.limits.message_max_bytes;
-        assert!((largest..3 * largest).contains(&sent), "{sent}");
+        let (_, sent) =
+            tokio::join!(refuse(&mut server, Refusal::Pass, within), client.get_mut().write_all(&bytes));
+        assert!(sent.is_ok() && start.elapsed() < within / 2, "{:?}", start.elapsed());
     }
 
     #[tokio::test]
