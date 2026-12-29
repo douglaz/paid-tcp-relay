@@ -277,8 +277,10 @@ does not conform to `WIR-8`, because clients send messages up to that figure.
 
 While an upload waits for bandwidth or for the destination to take bytes, the relay reads ahead for the client's
 Close. The queue counts payload and entry storage against `upload_read_ahead_bytes`. The relay pauses reads after
-the last whole message reaches or crosses that threshold. Reckon with up to three times the threshold
-and one message of memory for each tunnel whose upload waits: the queue keeps the room that it once needed. An abrupt end releases the tunnel when detected.
+the last whole message reaches or crosses that threshold. For each tunnel whose upload waits, reckon with
+memory for two messages, the one that is being written and the one that crossed the threshold, and for up to three
+times the threshold, because the queue keeps the room that it once needed. An abrupt end releases the tunnel when
+detected.
 If sending to the client fails, the relay keeps listening for its Close for up to `send_timeout` and discards
 destination output meanwhile. A WebSocket Close still lets the preceding upload finish while the relay reads
 and discards any remaining destination output.
