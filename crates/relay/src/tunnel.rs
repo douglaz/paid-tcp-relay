@@ -147,40 +147,50 @@ async fn bridge(
     let (broken, stalled) = (AtomicBool::new(false), AtomicBool::new(false));
     let failed = || held(&shared).0.get_ref().output_failed;
     let down = async {
-        let mut buf = [0; 16384];
-        while !failed() {
-            let mut piece = ReadBuf::new(&mut buf);
-            // A connection that has failed comes to an end by itself. A silent one may not, so nothing more is read.
-            let read = poll_fn(|cx| match stalled.load(Relaxed) || failed() {
-                true => Poll::Ready(Ok(())),
-                false => Pin::new(&mut from).poll_read(cx, &mut piece),
-            });
-            let read = match read.await.map(|()| piece.filled().len()) {
-                _ if failed() => break,
-                Ok(0) if !broken.load(Relaxed) => return Ending::Close(1000, ""),
-                Ok(0) | Err(_) => return Ending::Close(1011, ""),
-                Ok(read) => read,
-            };
-            flow.transfer(read.max(least)).await;
-            let mut message = Some(Message::binary(buf[..read].to_vec()));
-            let sent = poll_fn(|cx| {
-                let (ws, unsent) = &mut *held(&shared);
-                // What the library still holds goes first, so that then the stream takes only this message.
-                ready!(ws.poll_flush_unpin(cx))?;
-                if message.is_some() {
-                    ready!(ws.poll_ready_unpin(cx))?;
-                }
-                if let Some(message) = message.take() {
-                    **unsent = Some(ws.get_ref().taken);
-                    ws.start_send_unpin(message)?;
+        let send = async {
+            let mut buf = [0; 16384];
+            loop {
+                let mut piece = ReadBuf::new(&mut buf);
+                // A connection that has failed comes to an end by itself. A silent one may not, so nothing more is read.
+                let read = poll_fn(|cx| match stalled.load(Relaxed) {
+                    true => Poll::Ready(Ok(())),
+                    false => Pin::new(&mut from).poll_read(cx, &mut piece),
+                });
+                let read = match read.await.map(|()| piece.filled().len()) {
+                    Ok(0) if !broken.load(Relaxed) => return Some(Ending::Close(1000, "")),
+                    Ok(0) | Err(_) => return Some(Ending::Close(1011, "")),
+                    Ok(read) => read,
+                };
+                flow.transfer(read.max(least)).await;
+                let mut message = Some(Message::binary(buf[..read].to_vec()));
+                let sent = poll_fn(|cx| {
+                    let (ws, unsent) = &mut *held(&shared);
+                    // What the library still holds goes first, so that then the stream takes only this message.
                     ready!(ws.poll_flush_unpin(cx))?;
+                    if message.is_some() {
+                        ready!(ws.poll_ready_unpin(cx))?;
+                    }
+                    if let Some(message) = message.take() {
+                        **unsent = Some(ws.get_ref().taken);
+                        ws.start_send_unpin(message)?;
+                        ready!(ws.poll_flush_unpin(cx))?;
+                    }
+                    **unsent = None;
+                    Poll::Ready(Ok::<_, Error>(()))
+                });
+                if sent.await.is_err() {
+                    held(&shared).0.get_mut().output_failed = true;
                 }
-                **unsent = None;
-                Poll::Ready(Ok::<_, Error>(()))
-            });
-            if sent.await.is_err() {
-                held(&shared).0.get_mut().output_failed = true;
+                if failed() {
+                    return None;
+                }
             }
+        };
+        // Looked at first at each wake, because the other direction can fail while this one waits for bandwidth.
+        let failure = poll_fn(|_| if failed() { Poll::Ready(()) } else { Poll::Pending });
+        tokio::select! { biased;
+            () = failure => {}
+            ending = send => if let Some(ending) = ending { return ending },
         }
         // The client takes nothing more. It is still heard for its Close, and the destination's output dropped.
         let drain = async {
@@ -861,6 +871,25 @@ mod tests {
             let (ending, ()) = tokio::join!(carry(&lab, server, tcp), peers);
             assert_eq!(ending, if closes { "ReplyToClose" } else { "Disconnect" });
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_output_error_does_not_wait_for_bandwidth() {
+        let mut lab = Lab::new();
+        lab.config.limits.session_bytes_per_second = lab.config.limits.message_min_bytes;
+        let ((relay, client), (tcp, mut destination)) = (duplex(1024), duplex(16384));
+        let output = FailedWrite(Default::default());
+        let server = relay_socket(&lab.config, Box::new(tokio::io::join(relay, output))).await;
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        // This takes four minutes of bandwidth.
+        destination.write_all(&[7; 16384]).await.unwrap();
+        let ping = async {
+            sleep(Duration::from_secs(1)).await;
+            client.send(Message::Ping(Bytes::new())).await.unwrap();
+        };
+        let start = Instant::now();
+        assert_eq!(tokio::join!(carry(&lab, server, tcp), ping).0, "Disconnect");
+        assert!(start.elapsed() < lab.config.limits.send_timeout + Duration::from_secs(2));
     }
 
     #[tokio::test(start_paused = true)]
