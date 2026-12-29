@@ -73,18 +73,18 @@ struct Opened<'a, T> {
     claim: Claim,
 }
 
-async fn refuse(ws: &mut Ws, refusal: Refusal, flow: &Flow<'_>, within: Duration) {
+async fn refuse(ws: &mut Ws, refusal: Refusal, within: Duration) {
     net::send_json(ws, json!({"ok": false, "reason": refusal.tunnel_reason()}), within).await;
     let code = if refusal == Refusal::Dial { 1011 } else { 1008 };
     let reason = match refusal {
         Refusal::Pass | Refusal::Destination => refusal.reason(),
         _ => "",
     };
-    net::close(ws, (code, reason), false, flow, within).await;
+    net::close(ws, (code, reason), false, None, within).await;
 }
 
-/// `unsent` is there while a data message is on its way: what the stream had taken before it.
-async fn finish(ws: &mut Ws, ending: Ending, unsent: Option<u64>, flow: &Flow<'_>, within: Duration) {
+/// `unsent` is there while a data message is on its way: what the stream had taken before it. `flow` is there after OK.
+async fn finish(ws: &mut Ws, ending: Ending, unsent: Option<u64>, flow: Option<&Flow<'_>>, within: Duration) {
     if ws.get_ref().output_failed {
         return;
     }
@@ -497,7 +497,7 @@ impl<B: Invoices> Relay<B> {
     /// stands. The others discard it.
     async fn close(&self, claim: &Claim, ws: &mut Ws, ending: Ending, unsent: Option<u64>, flow: &Flow<'_>) {
         let stops = ending == STOPPED;
-        let close = finish(ws, ending, unsent, flow, self.limits.send_timeout);
+        let close = finish(ws, ending, unsent, Some(flow), self.limits.send_timeout);
         if stops {
             let _ = self.in_steps(claim, close).await;
         } else {
@@ -507,18 +507,18 @@ impl<B: Invoices> Relay<B> {
 
     /// Serves one connection. `places` are the ones it holds until OK.
     pub async fn tunnel(&self, mut ws: Ws, host: &str, port: &str, places: (OwnedSemaphorePermit, Guest)) {
-        let (flow, within) = (self.usage.flow(), self.limits.send_timeout);
+        let within = self.limits.send_timeout;
         let number = port.parse::<u16>().ok().filter(|n| *n != 0 && n.to_string() == port);
         let Some(number) = number.filter(|_| canonical(host)) else {
-            return net::close(&mut ws, (1008, ""), false, &flow, within).await;
+            return net::close(&mut ws, (1008, ""), false, None, within).await;
         };
         match self.open_tunnel(&mut ws, host, number).await {
             Ok(opened) => {
                 drop(places);
                 self.forward(ws, opened).await;
             }
-            Err(Stop::Refuse(refusal)) => refuse(&mut ws, refusal, &flow, within).await,
-            Err(Stop::End(ending)) => finish(&mut ws, ending, None, &flow, within).await,
+            Err(Stop::Refuse(refusal)) => refuse(&mut ws, refusal, within).await,
+            Err(Stop::End(ending)) => finish(&mut ws, ending, None, None, within).await,
         }
     }
 
@@ -931,7 +931,7 @@ mod tests {
             Ending::ReplyToClose => reply(server, tcp, rest, &flow, limits).await,
             ending => {
                 drop(tcp);
-                finish(&mut server, ending, unsent, &flow, limits.send_timeout).await;
+                finish(&mut server, ending, unsent, Some(&flow), limits.send_timeout).await;
             }
         }
         said
@@ -1170,7 +1170,6 @@ mod tests {
         let within = lab.config.limits.send_timeout;
         for answers in [true, false] {
             let (mut server, mut client) = crate::testing::sockets(&lab.config, 1 << 20).await;
-            let usage = Usage::new(&lab.config.limits);
             let peer = async {
                 assert_eq!(crate::testing::next(&mut client).await.unwrap()["reason"], "pass");
                 sleep(within / 4).await;
@@ -1185,11 +1184,28 @@ mod tests {
                 client
             };
             let start = Instant::now();
-            let flow = usage.flow();
-            let (_, _client) = tokio::join!(refuse(&mut server, Refusal::Pass, &flow, within), peer);
+            let (_, _client) = tokio::join!(refuse(&mut server, Refusal::Pass, within), peer);
             let wanted = if answers { within / 2 } else { within };
             assert!((wanted..wanted + within / 8).contains(&start.elapsed()), "{:?}", start.elapsed());
         }
+        // Nor does it read on without end.
+        let (mut server, mut client) = crate::testing::sockets(&lab.config, 4096).await;
+        let mut sent = 0;
+        let peer = async {
+            while client.send(Message::binary(vec![1; 1024])).await.is_ok() {
+                sent += 1024;
+                sleep(within / 10000).await;
+            }
+        };
+        let start = Instant::now();
+        let refused = async {
+            refuse(&mut server, Refusal::Pass, within).await;
+            drop(server);
+        };
+        tokio::join!(refused, peer);
+        assert!(start.elapsed() < within / 2, "{:?}", start.elapsed());
+        let largest = lab.config.limits.message_max_bytes;
+        assert!((largest..3 * largest).contains(&sent), "{sent}");
     }
 
     #[tokio::test]

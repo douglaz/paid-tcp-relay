@@ -137,7 +137,7 @@ impl<B: Invoices> Relay<B> {
         let parts: Vec<&str> = path.split('/').collect();
         match parts[..] {
             ["", "v2", "tcp", host, port] => self.tunnel(ws, host, port, (permit, guest)).await,
-            _ => net::close(&mut ws, (1008, ""), false, &self.usage.flow(), self.limits.send_timeout).await,
+            _ => net::close(&mut ws, (1008, ""), false, None, self.limits.send_timeout).await,
         }
     }
 
