@@ -70,8 +70,11 @@ pub struct Watched<S> {
     pub cost: usize,
     /// How many bytes the stream has taken from the library to send.
     pub taken: u64,
-    /// After an output error the library can still read, including past pings that would queue a reply.
-    pub discard_output: bool,
+    /// In an open tunnel an output error is noted in `output_failed` and not returned. The library also writes when
+    /// it reads, to answer a ping, and would stop reading then.
+    pub outlives_output: bool,
+    /// What the library sends is dropped from then on.
+    pub output_failed: bool,
 }
 
 impl<S> Watched<S> {
@@ -90,7 +93,8 @@ impl<S> Watched<S> {
             most: 0,
             cost: 0,
             taken: 0,
-            discard_output: false,
+            outlives_output: false,
+            output_failed: false,
         }
     }
 
@@ -98,6 +102,16 @@ impl<S> Watched<S> {
         self.watching = true;
         self.least = limits.message_min_bytes;
         self.most = limits.message_max_bytes;
+    }
+
+    fn survive(&mut self, error: std::io::Error, cx: &Context<'_>) -> Poll<std::io::Result<()>> {
+        if !self.outlives_output {
+            return Poll::Ready(Err(error));
+        }
+        self.output_failed = true;
+        // The direction that sends may be waiting for its destination, and has to notice.
+        cx.waker().wake_by_ref();
+        Poll::Ready(Ok(()))
     }
 
     /// Whether the client's Close is here to its last byte.
@@ -181,19 +195,26 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        if self.discard_output {
+        if self.output_failed {
             return Poll::Ready(Ok(bytes.len()));
         }
-        let taken = ready!(Pin::new(&mut self.inner).poll_write(cx, bytes))?;
-        self.taken += taken as u64;
-        Poll::Ready(Ok(taken))
+        match ready!(Pin::new(&mut self.inner).poll_write(cx, bytes)) {
+            Ok(taken) => {
+                self.taken += taken as u64;
+                Poll::Ready(Ok(taken))
+            }
+            Err(error) => self.survive(error, cx).map_ok(|()| bytes.len()),
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        if self.discard_output {
+        if self.output_failed {
             return Poll::Ready(Ok(()));
         }
-        Pin::new(&mut self.inner).poll_flush(cx)
+        match ready!(Pin::new(&mut self.inner).poll_flush(cx)) {
+            Ok(()) => Poll::Ready(Ok(())),
+            Err(error) => self.survive(error, cx),
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {

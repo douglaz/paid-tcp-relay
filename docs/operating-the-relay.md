@@ -277,7 +277,8 @@ does not conform to `WIR-8`, because clients send messages up to that figure.
 
 While an upload waits for bandwidth or for the destination to take bytes, the relay reads ahead for the client's
 Close. The queue counts payload and entry storage against `upload_read_ahead_bytes`. The relay pauses reads after
-the last whole message reaches or crosses that threshold. An abrupt end releases the tunnel when detected.
+the last whole message reaches or crosses that threshold. Reckon with twice the threshold and one message
+of memory for each tunnel whose upload waits. An abrupt end releases the tunnel when detected.
 If sending to the client fails, the relay keeps listening for its Close for up to `send_timeout` and discards
 destination output meanwhile. A WebSocket Close still lets the preceding upload finish while the relay reads
 and discards any remaining destination output.
@@ -515,7 +516,8 @@ Settings of its allowlist mode are refused by name. `GET /healthz` on the public
 Before going back:
 
 1. Take `[limits]` and `metadata_endpoints` out of `paid.toml`, and give `length_secs` a value. The earlier version
-   requires the last and refuses the others.
+   requires the last and refuses the others. An older version of this program also refuses a limit that it does
+   not know, such as `upload_read_ahead_bytes`: take out that one alone.
 2. Note the content of `removed.json`. The earlier version does not read it. The destinations stay off their
    passes, but a holder can record one again there. Block a destination that must stay refused.
 3. Leave `removed.json`, `starts.json` and the `removed-N.json` and `daily-N.json` files where they are. When this program
