@@ -131,8 +131,8 @@ an unattended refresh. The pinned revision is 2025-10, for the IPv4 and the IPv6
 stated here and nowhere else. The registries only add refusals. An address they omit is not
 thereby admitted: multicast and deprecated site-local (`fec0::/10`) addresses are still refused as
 `DST-4` directs. The relay MUST refuse every address under a listed prefix, in either family and also where the
-row is marked globally reachable. Only an address under a NAT64 prefix is judged by the IPv4 address
-inside it, as `DST-4` directs.
+row is marked globally reachable, with one exception: `DST-4` decides on an address under
+`64:ff9b::/96`, by the IPv4 address inside it.
 
 **DST-7** The relay host SHOULD deny non-global, self and adopted profile-environment routes
 at its egress firewall as defence in depth. For application destination checks, see DST-4.

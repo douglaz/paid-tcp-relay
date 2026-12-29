@@ -159,8 +159,10 @@ in either family. Four well-known IPv4 ones are refused under every policy.
 ### A-18. Registry rows marked globally reachable (`DST-6`)
 
 `DST-6` says "The relay MUST refuse every address under a listed prefix, in either family and also where the
-row is marked globally reachable". `Destination.registry_rows_refused` proves this for both registries, and
-`Destination.refusal_fixture_refused` covers the listed AS112 examples in both families.
+row is marked globally reachable, with one exception: `DST-4` decides on an address under
+`64:ff9b::/96`, by the IPv4 address inside it." `Destination.registry_rows_refused` proves for both registries that
+no address under a row counts as public address space. A policy may decode the prefix of the exception; the relay
+does not, and refuses all of it. `Destination.refusal_fixture_refused` covers the listed AS112 examples in both families.
 
 ### A-12. DNS outcomes (`03-destination-policy.md:78`, `01-wire-protocol.md:152`)
 
