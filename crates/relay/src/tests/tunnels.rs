@@ -246,9 +246,9 @@ async fn only_the_known_paths_are_served() {
     let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut reply)).await;
     assert!(reply.ends_with(&[0x88, 2, 3, 0xf0]), "{}", String::from_utf8_lossy(&reply));
     // Nothing opens for a request with a frame right behind it.
-    for (more, answered) in [("", true), ("\u{9}", false), ("\u{9}\u{e}....", false)] {
+    for (more, answered) in [(&b""[..], true), (b"\x82", false), (b"\x89\x8e\x01\x02\x03\x04", false)] {
         let mut stream = served.tls().await;
-        stream.write_all((upgrade("relay.example") + more).as_bytes()).await.unwrap();
+        stream.write_all(&[upgrade("relay.example").as_bytes(), more].concat()).await.unwrap();
         let mut reply = [0; 12];
         let read = tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut reply)).await.unwrap();
         assert_eq!(read.is_ok() && reply == *b"HTTP/1.1 101", answered, "{more:?}");
