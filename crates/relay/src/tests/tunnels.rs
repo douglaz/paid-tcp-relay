@@ -234,13 +234,25 @@ async fn only_the_known_paths_are_served() {
         assert_eq!(next(&mut ws).await, Err((1008, String::new())), "{path}");
     }
     // Another authority is not this relay, and what is no upgrade gets no answer.
-    let upgrade = "GET /v2/tcp/8.8.8.8/22 HTTP/1.1\r\nHost: other.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
-                   Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    let upgrade = |host: &str| {
+        format!(
+            "GET /v2/tcp/8.8.8.8/22 HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                   Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+    };
     let mut stream = served.tls().await;
-    stream.write_all(upgrade.as_bytes()).await.unwrap();
+    stream.write_all(upgrade("other.example").as_bytes()).await.unwrap();
     let mut reply = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut reply)).await;
     assert!(reply.ends_with(&[0x88, 2, 3, 0xf0]), "{}", String::from_utf8_lossy(&reply));
+    // Nothing opens for a request with a frame right behind it.
+    for (more, answered) in [("", true), ("\u{9}", false), ("\u{9}\u{e}....", false)] {
+        let mut stream = served.tls().await;
+        stream.write_all((upgrade("relay.example") + more).as_bytes()).await.unwrap();
+        let mut reply = [0; 12];
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut reply)).await.unwrap();
+        assert_eq!(read.is_ok() && reply == *b"HTTP/1.1 101", answered, "{more:?}");
+    }
     for path in ["/readyz", "/healthz?x", "/"] {
         let request = format!("GET {path} HTTP/1.1\r\nHost: relay.example\r\n\r\n");
         assert_eq!(served.request(&request).await, Default::default(), "{path}");
@@ -270,6 +282,23 @@ async fn only_the_known_paths_are_served() {
     let request = format!("Host: relay.example\r\nContent-Length: {}\r\n\r\n{twice}", twice.len());
     let (head, _) = served.request(&format!("POST /pass HTTP/1.1\r\n{request}")).await;
     assert_eq!(&head[9..12], "403");
+}
+
+#[tokio::test]
+async fn a_connection_without_ok_waits_for_no_bandwidth_of_the_tunnels() {
+    let mut lab = Lab::new();
+    lab.config.limits.total_bytes_per_second = 1;
+    let served = lab.serve().await;
+    let (unknown, answer) = served.tunnel(&Signer::new(1), HOST, 22).await;
+    assert_eq!(answer["reason"], "pass");
+    let (path, target) = tokio::join!(served.open("v1"), served.open("v2/tcp/A.example/22"));
+    for mut ws in [unknown, path, target] {
+        let start = Instant::now();
+        ws.send(Message::binary(vec![1; 50_000])).await.unwrap();
+        assert_eq!(next(&mut ws).await.unwrap_err().0, 1008);
+        assert!(ws.next().await.is_none_or(|end| end.is_err()));
+        assert!(start.elapsed() < lab.config.limits.send_timeout / 2, "{:?}", start.elapsed());
+    }
 }
 
 #[tokio::test]

@@ -69,10 +69,11 @@ impl<B: Invoices> Relay<B> {
             } else {
                 direct
             };
+            // One that gets no place does not count.
+            let slot = self.usage.guest(visitor)?;
             if !self.usage.visitor(visitor) {
                 return None;
             }
-            let slot = self.usage.guest(visitor)?;
             tls_starts(tcp).await.then_some((visitor, slot))
         };
         tokio::time::timeout_at(accepted + self.limits.proxy_timeout, admitted).await.ok().flatten()
@@ -168,9 +169,10 @@ mod tests {
         };
         let (seen, place) = visit(front, &named(7)).await.unwrap();
         assert_eq!(seen, IpAddr::from([198, 51, 100, 7]));
-        // It holds its only place, and then its window is used up.
+        // While it holds its only place, no other connection gets in or counts. Then its window is used up.
         assert!(visit(front, &named(7)).await.is_none());
         drop(place);
+        assert!(visit(front, &named(7)).await.is_some());
         assert!(visit(front, &named(7)).await.is_none());
         // A LOCAL probe names nobody. A header from elsewhere is no TLS, and charges the one who sent it.
         assert!(visit(front, &header(0x20, 0, &[])).await.is_none());

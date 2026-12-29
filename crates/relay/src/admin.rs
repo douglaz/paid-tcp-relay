@@ -55,6 +55,13 @@ pub enum Admin {
     Settle { hash: String, paid_at: Option<u64> },
 }
 
+impl Admin {
+    /// Whether the answer is a list, which can be empty.
+    fn lists(&self) -> bool {
+        matches!(self, Self::Find(_) | Self::Unknown | Self::Unreadable)
+    }
+}
+
 /// Why a command failed, as the exit code of `admin` tells it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Why {
@@ -483,7 +490,7 @@ pub async fn run(config: &Config, action: &str, given: HashMap<String, String>) 
     let input = std::io::stdin();
     let values = Values { given, asks: input.is_terminal(), input: input.lock() };
     let command = values.command(action).map_err(|error| failed(Why::Input, error))?;
-    let lists = matches!(command, Admin::Find(_) | Admin::Unknown);
+    let lists = command.lists();
     let answer = send(&config.paid.state_dir, &command, patience(&config.limits)).await?;
     if lists {
         answer.iter().for_each(|line| println!("{line}"));
@@ -671,6 +678,7 @@ mod tests {
         relay.invoices.answers(Err(InvoiceError::Invalid));
         relay.reconcile_once().await.unwrap();
         assert_eq!(named().await, [format!("{hash} {key}")]);
+        assert!(Admin::Unreadable.lists());
         // Not even if the node forgets the invoice right then: that needs the other list.
         for answer in [InvoiceError::Invalid, InvoiceError::Missing] {
             relay.invoices.answers(Err(answer));

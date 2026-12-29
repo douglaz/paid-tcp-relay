@@ -19,6 +19,7 @@ spec:
               - 10.0.0.0/8
               - 100.64.0.0/10
               - 127.0.0.0/8
+              - 168.63.129.16/32
               - 169.254.0.0/16
               - 172.16.0.0/12
               - 192.0.0.0/24
@@ -36,7 +37,8 @@ spec:
       ports:
         # The ports of allowed_ports.
         - { protocol: TCP, port: 22 }
-        # Recursion by the resolver. The relay itself never opens a tunnel to port 53.
+        # Recursion by the resolver, which shares the network of the relay. So this policy does not deny port 53 to
+        # the relay either, which is an exception to declare (DST-7). The relay itself opens no tunnel to it.
         - { protocol: TCP, port: 53 }
         - { protocol: UDP, port: 53 }
     # The Lightning node, lnd_host and lnd_port.

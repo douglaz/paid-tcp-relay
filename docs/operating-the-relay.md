@@ -12,7 +12,8 @@ nothing else. The numbered documents decide what it does on the wire. This page 
 
 - **A DNS name and a certificate that browsers trust** for it (`OPR-8`). The program terminates TLS itself.
 - **A clock that is right**, kept so by NTP or the like. Expiry is judged by it (`PAS-11`).
-- **An LND node** that makes the invoices, reached over gRPC with a pinned certificate.
+- **An LND node** that makes the invoices, reached over gRPC with a pinned certificate. Its clock has to be right, too:
+  the relay takes no time of payment that is more than `relay.auth_skew` ahead of its own clock.
 - **A validating resolver** on `127.0.0.1:1053`, TCP. The program asks no other one (`DST-5`).
 - **Two private directories**, one for the state and one for its copies, best on separate volumes.
 - **An inventory** of the addresses that are the relay's own or belong to its environment (`DST-4`).
@@ -257,9 +258,9 @@ The relay keeps these counts in memory, for the window only (`OPR-5`).
 
 The last `pending_reserve` places are for networks that asked for no invoice within `purchase_window`. While only those
 are left, each network gets one new invoice in a window, so buyers behind one shared network may have to wait for each
-other. The relay counts at most `visitor_entries` networks by themselves in a window. All others share one count, which
-goes up to `visitor_entries` too, and get none of the last places, because the relay cannot tell which of them asked
-before. Two things to keep when you change these figures:
+other. The relay counts at most `visitor_entries` networks by themselves in a window. The others are spread over as many
+counts, each for all networks that fall to it, and get none of the last places, because the relay cannot tell which of
+them asked before. Two things to keep when you change these figures:
 
 - `purchase_window` stays longer than `invoice_lifetime`. Otherwise one network can hold more than one of the last
   places.

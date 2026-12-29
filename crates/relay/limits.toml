@@ -51,8 +51,8 @@ visitor_purchases = 10              # new invoices, per purchase_window
 network_purchases = 40              # the same for a whole network
 purchase_window = "20m"             # longer than invoice_lifetime, so that no network holds two places of
                                     # pending_reserve
-visitor_entries = 8192              # visitors, and networks, remembered at once; the others share one count,
-                                    # which goes up to this number and takes no place of pending_reserve
+visitor_entries = 8192              # visitors, and networks, remembered at once; the others are spread over as many
+                                    # counts, and take no place of pending_reserve
 lookups_per_pass = 2                # names looked up at once for one pass; the next one waits
 record_attempts_per_pass = 32       # attempts to add destinations in each record_window
 record_window = "1m"
@@ -64,6 +64,8 @@ message_min_bytes = 64              # what a smaller frame, such as a ping, cost
 upload_read_ahead_bytes = 262144    # per tunnel, queued upload bytes and entries before reading one more message
 session_bytes_per_second = 524288   # one connection, both directions together, published in the offer
 total_bytes_per_second = 8388608
+refused_read_bytes = 131072         # read and dropped after a Close before OK, until the client's own; twice the
+                                    # largest AUTH, for what was on its way
 write_stall = "60s"                 # a write that makes no progress for this long ends the tunnel; also how
                                     # long one side may stay when the other has ended and it has been sent everything
 send_timeout = "10s"                # one handshake frame, refusal or answer of /pass; the Close of a refusal, of a

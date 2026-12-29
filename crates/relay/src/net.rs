@@ -66,6 +66,8 @@ pub struct Watched<S> {
     pub least: usize,
     /// The most that a frame costs, however long its header says it is. A longer one ends the connection.
     most: usize,
+    /// How much is read after a Close before OK.
+    rest: usize,
     /// What all frames cost whose header is here.
     pub cost: usize,
     /// How many bytes the stream has taken from the library to send.
@@ -91,6 +93,7 @@ impl<S> Watched<S> {
             text: false,
             least: 0,
             most: 0,
+            rest: 0,
             cost: 0,
             taken: 0,
             outlives_output: false,
@@ -102,6 +105,7 @@ impl<S> Watched<S> {
         self.watching = true;
         self.least = limits.message_min_bytes;
         self.most = limits.message_max_bytes;
+        self.rest = limits.refused_read_bytes;
     }
 
     fn survive(&mut self, error: std::io::Error, cx: &Context<'_>) -> Poll<std::io::Result<()>> {
@@ -119,7 +123,7 @@ impl<S> Watched<S> {
         self.closing && self.header.is_empty() && self.payload == 0
     }
 
-    /// Follows the frames, and returns how many of the bytes the library may have.
+    /// Follows the frames, and returns how many of the bytes the library may have: none after the client's Close.
     fn follow(&mut self, all: &[u8]) -> usize {
         let (mut bytes, mut passed) = (all, all.len());
         while !bytes.is_empty() && !self.closed() {
@@ -158,7 +162,7 @@ impl<S> Watched<S> {
                 self.cost = self.cost.saturating_add((self.payload as usize).min(self.most).max(self.least));
             }
         }
-        passed
+        passed.min(all.len() - bytes.len())
     }
 }
 
@@ -287,15 +291,18 @@ pub async fn send_json(ws: &mut Ws, value: Value, within: Duration) -> bool {
 /// Sends a Close and waits for the client's own, so that the code and the reason arrive: a stream that is dropped
 /// with something unread can take back what was sent last. `instead` puts the Close in the place of a message that
 /// the library holds and of which the stream has taken nothing. That goes past the library, so that the message
-/// never goes out.
+/// never goes out. What still comes is dropped. It costs the bandwidth of a tunnel, its `flow`. Without one, before
+/// OK, it costs none, and the relay reads no more than `refused_read_bytes`.
 pub async fn close(
     ws: &mut Ws,
     (code, reason): (u16, &'static str),
     instead: bool,
-    flow: &Flow<'_>,
+    flow: Option<&Flow<'_>>,
     within: Duration,
 ) {
     let frame = CloseFrame { code: code.into(), reason: reason.into() };
+    let least = ws.get_ref().least;
+    let mut left = if flow.is_some() { usize::MAX } else { ws.get_ref().rest };
     ws.get_mut().no_text = false;
     let _ = tokio::time::timeout(within, async {
         if instead {
@@ -307,8 +314,17 @@ pub async fn close(
             ws.send(Message::Close(Some(frame))).await?;
         }
         let mut rest = [0; 4096];
-        while let read @ 1.. = ws.get_mut().read(&mut rest).await? {
-            flow.transfer(read.max(ws.get_ref().least)).await;
+        while left > 0 {
+            let most = left.min(rest.len());
+            let read = ws.get_mut().read(&mut rest[..most]).await?;
+            if read == 0 {
+                break;
+            }
+            let cost = read.max(least);
+            match flow {
+                Some(flow) => flow.transfer(cost).await,
+                None => left = left.saturating_sub(cost),
+            }
         }
         Ok::<_, Error>(())
     })
@@ -392,5 +408,9 @@ mod tests {
         assert_eq!((watched.messages, watched.binary), (1, false));
         watched.follow(&[0x02]);
         assert_eq!((watched.messages, watched.binary), (2, true));
+        // Nothing counts after a Close, wherever a read ends.
+        let close = frame(0x88, true, 2);
+        let after = [&close[..], &frame(0x82, true, 9)].concat();
+        assert_eq!(Watched::new(()).follow(&after), close.len());
     }
 }

@@ -98,6 +98,7 @@ pub struct Limits {
     pub upload_read_ahead_bytes: usize,
     pub session_bytes_per_second: usize,
     pub total_bytes_per_second: usize,
+    pub refused_read_bytes: usize,
     #[serde(deserialize_with = "duration")]
     pub write_stall: Duration,
     #[serde(deserialize_with = "duration")]
